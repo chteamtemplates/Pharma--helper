@@ -1,0 +1,6 @@
+{
+  "name": "Pharma-Helper",
+  "description": "Educational platform for pharmacy students in Algeria covering Years 1-6 curriculum, structured practice, spaced repetition, and bilingual French/Arabic support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

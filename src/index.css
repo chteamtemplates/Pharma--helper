@@ -1,0 +1,100 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --ph-bg: #F6F8F8;
+  --ph-surface: #FFFFFF;
+  --ph-surface-subtle: #EFF3F3;
+  --ph-border: #DCE3E3;
+  --ph-border-strong: #C3CFCF;
+  --ph-text: #0F1D1E;
+  --ph-text-muted: #4A5E60;
+  --ph-text-subtle: #667A7C;
+  --ph-primary: #0F766E;
+  --ph-primary-hover: #0D5E58;
+  --ph-primary-soft: #E6F4F2;
+  --ph-primary-fg: #FFFFFF;
+  --ph-accent: #B45309;
+  --ph-accent-soft: #FEF3C7;
+  --ph-accent-fg: #FFFFFF;
+  --ph-danger: #B91C1C;
+  --ph-danger-soft: #FEE2E2;
+  --ph-success: #047857;
+  --ph-success-soft: #D1FAE5;
+}
+
+.dark {
+  --ph-bg: #0B1214;
+  --ph-surface: #121D20;
+  --ph-surface-subtle: #18272B;
+  --ph-border: #23363B;
+  --ph-border-strong: #324A50;
+  --ph-text: #EEF3F3;
+  --ph-text-muted: #9CB0B3;
+  --ph-text-subtle: #788E91;
+  --ph-primary: #14B8A6;
+  --ph-primary-hover: #2DD4BF;
+  --ph-primary-soft: #133131;
+  --ph-primary-fg: #06211F;
+  --ph-accent: #F59E0B;
+  --ph-accent-soft: #33250B;
+  --ph-accent-fg: #1F1402;
+  --ph-danger: #F87171;
+  --ph-danger-soft: #3A1517;
+  --ph-success: #34D399;
+  --ph-success-soft: #0F2E24;
+}
+
+@layer base {
+  html {
+    font-family: "Inter", "Noto Sans Arabic", system-ui, -apple-system, sans-serif;
+    background-color: var(--ph-bg);
+    color: var(--ph-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html[dir="rtl"] {
+    font-family: "Noto Sans Arabic", "Inter", system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--ph-bg);
+    color: var(--ph-text);
+    margin: 0;
+    min-height: 100vh;
+  }
+}
+
+.font-mono-tabular {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes ph-header-icon-click {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  35% {
+    transform: rotate(45deg) scale(1.12);
+  }
+  100% {
+    transform: rotate(120deg) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

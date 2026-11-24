@@ -1,0 +1,16 @@
+[project]
+name = "pharma-helper-pipeline"
+version = "0.1.0"
+description = "Offline document collection, OCR, and question staging pipeline for Pharma-Helper (Phase 7)."
+requires-python = ">=3.11"
+dependencies = [
+  "pdfplumber>=0.11.0",
+  "pdfminer.six>=20231228",
+  "pytesseract>=0.3.10",
+  "opencv-python-headless>=4.9.0",
+  "rapidfuzz>=3.6.0",
+  "httpx>=0.27.0",
+]
+
+[project.scripts]
+pharma-pipeline = "pharma_pipeline.cli:main"
