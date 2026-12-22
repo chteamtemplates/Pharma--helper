@@ -930,9 +930,12 @@ export function PracticeWorkspace({
     <div className={isFocusMode ? 'space-y-4 pb-24' : 'space-y-6'}>
       {/* Hide main workspace title & tabs in Focus Mode */}
       {!isFocusMode ? (
-        <div className="space-y-1.5">
-          <h1 className="text-2xl font-bold tracking-tight">{t('practice.title')}</h1>
-          <p className="text-sm text-[var(--ph-text-muted)]">{t('practice.subtitle')}</p>
+        <div className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6">
+          <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+          <div className="relative z-10 space-y-1.5">
+            <h1 className="text-2xl font-bold tracking-tight">{t('practice.title')}</h1>
+            <p className="text-sm text-[var(--ph-text-muted)]">{t('practice.subtitle')}</p>
+          </div>
         </div>
       ) : null}
 

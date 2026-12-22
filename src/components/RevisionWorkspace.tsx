@@ -851,12 +851,15 @@ export function RevisionWorkspace({ modules, onNavigate }: RevisionWorkspaceProp
 
   return (
     <div className="space-y-6">
-      <div className="space-y-1.5">
-        <p className="text-xs font-mono-tabular font-semibold text-[var(--ph-primary)]">
-          {t('revise.phaseBadge')}
-        </p>
-        <h1 className="text-2xl font-bold tracking-tight">{t('revise.title')}</h1>
-        <p className="text-sm text-[var(--ph-text-muted)]">{t('revise.subtitle')}</p>
+      <div className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6">
+        <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+        <div className="relative z-10 space-y-1.5">
+          <p className="text-xs font-mono-tabular font-semibold text-[var(--ph-primary)]">
+            {t('revise.phaseBadge')}
+          </p>
+          <h1 className="text-2xl font-bold tracking-tight">{t('revise.title')}</h1>
+          <p className="text-sm text-[var(--ph-text-muted)]">{t('revise.subtitle')}</p>
+        </div>
       </div>
 
       {errorMsg ? (

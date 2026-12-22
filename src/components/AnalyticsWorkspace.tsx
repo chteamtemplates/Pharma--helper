@@ -203,39 +203,42 @@ export function AnalyticsWorkspace({
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-[var(--ph-border)] pb-5">
-        <div className="space-y-1.5">
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-balance">
-            {t('analytics.title')}
-          </h1>
-          <p className="text-sm text-[var(--ph-text-muted)] max-w-3xl">
-            {t('analytics.subtitle')}
-          </p>
-        </div>
+      <section className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6">
+        <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-balance">
+              {t('analytics.title')}
+            </h1>
+            <p className="text-sm text-[var(--ph-text-muted)] max-w-3xl">
+              {t('analytics.subtitle')}
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {data ? (
-            <div className="px-3 py-1.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] text-xs text-[var(--ph-text-muted)] font-mono-tabular whitespace-nowrap">
-              {t('analytics.timezoneLabel')}: <span className="text-[var(--ph-text)] font-medium">{data.timezone.iana}</span>{' '}
-              ({data.timezone.source === 'profile' ? t('analytics.timezoneSourceProfile') : t('analytics.timezoneSourceBrowser')})
+          <div className="flex flex-wrap items-center gap-3">
+            {data ? (
+              <div className="px-3 py-1.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] text-xs text-[var(--ph-text-muted)] font-mono-tabular whitespace-nowrap">
+                {t('analytics.timezoneLabel')}: <span className="text-[var(--ph-text)] font-medium">{data.timezone.iana}</span>{' '}
+                ({data.timezone.source === 'profile' ? t('analytics.timezoneSourceProfile') : t('analytics.timezoneSourceBrowser')})
+              </div>
+            ) : null}
+
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-subtle)]">
+              {[7, 14, 30, 90].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setWindowDays(d)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md tabular-nums whitespace-nowrap cursor-pointer transition-colors ${
+                    windowDays === d
+                      ? 'bg-[var(--ph-surface)] text-[var(--ph-text)] shadow-xs'
+                      : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                  }`}
+                >
+                  {t('analytics.windowDays', { days: d })}
+                </button>
+              ))}
             </div>
-          ) : null}
-
-          <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-subtle)]">
-            {[7, 14, 30, 90].map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setWindowDays(d)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md tabular-nums whitespace-nowrap cursor-pointer transition-colors ${
-                  windowDays === d
-                    ? 'bg-[var(--ph-surface)] text-[var(--ph-text)] shadow-xs'
-                    : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
-                }`}
-              >
-                {t('analytics.windowDays', { days: d })}
-              </button>
-            ))}
           </div>
         </div>
       </section>

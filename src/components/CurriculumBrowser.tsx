@@ -75,7 +75,7 @@ export function CurriculumBrowser({
 }: CurriculumBrowserProps) {
   const { locale, t } = useI18n();
   const [libraryTab, setLibraryTab] = useState<'drive' | 'curriculum'>(
-    libraryTabRequest?.tab ?? 'drive'
+    libraryTabRequest?.tab ?? 'curriculum'
   );
   const [selectedYear, setSelectedYear] = useState<number | 'all'>(defaultYear);
   const [selectedSemester, setSelectedSemester] = useState<'all' | '1' | '2' | SemesterStatus>('all');
@@ -86,6 +86,10 @@ export function CurriculumBrowser({
   const [originFilter, setOriginFilter] = useState<'all' | 'official' | 'demo'>('all');
   const [searchText, setSearchText] = useState('');
   const [ftsMatchedModuleIds, setFtsMatchedModuleIds] = useState<Set<string> | null>(null);
+
+  useEffect(() => {
+    setSelectedYear(defaultYear);
+  }, [defaultYear]);
 
   useEffect(() => {
     setSelectedUniversityId(userUniversityId ?? '');
@@ -734,9 +738,12 @@ export function CurriculumBrowser({
 
   return (
     <div className="space-y-6">
-      <div className="space-y-1.5">
-        <h1 className="text-2xl font-bold tracking-tight">{headerMeta.title}</h1>
-        <p className="text-sm text-[var(--ph-text-muted)]">{headerMeta.subtitle}</p>
+      <div className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6">
+        <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+        <div className="relative z-10 space-y-1.5">
+          <h1 className="text-2xl font-bold tracking-tight">{headerMeta.title}</h1>
+          <p className="text-sm text-[var(--ph-text-muted)]">{headerMeta.subtitle}</p>
+        </div>
       </div>
 
       {mode === 'library' ? (

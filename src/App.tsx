@@ -306,6 +306,13 @@ function PharmaHelperRoot() {
   }
 
   const canAccessStaffConsole = user.role === 'admin' || user.role === 'moderator';
+  const defaultContentYear = modules.some(
+    (m) => m.studyYear === user.studyYear && !m.isDemoSeed
+  )
+    ? user.studyYear
+    : modules.some((m) => m.studyYear === 2 && !m.isDemoSeed)
+      ? 2
+      : ([2, 1, 3, 4, 5, 6].find((y) => modules.some((m) => m.studyYear === y)) ?? user.studyYear);
 
   return (
     <AppShell
@@ -330,7 +337,7 @@ function PharmaHelperRoot() {
 
       {activeRoute === 'practice' ? (
         <PracticeWorkspace
-          defaultYear={user.studyYear}
+          defaultYear={defaultContentYear}
           userUniversityId={user.universityId}
           universities={universities}
           modules={modules}
@@ -344,7 +351,7 @@ function PharmaHelperRoot() {
 
       {activeRoute === 'exams' ? (
         <ExamSimulatorWorkspace
-          defaultYear={user.studyYear}
+          defaultYear={defaultContentYear}
           userUniversityId={user.universityId}
           universities={universities}
           modules={modules}
@@ -365,7 +372,7 @@ function PharmaHelperRoot() {
 
       {activeRoute === 'analytics' ? (
         <AnalyticsWorkspace
-          defaultYear={user.studyYear}
+          defaultYear={defaultContentYear}
           userPreferredTimezone={user.preferredTimezone}
           onPracticeTarget={handlePracticeTargetFromAnalytics}
           onOpenRevision={() => navigate('revise')}
@@ -375,7 +382,7 @@ function PharmaHelperRoot() {
       {activeRoute === 'library' ? (
         <CurriculumBrowser
           mode="library"
-          defaultYear={user.studyYear}
+          defaultYear={defaultContentYear}
           userUniversityId={user.universityId}
           universities={universities}
           modules={modules}

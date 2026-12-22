@@ -2147,8 +2147,9 @@ export function ExamSimulatorWorkspace({
 
   return (
     <div className="space-y-6">
-      <div className="border-b border-[var(--ph-border)] pb-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="space-y-1.5">
+      <div className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+        <div className="relative z-10 space-y-1.5">
           <div className="text-xs font-mono-tabular text-[var(--ph-primary)] font-semibold">
             {t('exams.phaseBadge')}
           </div>

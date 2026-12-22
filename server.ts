@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
@@ -5079,7 +5079,11 @@ async function startServer() {
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectRun) {
   startServer().catch((err) => {
     console.error('Failed to start Pharma-Helper server:', err);
     process.exit(1);

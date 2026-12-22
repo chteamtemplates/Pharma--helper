@@ -84,6 +84,7 @@ export function AppShell({
     { id: 'exams', label: t('nav.exams'), icon: IconExams },
     { id: 'revise', label: t('nav.revise'), icon: IconRevise },
     { id: 'analytics', label: t('nav.analytics'), icon: IconAnalytics },
+    { id: 'library', label: t('nav.library'), icon: IconLibrary },
   ];
 
   const isCoreRouteActive = coreNavItems.some((item) => item.id === activeRoute);
@@ -391,7 +392,7 @@ export function AppShell({
       {/* Mobile bottom tab navigation (exactly 5 core student destinations) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--ph-border)] ph-header-glass grid grid-cols-5 px-1 pb-safe"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--ph-border)] ph-header-glass grid grid-cols-6 px-1 pb-safe"
       >
         {coreNavItems.map((item) => {
           const Icon = item.icon;
