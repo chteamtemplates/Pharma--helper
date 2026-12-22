@@ -1616,8 +1616,9 @@ export function ExamSimulatorWorkspace({
 
     return (
       <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--ph-border)] pb-4">
-          <div className="space-y-1">
+        <div className="ph-card ph-hero-surface relative overflow-hidden p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+          <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+          <div className="relative z-10 space-y-1">
             <div className="text-xs text-[var(--ph-text-subtle)] flex flex-wrap items-center gap-2">
               {attempt.moduleCode ? (
                 <>
@@ -1644,7 +1645,7 @@ export function ExamSimulatorWorkspace({
             </h1>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="relative z-10 flex flex-wrap items-center gap-2">
             {incorrectQuestionIds.length > 0 ? (
               <Button
                 variant="primary"
@@ -2073,7 +2074,9 @@ export function ExamSimulatorWorkspace({
           </div>
         ) : null}
 
-        <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-6 space-y-6">
+        <div className="ph-card ph-hero-surface relative overflow-hidden p-6">
+          <div aria-hidden="true" className="ph-hero-dots pointer-events-none absolute inset-0" />
+          <div className="relative z-10 space-y-6">
           <div className="space-y-1.5 border-b border-[var(--ph-border)] pb-4">
             <div className="text-xs text-[var(--ph-text-subtle)] flex items-center gap-2">
               <span className="font-mono-tabular font-semibold text-[var(--ph-primary)]">
@@ -2132,6 +2135,7 @@ export function ExamSimulatorWorkspace({
               <Play className="w-4 h-4" />
               <span>{t('exams.startExamBtn')}</span>
             </Button>
+          </div>
           </div>
         </div>
       </div>
