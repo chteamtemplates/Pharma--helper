@@ -6,39 +6,39 @@ import { seedDatabase } from '../db/seed';
 import { AuthService } from '../services/auth-service';
 import { CurriculumService } from './curriculum-service';
 
-function setupCurriculumTest() {
-  const conn = createDatabase(':memory:');
-  runMigrations(conn.sqlite);
-  seedDatabase(conn.db);
+async function setupCurriculumTest() {
+  const conn = await createDatabase(':memory:');
+  await runMigrations(conn);
+  await seedDatabase(conn.db);
   const auth = new AuthService(conn.db);
   const curriculum = new CurriculumService(conn);
   return { conn, auth, curriculum };
 }
 
-test('Seeded curriculum covers all 6 pharmacy study years and supports FTS5 search in French and Arabic', () => {
-  const { conn, curriculum } = setupCurriculumTest();
+test('Seeded curriculum covers all 6 pharmacy study years and supports FTS5 search in French and Arabic', async () => {
+  const { conn, curriculum } = await setupCurriculumTest();
   try {
-    const allModules = curriculum.listCurriculum();
+    const allModules = await curriculum.listCurriculum();
     const years = new Set(allModules.map((m) => m.studyYear));
     for (let year = 1; year <= 6; year++) {
       assert.equal(years.has(year), true, `Expected seeded curriculum for year ${year}`);
     }
 
-    const frSearch = curriculum.searchCurriculumFts('Pharmacocinétique');
+    const frSearch = await curriculum.searchCurriculumFts('Pharmacocinétique');
     assert.ok(frSearch.modules.length >= 1);
 
-    const chapSearch = curriculum.searchCurriculumFts('Absorption');
+    const chapSearch = await curriculum.searchCurriculumFts('Absorption');
     assert.ok(chapSearch.chapters.length >= 1);
 
-    const arSearch = curriculum.searchCurriculumFts('الأدوية');
+    const arSearch = await curriculum.searchCurriculumFts('الأدوية');
     assert.ok(arSearch.modules.length >= 1);
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
 test('Curriculum modules and chapters can be created, updated, and deleted with FTS5 sync', async () => {
-  const { conn, auth, curriculum } = setupCurriculumTest();
+  const { conn, auth, curriculum } = await setupCurriculumTest();
   try {
     const admin = await auth.claimInitialAdmin({
       username: 'curr.admin',
@@ -46,7 +46,7 @@ test('Curriculum modules and chapters can be created, updated, and deleted with 
       password: 'AdminPassword12345',
     });
 
-    const createdMod = curriculum.createModule(admin.id, {
+    const createdMod = await curriculum.createModule(admin.id, {
       code: 'Y5-BIOPHARM',
       studyYear: 5,
       semester: 1,
@@ -60,7 +60,7 @@ test('Curriculum modules and chapters can be created, updated, and deleted with 
 
     assert.equal(createdMod.code, 'Y5-BIOPHARM');
 
-    const createdChap = curriculum.createChapter(admin.id, {
+    const createdChap = await curriculum.createChapter(admin.id, {
       moduleId: createdMod.id,
       slug: 'bioequivalence-in-vivo',
       titleFr: 'Études de bioéquivalence',
@@ -70,21 +70,21 @@ test('Curriculum modules and chapters can be created, updated, and deleted with 
       sortOrder: 1,
     });
 
-    const searchAfterCreate = curriculum.searchCurriculumFts('bioéquivalence');
+    const searchAfterCreate = await curriculum.searchCurriculumFts('bioéquivalence');
     assert.ok(searchAfterCreate.chapters.some((c) => c.id === createdChap.id));
 
-    const updatedMod = curriculum.updateModule(admin.id, createdMod.id, {
+    const updatedMod = await curriculum.updateModule(admin.id, createdMod.id, {
       titleFr: 'Biopharmacie clinique et galénique',
     });
     assert.equal(updatedMod.titleFr, 'Biopharmacie clinique et galénique');
 
-    curriculum.deleteModule(admin.id, createdMod.id);
-    const searchAfterDelete = curriculum.searchCurriculumFts('bioéquivalence');
+    await curriculum.deleteModule(admin.id, createdMod.id);
+    const searchAfterDelete = await curriculum.searchCurriculumFts('bioéquivalence');
     assert.equal(
       searchAfterDelete.chapters.some((c) => c.id === createdChap.id),
       false
     );
   } finally {
-    conn.close();
+    await conn.close();
   }
 });

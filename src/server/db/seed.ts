@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { createDatabase, type AppDatabase } from './client';
 import { runMigrations } from './migrate';
 import { chapters, modules, settings, universities } from './schema';
+import { AUTHORITATIVE_PLATFORM_PHASE_SETTING } from '../config/platform';
 
 const ALGERIAN_PHARMACY_UNIVERSITIES = [
   {
@@ -369,30 +370,30 @@ export const DEMO_CURRICULUM_MODULES: SeedModule[] = [
   },
 ];
 
-export function seedDatabase(db: AppDatabase): {
+export async function seedDatabase(db: AppDatabase): Promise<{
   universitiesCount: number;
   modulesCount: number;
   chaptersCount: number;
-} {
+}> {
   let universitiesAdded = 0;
   let modulesAdded = 0;
   let chaptersAdded = 0;
 
   for (const univ of ALGERIAN_PHARMACY_UNIVERSITIES) {
-    const existing = db
+    const existing = await db
       .select({ id: universities.id })
       .from(universities)
       .where(eq(universities.code, univ.code))
       .get();
 
     if (!existing) {
-      db.insert(universities).values(univ).run();
+      await db.insert(universities).values(univ).run();
       universitiesAdded += 1;
     }
   }
 
-  DEMO_CURRICULUM_MODULES.forEach((mod, modIndex) => {
-    let existingMod = db
+  for (const [modIndex, mod] of DEMO_CURRICULUM_MODULES.entries()) {
+    const existingMod = await db
       .select({ id: modules.id })
       .from(modules)
       .where(eq(modules.code, mod.code))
@@ -401,18 +402,25 @@ export function seedDatabase(db: AppDatabase): {
     let moduleId: string;
     if (!existingMod) {
       moduleId = `mod-${mod.code.toLowerCase()}`;
-      db.insert(modules)
+      await db
+        .insert(modules)
         .values({
           id: moduleId,
           code: mod.code,
+          officialName: '',
+          officialCode: null,
           studyYear: mod.studyYear,
           semester: mod.semester,
+          universityId: null,
           titleFr: mod.titleFr,
           titleAr: mod.titleAr,
           descriptionFr: mod.descriptionFr,
           descriptionAr: mod.descriptionAr,
           coefficient: mod.coefficient,
+          documentedCoefficient: mod.coefficient,
           sortOrder: modIndex + 1,
+          sourceReference: '',
+          verificationStatus: 'draft',
           isDemoSeed: true,
           isActive: true,
         })
@@ -422,37 +430,42 @@ export function seedDatabase(db: AppDatabase): {
       moduleId = existingMod.id;
     }
 
-    mod.chapters.forEach((chap, chapIndex) => {
-      const existingChap = db
+    for (const [chapIndex, chap] of mod.chapters.entries()) {
+      const existingChap = await db
         .select({ id: chapters.id })
         .from(chapters)
         .where(and(eq(chapters.moduleId, moduleId), eq(chapters.slug, chap.slug)))
         .get();
 
       if (!existingChap) {
-        db.insert(chapters)
+        await db
+          .insert(chapters)
           .values({
             id: `chap-${crypto.randomUUID().slice(0, 8)}-${chap.slug}`,
             moduleId,
+            parentChapterId: null,
             slug: chap.slug,
+            officialCode: null,
             titleFr: chap.titleFr,
             titleAr: chap.titleAr,
             summaryFr: chap.summaryFr,
             summaryAr: chap.summaryAr,
             sortOrder: chapIndex + 1,
+            sourceReference: '',
+            verificationStatus: 'draft',
             isDemoSeed: true,
             isActive: true,
           })
           .run();
         chaptersAdded += 1;
       }
-    });
-  });
+    }
+  }
 
   const defaultSettings: Array<{ key: string; value: unknown }> = [
     {
       key: 'platform.phase',
-      value: { currentPhase: 0, label: 'Phase 0 — Foundation' },
+      value: AUTHORITATIVE_PLATFORM_PHASE_SETTING,
     },
     {
       key: 'ai.provider',
@@ -465,17 +478,25 @@ export function seedDatabase(db: AppDatabase): {
   ];
 
   for (const item of defaultSettings) {
-    const existingSetting = db
-      .select({ key: settings.key })
+    const serialized = JSON.stringify(item.value);
+    const existingSetting = await db
+      .select({ key: settings.key, valueJson: settings.valueJson })
       .from(settings)
       .where(eq(settings.key, item.key))
       .get();
     if (!existingSetting) {
-      db.insert(settings)
+      await db
+        .insert(settings)
         .values({
           key: item.key,
-          valueJson: JSON.stringify(item.value),
+          valueJson: serialized,
         })
+        .run();
+    } else if (item.key === 'platform.phase' && existingSetting.valueJson !== serialized) {
+      await db
+        .update(settings)
+        .set({ valueJson: serialized })
+        .where(eq(settings.key, 'platform.phase'))
         .run();
     }
   }
@@ -488,12 +509,17 @@ export function seedDatabase(db: AppDatabase): {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const conn = createDatabase();
-  try {
-    runMigrations(conn.sqlite);
-    const result = seedDatabase(conn.db);
-    console.log('Seed complete:', result);
-  } finally {
-    conn.close();
-  }
+  (async () => {
+    const conn = await createDatabase();
+    try {
+      await runMigrations(conn);
+      const result = await seedDatabase(conn.db);
+      console.log('Seed complete:', result);
+    } finally {
+      conn.close();
+    }
+  })().catch((err) => {
+    console.error('Seed failed:', err);
+    process.exit(1);
+  });
 }

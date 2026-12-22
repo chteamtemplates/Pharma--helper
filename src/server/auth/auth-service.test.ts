@@ -12,14 +12,18 @@ import {
   hashSessionToken,
   verifyPassword,
 } from '../services/auth-service';
+import type { AddressInfo } from 'node:net';
+import type { Request, Response } from 'express';
 import { sessions, users } from '../db/schema';
 import { eq } from 'drizzle-orm';
 import { SlidingWindowRateLimiter } from '../services/rate-limit';
+import { clearSessionCookie, isHttpsRequest, setSessionCookie } from './middleware';
+import { createApiApp } from '../../../server';
 
-function setupTestAuth() {
-  const conn = createDatabase(':memory:');
-  runMigrations(conn.sqlite);
-  seedDatabase(conn.db);
+async function setupTestAuth() {
+  const conn = await createDatabase(':memory:');
+  await runMigrations(conn);
+  await seedDatabase(conn.db);
   const auth = new AuthService(conn.db);
   return { conn, auth };
 }
@@ -36,7 +40,7 @@ test('Argon2id hashes and verifies passwords using explicit Phase 0 cost paramet
 });
 
 test('Public registration always forces student role and rejects duplicates', async () => {
-  const { conn, auth } = setupTestAuth();
+  const { conn, auth } = await setupTestAuth();
   try {
     const created = await auth.registerStudent({
       username: 'Amina.Pharm',
@@ -64,14 +68,14 @@ test('Public registration always forces student role and rejects duplicates', as
       (err: unknown) => err instanceof AuthError && err.statusCode === 409
     );
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
 test('Initial admin claim works once, locks atomically against concurrent claims, and rejects repeated claims', async () => {
-  const { conn, auth } = setupTestAuth();
+  const { conn, auth } = await setupTestAuth();
   try {
-    assert.equal(auth.isAdminClaimed(), false);
+    assert.equal(await auth.isAdminClaimed(), false);
 
     // Simulate two simultaneous initial admin claim requests racing on an unclaimed DB
     const results = await Promise.allSettled([
@@ -99,9 +103,9 @@ test('Initial admin claim works once, locks atomically against concurrent claims
       true
     );
 
-    const admins = conn.db.select().from(users).where(eq(users.role, 'admin')).all();
+    const admins = await conn.db.select().from(users).where(eq(users.role, 'admin')).all();
     assert.equal(admins.length, 1);
-    assert.equal(auth.isAdminClaimed(), true);
+    assert.equal(await auth.isAdminClaimed(), true);
 
     await assert.rejects(
       () =>
@@ -113,7 +117,7 @@ test('Initial admin claim works once, locks atomically against concurrent claims
       (err: unknown) => err instanceof AuthError && err.statusCode === 409
     );
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
@@ -122,7 +126,7 @@ test('ADMIN_INITIAL_PASSWORD only initializes an admin when none exists and neve
   try {
     // Case 1: Admin claimed via UI first; later restart with ADMIN_INITIAL_PASSWORD must NOT overwrite it
     delete process.env.ADMIN_INITIAL_PASSWORD;
-    const setup1 = setupTestAuth();
+    const setup1 = await setupTestAuth();
     try {
       await setup1.auth.claimInitialAdmin({
         username: 'claimed.admin',
@@ -148,15 +152,15 @@ test('ADMIN_INITIAL_PASSWORD only initializes an admin when none exists and neve
         (err: unknown) => err instanceof AuthError && err.statusCode === 401
       );
     } finally {
-      setup1.conn.close();
+      await setup1.conn.close();
     }
 
     // Case 2: Fresh DB bootstrapped via env var; subsequent restart with a changed env password must NOT overwrite it
-    const setup2 = setupTestAuth();
+    const setup2 = await setupTestAuth();
     try {
       process.env.ADMIN_INITIAL_PASSWORD = 'InitialEnvPassword2026!';
       await setup2.auth.syncEnvAdminIfConfigured();
-      assert.equal(setup2.auth.isAdminClaimed(), true);
+      assert.equal(await setup2.auth.isAdminClaimed(), true);
 
       process.env.ADMIN_INITIAL_PASSWORD = 'RotatedEnvPassword9999!';
       await setup2.auth.syncEnvAdminIfConfigured();
@@ -176,7 +180,7 @@ test('ADMIN_INITIAL_PASSWORD only initializes an admin when none exists and neve
         (err: unknown) => err instanceof AuthError && err.statusCode === 401
       );
     } finally {
-      setup2.conn.close();
+      await setup2.conn.close();
     }
   } finally {
     if (prevEnv === undefined) {
@@ -188,7 +192,7 @@ test('ADMIN_INITIAL_PASSWORD only initializes an admin when none exists and neve
 });
 
 test('Login creates hashed session tokens, validates expiry, prunes expired sessions, and revokes cleanly', async () => {
-  const { conn, auth } = setupTestAuth();
+  const { conn, auth } = await setupTestAuth();
   try {
     await auth.registerStudent({
       username: 'yacine99',
@@ -207,33 +211,33 @@ test('Login creates hashed session tokens, validates expiry, prunes expired sess
     const storedHash = hashSessionToken(loginRes.token);
     assert.notEqual(storedHash, loginRes.token);
 
-    const resolved = auth.authenticateSessionToken(loginRes.token);
+    const resolved = await auth.authenticateSessionToken(loginRes.token);
     assert.equal(resolved?.id, loginRes.user.id);
 
     // Create an expired session and verify pruneExpiredSessions deletes only expired rows
-    const expired = auth.createSession(loginRes.user.id, {}, -10_000);
-    const prunedCount = auth.pruneExpiredSessions();
+    const expired = await auth.createSession(loginRes.user.id, {}, -10_000);
+    const prunedCount = await auth.pruneExpiredSessions();
     assert.equal(prunedCount, 1);
 
-    const remainingRows = conn.db
+    const remainingRows = await conn.db
       .select()
       .from(sessions)
       .where(eq(sessions.userId, loginRes.user.id))
       .all();
     assert.equal(remainingRows.length, 1);
-    assert.equal(auth.authenticateSessionToken(expired.rawToken), null);
-    assert.equal(auth.authenticateSessionToken(loginRes.token)?.id, loginRes.user.id);
+    assert.equal(await auth.authenticateSessionToken(expired.rawToken), null);
+    assert.equal((await auth.authenticateSessionToken(loginRes.token))?.id, loginRes.user.id);
 
     // Revoke active session
-    auth.revokeSessionToken(loginRes.token);
-    assert.equal(auth.authenticateSessionToken(loginRes.token), null);
+    await auth.revokeSessionToken(loginRes.token);
+    assert.equal(await auth.authenticateSessionToken(loginRes.token), null);
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
 test('Changing a user role immediately invalidates all of their active sessions', async () => {
-  const { conn, auth } = setupTestAuth();
+  const { conn, auth } = await setupTestAuth();
   try {
     const admin = await auth.claimInitialAdmin({
       username: 'main.admin',
@@ -251,13 +255,13 @@ test('Changing a user role immediately invalidates all of their active sessions'
       username: 'sara.mod',
       password: 'SaraPassword2026',
     });
-    assert.equal(auth.authenticateSessionToken(userLogin.token)?.role, 'student');
+    assert.equal((await auth.authenticateSessionToken(userLogin.token))?.role, 'student');
 
-    const promoted = auth.assignUserRole(admin.id, user.id, 'moderator');
+    const promoted = await auth.assignUserRole(admin.id, user.id, 'moderator');
     assert.equal(promoted.role, 'moderator');
 
     // Existing session issued before role change must be revoked
-    assert.equal(auth.authenticateSessionToken(userLogin.token), null);
+    assert.equal(await auth.authenticateSessionToken(userLogin.token), null);
 
     // Fresh login succeeds with updated role
     const freshLogin = await auth.login({
@@ -266,7 +270,7 @@ test('Changing a user role immediately invalidates all of their active sessions'
     });
     assert.equal(freshLogin.user.role, 'moderator');
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
@@ -290,7 +294,7 @@ test('RBAC cleanly separates student, moderator, and admin permissions', () => {
 });
 
 test('Student can export and delete their account data, while sole admin cannot self-delete', async () => {
-  const { conn, auth } = setupTestAuth();
+  const { conn, auth } = await setupTestAuth();
   try {
     const admin = await auth.claimInitialAdmin({
       username: 'admin1',
@@ -304,22 +308,22 @@ test('Student can export and delete their account data, while sole admin cannot 
       studyYear: 4,
     });
 
-    const exported = auth.exportUserData(student.id);
+    const exported = await auth.exportUserData(student.id);
     assert.equal((exported.profile as { username: string }).username, 'student.export');
     assert.equal('passwordHash' in (exported.profile as Record<string, unknown>), false);
 
-    auth.deleteUserAccount(student.id);
+    await auth.deleteUserAccount(student.id);
     await assert.rejects(
       () => auth.login({ username: 'student.export', password: 'StudentPassword123' }),
       (err: unknown) => err instanceof AuthError && err.statusCode === 401
     );
 
-    assert.throws(
+    await assert.rejects(
       () => auth.deleteUserAccount(admin.id),
       (err: unknown) => err instanceof AuthError && err.statusCode === 409
     );
   } finally {
-    conn.close();
+    await conn.close();
   }
 });
 
@@ -336,4 +340,183 @@ test('SlidingWindowRateLimiter enforces request ceiling and resets after window'
   assert.ok(blocked.retryAfterSeconds >= 1);
 
   assert.equal(limiter.check('ip:1', t0 + 61_000).allowed, true);
+});
+
+test('Proxy HTTPS detection emits Secure; SameSite=None; Partitioned for Cloud Run / AI Studio proxies and SameSite=Lax for local HTTP', () => {
+  function makeMockReq(overrides: {
+    secure?: boolean;
+    protocol?: string;
+    headers?: Record<string, string | string[] | undefined>;
+  }): Request {
+    return {
+      secure: overrides.secure ?? false,
+      protocol: overrides.protocol ?? 'http',
+      headers: overrides.headers ?? {},
+    } as unknown as Request;
+  }
+
+  function captureCookieHeader(req: Request, clear = false): string {
+    const headers = new Map<string, string | string[]>();
+    const res = {
+      getHeader: (name: string) => headers.get(name.toLowerCase()),
+      setHeader: (name: string, val: string | string[]) => {
+        headers.set(name.toLowerCase(), val);
+      },
+    } as unknown as Response;
+
+    if (clear) {
+      clearSessionCookie(req, res);
+    } else {
+      setSessionCookie(req, res, 'test-token-value-123456', new Date(Date.now() + 60_000).toISOString());
+    }
+    const raw = headers.get('set-cookie');
+    return Array.isArray(raw) ? raw.join('; ') : String(raw ?? '');
+  }
+
+  // Plain local HTTP request -> SameSite=Lax without Secure
+  const localReq = makeMockReq({ headers: { host: 'localhost:3000', origin: 'http://localhost:3000' } });
+  assert.equal(isHttpsRequest(localReq), false);
+  const localCookie = captureCookieHeader(localReq);
+  assert.match(localCookie, /SameSite=Lax/);
+  assert.doesNotMatch(localCookie, /Secure/);
+
+  // Multi-hop x-forwarded-proto
+  const xfpReq = makeMockReq({ headers: { 'x-forwarded-proto': 'https, http', host: '127.0.0.1:3000' } });
+  assert.equal(isHttpsRequest(xfpReq), true);
+  const xfpCookie = captureCookieHeader(xfpReq);
+  assert.match(xfpCookie, /Secure/);
+  assert.match(xfpCookie, /SameSite=None/);
+  assert.match(xfpCookie, /Partitioned/);
+
+  // Cloud Run host or HTTPS Origin even if proxy drops X-Forwarded-Proto
+  const cloudRunReq = makeMockReq({
+    headers: {
+      host: 'ais-dev-example.europe-west2.run.app',
+      origin: 'https://ais-dev-example.europe-west2.run.app',
+    },
+  });
+  assert.equal(isHttpsRequest(cloudRunReq), true);
+  const cloudRunCookie = captureCookieHeader(cloudRunReq);
+  assert.match(cloudRunCookie, /Secure; SameSite=None; Partitioned/);
+
+  const clearedCloudRunCookie = captureCookieHeader(cloudRunReq, true);
+  assert.match(clearedCloudRunCookie, /Max-Age=0/);
+  assert.match(clearedCloudRunCookie, /Secure; SameSite=None; Partitioned/);
+});
+
+test('HTTP admin login sets session cookie, authenticates /api/admin/full-backups, and logout invalidates subsequent calls', async () => {
+  const conn = await createDatabase(':memory:');
+  await runMigrations(conn);
+  await seedDatabase(conn.db);
+
+  const { app, authService } = await createApiApp(conn, { skipStartupReconciliation: true });
+  await authService.claimInitialAdmin({
+    username: 'admin',
+    fullName: 'Platform Admin',
+    password: 'StrongAdminPassword2026!',
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Unauthenticated full-backups returns 401 UNAUTHENTICATED
+    const unauthRes = await fetch(`${baseUrl}/api/admin/full-backups`);
+    assert.equal(unauthRes.status, 401);
+    const unauthBody = (await unauthRes.json()) as { code?: string };
+    assert.equal(unauthBody.code, 'UNAUTHENTICATED');
+
+    // 2. Login behind simulated HTTPS proxy emits Partitioned Secure SameSite=None cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-test.europe-west2.run.app',
+        Origin: 'https://ais-dev-test.europe-west2.run.app',
+      },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'StrongAdminPassword2026!',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookieHeader = loginRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookieHeader, /ph_session=/);
+    assert.match(setCookieHeader, /Secure/);
+    assert.match(setCookieHeader, /SameSite=None/);
+    assert.match(setCookieHeader, /Partitioned/);
+
+    const cookiePair = setCookieHeader.split(';')[0] ?? '';
+
+    // 3. Revalidating /api/auth/me and /api/admin/full-backups succeeds with cookie
+    const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as { user: { role: string } | null };
+    assert.equal(meBody.user?.role, 'admin');
+
+    // 3b. Duplicate ph_session cookies (e.g. stale unpartitioned + new Partitioned) still authenticate via valid token
+    const duplicateCookieRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: `ph_session=stale-unpartitioned-token-value-123456; ${cookiePair}` },
+    });
+    assert.equal(duplicateCookieRes.status, 200);
+    const duplicateBody = (await duplicateCookieRes.json()) as {
+      user: { role: string } | null;
+      devAuthDiagnostics?: {
+        phSessionCookieCount: number;
+        cookieDerivedHashExists: boolean;
+        storedHashExists: boolean;
+        storedHashLength: number | null;
+        cookieDerivedHashLength: number | null;
+        encodingType: string;
+        hashEqualityResult: boolean | null;
+        databaseHostnameMatch: boolean | null;
+      };
+    };
+    assert.equal(duplicateBody.user?.role, 'admin');
+    if (duplicateBody.devAuthDiagnostics) {
+      assert.equal(duplicateBody.devAuthDiagnostics.phSessionCookieCount, 2);
+      assert.equal(duplicateBody.devAuthDiagnostics.cookieDerivedHashExists, true);
+      assert.equal(duplicateBody.devAuthDiagnostics.storedHashExists, true);
+      assert.equal(duplicateBody.devAuthDiagnostics.storedHashLength, 64);
+      assert.equal(duplicateBody.devAuthDiagnostics.cookieDerivedHashLength, 64);
+      assert.equal(duplicateBody.devAuthDiagnostics.encodingType, 'sha256-hex');
+      assert.equal(duplicateBody.devAuthDiagnostics.hashEqualityResult, true);
+      assert.equal(duplicateBody.devAuthDiagnostics.databaseHostnameMatch, true);
+    }
+
+    const fullBackupsRes = await fetch(`${baseUrl}/api/admin/full-backups`, {
+      headers: { Cookie: `ph_session=stale-unpartitioned-token-value-123456; ${cookiePair}` },
+    });
+    assert.equal(fullBackupsRes.status, 200);
+
+    // 4. Logout clears cookie and revokes valid session even when shadowed by stale cookie
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: `ph_session=stale-unpartitioned-token-value-123456; ${cookiePair}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutSetCookie = logoutRes.headers.get('set-cookie') ?? '';
+    assert.match(logoutSetCookie, /Max-Age=0/);
+    assert.match(logoutSetCookie, /Partitioned/);
+
+    const afterLogoutRes = await fetch(`${baseUrl}/api/admin/full-backups`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(afterLogoutRes.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    conn.close();
+  }
 });

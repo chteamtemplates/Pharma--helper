@@ -1,16 +1,31 @@
-import React, { useState } from 'react';
-import { Moon, Sun, Languages, ShieldCheck } from 'lucide-react';
-import { BrandMark } from './BrandMark';
+import React, { useEffect, useState } from 'react';
+import { BrandMark, BrandWordmark } from './BrandMark';
+import {
+  IconAnalytics,
+  IconExams,
+  IconMoon,
+  IconPractice,
+  IconRevise,
+  IconSun,
+} from './icons/DuotoneIcons';
 import { Button } from './ui/button';
 import { Input, SelectField } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
-import { useI18n } from '../i18n/I18nContext';
+import { useI18n, type Locale } from '../i18n/I18nContext';
 import { useTheme } from './ThemeProvider';
-import { apiFetch, ApiClientError, type ApiUser, type UniversityItem } from '../lib/api';
+import {
+  apiFetch,
+  ApiClientError,
+  type ApiUser,
+  type DevAuthLoginDiagnostics,
+  type DevAuthMeDiagnostics,
+  type UniversityItem,
+} from '../lib/api';
 
 interface AuthViewProps {
   adminClaimed: boolean;
   universities: UniversityItem[];
+  sessionNotice?: string | null;
   onAuthenticated: (user: ApiUser) => void;
   onAdminClaimed: () => void;
 }
@@ -18,6 +33,7 @@ interface AuthViewProps {
 export function AuthView({
   adminClaimed,
   universities,
+  sessionNotice,
   onAuthenticated,
   onAdminClaimed,
 }: AuthViewProps) {
@@ -46,20 +62,94 @@ export function AuthView({
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
 
+  // Development-only safe auth diagnostics (no tokens, cookies, passwords, hashes, or DB secrets)
+  const isDevDiag = import.meta.env.DEV;
+  const [loginDiag, setLoginDiag] = useState<DevAuthLoginDiagnostics | null>(null);
+  const [meDiag, setMeDiag] = useState<DevAuthMeDiagnostics | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagChecking, setDiagChecking] = useState(false);
+
+  async function refreshMeDiagnostics() {
+    if (!isDevDiag) return;
+    setDiagChecking(true);
+    setDiagError(null);
+    try {
+      const meRes = await apiFetch<{
+        user: ApiUser | null;
+        devAuthDiagnostics?: DevAuthMeDiagnostics;
+      }>('/api/auth/me');
+      if (meRes.devAuthDiagnostics) {
+        setMeDiag(meRes.devAuthDiagnostics);
+      }
+    } catch (err) {
+      setDiagError(err instanceof ApiClientError ? `HTTP ${err.status}: ${err.message}` : 'Diagnostics check failed');
+    } finally {
+      setDiagChecking(false);
+    }
+  }
+
+  useEffect(() => {
+    if (isDevDiag) {
+      void refreshMeDiagnostics();
+    }
+  }, [isDevDiag]);
+
+  async function verifyPersistedSession(fallbackUser: ApiUser): Promise<ApiUser> {
+    const meRes = await apiFetch<{
+      user: ApiUser | null;
+      devAuthDiagnostics?: DevAuthMeDiagnostics;
+    }>('/api/auth/me');
+    if (isDevDiag && meRes.devAuthDiagnostics) {
+      setMeDiag(meRes.devAuthDiagnostics);
+    }
+    if (!meRes.user) {
+      throw new ApiClientError(t('auth.sessionCookieError'), 401, 'SESSION_COOKIE_BLOCKED');
+    }
+    return meRes.user ?? fallbackUser;
+  }
+
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
+    setDiagError(null);
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ user: ApiUser }>('/api/auth/login', {
+      const res = await apiFetch<{
+        user: ApiUser;
+        devAuthDiagnostics?: DevAuthLoginDiagnostics;
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           username: loginUsername,
           password: loginPassword,
         }),
       });
-      onAuthenticated(res.user);
+      if (isDevDiag && res.devAuthDiagnostics) {
+        setLoginDiag(res.devAuthDiagnostics);
+      }
+      const verifiedUser = await verifyPersistedSession(res.user);
+      onAuthenticated(verifiedUser);
     } catch (err) {
+      if (isDevDiag && err instanceof ApiClientError) {
+        const serverDiag = err.data?.devAuthDiagnostics as DevAuthLoginDiagnostics | undefined;
+        if (serverDiag) {
+          setLoginDiag(serverDiag);
+        } else if (err.code !== 'SESSION_COOKIE_BLOCKED') {
+          setLoginDiag({
+            at: new Date().toISOString(),
+            loginHttpStatus: err.status,
+            cookieIssued: false,
+            cookieAttributes: null,
+            sessionInsertedInDb: false,
+            requestOrigin: typeof window !== 'undefined' ? window.location.origin : null,
+            requestHost: typeof window !== 'undefined' ? window.location.host : null,
+            forwardedHost: null,
+            xForwardedProto: null,
+            isHttpsRequest: typeof window !== 'undefined' ? window.location.protocol === 'https:' : false,
+            errorCode: err.code ?? 'HTTP_ERROR',
+          });
+        }
+      }
       setErrorMsg(err instanceof ApiClientError ? err.message : 'Login failed');
     } finally {
       setSubmitting(false);
@@ -79,11 +169,12 @@ export function AuthView({
           fullName: regFullName,
           studyYear: Number(regYear),
           universityId: regUniversityId || null,
-          preferredLocale: locale,
+          preferredLocale: locale === 'ar' ? 'ar' : 'fr',
           password: regPassword,
         }),
       });
-      onAuthenticated(res.user);
+      const verifiedUser = await verifyPersistedSession(res.user);
+      onAuthenticated(verifiedUser);
     } catch (err) {
       setErrorMsg(err instanceof ApiClientError ? err.message : 'Registration failed');
     } finally {
@@ -106,7 +197,8 @@ export function AuthView({
         }),
       });
       onAdminClaimed();
-      onAuthenticated(res.user);
+      const verifiedUser = await verifyPersistedSession(res.user);
+      onAuthenticated(verifiedUser);
     } catch (err) {
       setErrorMsg(err instanceof ApiClientError ? err.message : 'Admin setup failed');
     } finally {
@@ -116,69 +208,102 @@ export function AuthView({
 
   return (
     <div className="min-h-screen bg-[var(--ph-bg)] text-[var(--ph-text)] flex flex-col">
-      <div className="border-b border-[var(--ph-border)] bg-[var(--ph-surface)]">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <BrandMark className="w-8 h-8 shrink-0" />
-            <span className="text-lg font-bold tracking-tight whitespace-nowrap shrink-0">
-              {t('brand.name')}
-            </span>
+      <header className="sticky top-0 z-20 border-b border-[var(--ph-border)] ph-header-glass">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark className="h-7 w-7 shrink-0" />
+            <BrandWordmark className="text-base" />
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setLocale(locale === 'fr' ? 'ar' : 'fr')}
-              aria-label="Switch language"
+            <div
+              role="group"
+              translate="no"
+              aria-label={t('common.switchLanguage')}
+              className="notranslate inline-flex rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] p-0.5"
             >
-              <Languages className="w-4 h-4" />
-              <span>{locale === 'fr' ? t('common.languageAr') : t('common.languageFr')}</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
+              {(
+                [
+                  { value: 'fr', label: 'FR', dir: 'ltr' },
+                  { value: 'ar', label: 'ع', dir: 'rtl' },
+                  { value: 'en', label: 'EN', dir: 'ltr' },
+                ] as Array<{ value: Locale; label: string; dir: 'ltr' | 'rtl' }>
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  translate="no"
+                  dir={opt.dir}
+                  onClick={() => setLocale(opt.value)}
+                  className={`notranslate rounded-[var(--ph-radius-badge)] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    locale === opt.value
+                      ? 'bg-[var(--ph-primary)] text-white'
+                      : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
               onClick={toggleTheme}
-              aria-label="Toggle theme"
+              aria-label={theme === 'dark' ? t('common.themeLight') : t('common.themeDark')}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text-muted)] hover:border-[var(--ph-border-strong)] hover:text-[var(--ph-text)] transition-colors cursor-pointer"
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              <span>{theme === 'dark' ? t('common.themeLight') : t('common.themeDark')}</span>
-            </Button>
+              {theme === 'dark' ? <IconSun className="h-4 w-4" /> : <IconMoon className="h-4 w-4" />}
+            </button>
           </div>
         </div>
-      </div>
+      </header>
 
-      <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 py-8 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-        <section className="lg:col-span-6 space-y-6">
+      <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 py-10 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start ph-view-enter">
+        <section className="lg:col-span-6 space-y-7 pt-2">
           <div className="space-y-3">
-            <p className="text-xs font-semibold text-[var(--ph-primary)] tracking-wide">
-              {t('common.phaseRoadmap')}
+            <p className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[var(--ph-primary-text)]">
+              {t('auth.academicScopeBadge')}
             </p>
-            <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-balance">
+            <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight leading-[1.15] text-balance">
               {t('brand.tagline')}
             </h1>
-            <p className="text-base text-[var(--ph-text-muted)] leading-relaxed max-w-xl">
+            <p className="text-[15px] text-[var(--ph-text-muted)] leading-relaxed max-w-lg">
               {t('home.phaseStatusBody')}
             </p>
           </div>
 
-          <div className="border border-[var(--ph-border)] bg-[var(--ph-surface)] rounded-xl p-5 space-y-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ph-accent)]">
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>{t('common.demoBadge')}</span>
-            </div>
-            <p className="text-sm text-[var(--ph-text-muted)] leading-relaxed">
-              {t('brand.demoNotice')}
-            </p>
-            <div className="pt-2 border-t border-[var(--ph-border)] flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--ph-text-subtle)]">
-              <span>SQLite WAL + FTS5</span>
-              <span aria-hidden="true">·</span>
-              <span>Argon2id + RBAC</span>
-              <span aria-hidden="true">·</span>
-              <span>FR / AR RTL</span>
-              <span aria-hidden="true">·</span>
-              <span>Years 1–6</span>
-            </div>
-          </div>
+          <ul className="space-y-3.5 max-w-md border-t border-[var(--ph-border)] pt-6">
+            <li className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconPractice className="h-4 w-4" />
+              </span>
+              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
+                {t('practice.phase1Desc')}
+              </span>
+            </li>
+            <li className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconExams className="h-4 w-4" />
+              </span>
+              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
+                {t('exams.subtitle')}
+              </span>
+            </li>
+            <li className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconRevise className="h-4 w-4" />
+              </span>
+              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
+                {t('revise.subtitle')}
+              </span>
+            </li>
+            <li className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconAnalytics className="h-4 w-4" />
+              </span>
+              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
+                {t('auth.highlightsLine')}
+              </span>
+            </li>
+          </ul>
         </section>
 
         <section className="lg:col-span-6">
@@ -197,6 +322,15 @@ export function AuthView({
                   <TabsTrigger value="claim">{t('auth.tabAdminSetup')}</TabsTrigger>
                 ) : null}
               </TabsList>
+
+              {!errorMsg && sessionNotice ? (
+                <div
+                  role="status"
+                  className="mb-5 rounded-lg border border-[var(--ph-primary)] bg-[var(--ph-primary-soft)] px-4 py-3 text-sm text-[var(--ph-text)]"
+                >
+                  {sessionNotice}
+                </div>
+              ) : null}
 
               {errorMsg ? (
                 <div
@@ -411,6 +545,182 @@ export function AuthView({
               ) : null}
             </Tabs>
           </div>
+
+          {isDevDiag ? (
+            <div
+              data-testid="dev-auth-diagnostics"
+              className="mt-5 rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-5 text-xs space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--ph-border)] pb-2">
+                <span className="font-semibold text-sm">Auth Cookie Diagnostics (Dev Only)</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void refreshMeDiagnostics()}
+                  disabled={diagChecking}
+                >
+                  {diagChecking ? 'Checking...' : 'Check /api/auth/me'}
+                </Button>
+              </div>
+
+              {diagError ? (
+                <div className="text-[var(--ph-danger)] font-medium">{diagError}</div>
+              ) : null}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 font-mono">
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Browser Origin: </span>
+                  <span>{typeof window !== 'undefined' ? window.location.origin : 'n/a'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Embedded in iframe: </span>
+                  <span>{typeof window !== 'undefined' ? String(window.self !== window.top) : 'n/a'}</span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Login HTTP Status: </span>
+                  <span>{(loginDiag ?? meDiag?.lastLoginTrace)?.loginHttpStatus ?? '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Server Issued Cookie: </span>
+                  <span>
+                    {(loginDiag ?? meDiag?.lastLoginTrace)
+                      ? String((loginDiag ?? meDiag?.lastLoginTrace)!.cookieIssued)
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Session Inserted In Turso: </span>
+                  <span>
+                    {(loginDiag ?? meDiag?.lastLoginTrace)
+                      ? String((loginDiag ?? meDiag?.lastLoginTrace)!.sessionInsertedInDb)
+                      : '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Cookie Path: </span>
+                  <span>{(loginDiag ?? meDiag?.lastLoginTrace)?.cookieAttributes?.path ?? '—'}</span>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <span className="text-[var(--ph-text-muted)]">Cookie Attributes: </span>
+                  <span>
+                    {(loginDiag ?? meDiag?.lastLoginTrace)?.cookieAttributes
+                      ? `HttpOnly=${(loginDiag ?? meDiag?.lastLoginTrace)!.cookieAttributes!.httpOnly}, Secure=${(loginDiag ?? meDiag?.lastLoginTrace)!.cookieAttributes!.secure}, SameSite=${(loginDiag ?? meDiag?.lastLoginTrace)!.cookieAttributes!.sameSite}, Partitioned=${(loginDiag ?? meDiag?.lastLoginTrace)!.cookieAttributes!.partitioned}, Path=${(loginDiag ?? meDiag?.lastLoginTrace)!.cookieAttributes!.path}`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">GET /api/auth/me Status: </span>
+                  <span>{meDiag?.meHttpStatus ?? '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">ph_session Present On /me: </span>
+                  <span>
+                    {meDiag
+                      ? `${meDiag.phSessionCookiePresent} (rawHeader=${meDiag.rawCookieHeaderHasPhSession}, count=${meDiag.phSessionCookieCount})`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Stored Hash Exists / Len: </span>
+                  <span>
+                    {meDiag
+                      ? `${meDiag.storedHashExists} (len=${meDiag.storedHashLength ?? 'null'})`
+                      : '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Cookie Hash Exists / Len: </span>
+                  <span>
+                    {meDiag
+                      ? `${meDiag.cookieDerivedHashExists} (len=${meDiag.cookieDerivedHashLength ?? 'null'}, tokenLen=${meDiag.cookieTokenLength ?? 'null'})`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Encoding / Hash Equal: </span>
+                  <span>
+                    {meDiag
+                      ? `${meDiag.encodingType} / equal=${String(meDiag.hashEqualityResult)} (idx=${String(meDiag.matchedCandidateIndex)})`
+                      : '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Session Hash In Turso: </span>
+                  <span>{meDiag ? String(meDiag.sessionHashExistsInDb) : '—'}</span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Session Expired: </span>
+                  <span>{meDiag ? String(meDiag.sessionExpired) : '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Authentication Succeeded: </span>
+                  <span>{meDiag ? String(meDiag.authenticationSucceeded) : '—'}</span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Failure Reason: </span>
+                  <span>{meDiag?.failureReason ?? '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">DB Hostname Match: </span>
+                  <span>
+                    {meDiag
+                      ? `${String(meDiag.databaseHostnameMatch)} (${meDiag.dbHostname})`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Server Origin Header: </span>
+                  <span>{meDiag?.requestOrigin ?? (loginDiag ?? meDiag?.lastLoginTrace)?.requestOrigin ?? 'null'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Server Host / Forwarded: </span>
+                  <span>
+                    {meDiag
+                      ? `${meDiag.requestHost ?? 'null'} / ${meDiag.forwardedHost ?? 'null'}`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">X-Forwarded-Proto: </span>
+                  <span>{meDiag?.xForwardedProto ?? (loginDiag ?? meDiag?.lastLoginTrace)?.xForwardedProto ?? 'null'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Server isHttpsRequest(): </span>
+                  <span>
+                    {meDiag
+                      ? String(meDiag.isHttpsRequest)
+                      : loginDiag
+                        ? String(loginDiag.isHttpsRequest)
+                        : '—'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">DB Provider / Mode: </span>
+                  <span>{meDiag ? `${meDiag.dbProvider} (${meDiag.dbMode})` : '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--ph-text-muted)]">Last Login Row Still In DB: </span>
+                  <span>
+                    {meDiag
+                      ? `exists=${meDiag.lastLoginSessionStillInDb}, expired=${meDiag.lastLoginSessionExpired}`
+                      : '—'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : null}
         </section>
       </main>
     </div>

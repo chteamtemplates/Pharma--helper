@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { snapshotCoordinationMutex } from './snapshot-lock';
 
 export interface StoragePutResult {
   key: string;
@@ -38,9 +39,11 @@ export class LocalFilesystemStorage implements StorageProvider {
 
   async put(key: string, data: Buffer): Promise<StoragePutResult> {
     const targetPath = this.resolveSafeKey(key);
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
-    await fs.writeFile(targetPath, data);
-    return { key, sizeBytes: data.byteLength };
+    return snapshotCoordinationMutex.runExclusive(async () => {
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, data);
+      return { key, sizeBytes: data.byteLength };
+    });
   }
 
   async get(key: string): Promise<Buffer | null> {
@@ -57,13 +60,15 @@ export class LocalFilesystemStorage implements StorageProvider {
 
   async delete(key: string): Promise<void> {
     const targetPath = this.resolveSafeKey(key);
-    try {
-      await fs.unlink(targetPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
+    return snapshotCoordinationMutex.runExclusive(async () => {
+      try {
+        await fs.unlink(targetPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
+        }
       }
-    }
+    });
   }
 
   async exists(key: string): Promise<boolean> {

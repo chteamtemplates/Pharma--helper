@@ -1,24 +1,104 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { I18nProvider, useI18n } from './i18n/I18nContext';
 import { AuthView } from './components/AuthView';
 import { AppShell, type AppRoute } from './components/AppShell';
 import { StudentDashboard } from './components/StudentDashboard';
 import { CurriculumBrowser } from './components/CurriculumBrowser';
+import { PracticeWorkspace } from './components/PracticeWorkspace';
+import { ExamSimulatorWorkspace } from './components/ExamSimulatorWorkspace';
+import { RevisionWorkspace } from './components/RevisionWorkspace';
+import { AnalyticsWorkspace } from './components/AnalyticsWorkspace';
 import { ProfileSettings } from './components/ProfileSettings';
 import { AdminConsole } from './components/AdminConsole';
-import { apiFetch, type ApiUser, type ModuleItem, type UniversityItem } from './lib/api';
+import { BrandMark, BrandWordmark } from './components/BrandMark';
+import {
+  apiFetch,
+  subscribeUnauthenticatedResponse,
+  type ApiUser,
+  type ExamAttemptDetail,
+  type ExamAttemptSummary,
+  type ModuleItem,
+  type UniversityItem,
+} from './lib/api';
+import { disconnectAdminGoogleDrive } from './lib/adminDriveDiscoveryAuth';
+
+const VALID_ROUTES = new Set<AppRoute>([
+  'home',
+  'practice',
+  'exams',
+  'revise',
+  'analytics',
+  'library',
+  'me',
+  'admin',
+]);
+
+function readRouteFromHash(): AppRoute {
+  if (typeof window === 'undefined') return 'home';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim() as AppRoute;
+  return VALID_ROUTES.has(raw) ? raw : 'home';
+}
 
 function PharmaHelperRoot() {
-  const { setLocale } = useI18n();
+  const { setLocale, t } = useI18n();
   const { setTheme } = useTheme();
 
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<ApiUser | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [adminClaimed, setAdminClaimed] = useState(true);
   const [universities, setUniversities] = useState<UniversityItem[]>([]);
   const [modules, setModules] = useState<ModuleItem[]>([]);
-  const [activeRoute, setActiveRoute] = useState<AppRoute>('home');
+  const [activeRoute, setActiveRoute] = useState<AppRoute>(() => readRouteFromHash());
+  const [activeExamAttempt, setActiveExamAttempt] = useState<ExamAttemptSummary | null>(null);
+  const revalidatingRef = useRef(false);
+  const lastRevalidatedAtRef = useRef(0);
+  const [pendingPracticeRetry, setPendingPracticeRetry] = useState<{
+    questionIds: string[];
+    nonce: number;
+  } | null>(null);
+  const [pendingPracticeTarget, setPendingPracticeTarget] = useState<{
+    studyYear: number;
+    moduleId: string;
+    chapterId: string | null;
+    filter: 'all' | 'incorrect';
+    nonce: number;
+  } | null>(null);
+  const [pendingExamTarget, setPendingExamTarget] = useState<{
+    studyYear: number;
+    moduleId: string;
+    chapterId: string | null;
+    nonce: number;
+  } | null>(null);
+  const [libraryTabRequest, setLibraryTabRequest] = useState<{
+    tab: 'drive' | 'curriculum';
+    nonce: number;
+  } | null>(null);
+
+  const navigate = useCallback(
+    (nextRoute: AppRoute, opts?: { libraryTab?: 'drive' | 'curriculum' }) => {
+      if (nextRoute === 'library' && opts?.libraryTab) {
+        setLibraryTabRequest({ tab: opts.libraryTab, nonce: Date.now() });
+      }
+      setActiveRoute(nextRoute);
+      if (typeof window !== 'undefined') {
+        const targetHash = `#${nextRoute}`;
+        if (window.location.hash !== targetHash) {
+          window.history.replaceState(null, '', targetHash);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    function onHashChange() {
+      setActiveRoute(readRouteFromHash());
+    }
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const loadCurriculum = useCallback(async () => {
     const [univRes, modRes] = await Promise.all([
@@ -28,6 +108,48 @@ function PharmaHelperRoot() {
     setUniversities(univRes.universities);
     setModules(modRes.modules);
   }, []);
+
+  const refreshActiveExam = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ activeAttempt: ExamAttemptDetail | null }>(
+        '/api/exams/attempts/active'
+      );
+      setActiveExamAttempt(res.activeAttempt ? res.activeAttempt.attempt : null);
+    } catch {
+      setActiveExamAttempt(null);
+    }
+  }, []);
+
+  const revalidateSession = useCallback(
+    async (opts?: { fromUnauthorized?: boolean }) => {
+      if (revalidatingRef.current) return;
+      revalidatingRef.current = true;
+      try {
+        const [meRes, setupRes] = await Promise.all([
+          apiFetch<{ user: ApiUser | null }>('/api/auth/me'),
+          apiFetch<{ adminClaimed: boolean }>('/api/auth/setup-status'),
+        ]);
+        lastRevalidatedAtRef.current = Date.now();
+        setAdminClaimed(setupRes.adminClaimed);
+
+        if (meRes.user) {
+          setUser(meRes.user);
+          setAuthNotice(null);
+        } else {
+          setUser(null);
+          setActiveExamAttempt(null);
+          if (opts?.fromUnauthorized) {
+            setAuthNotice(t('auth.sessionExpiredNotice'));
+          }
+        }
+      } catch {
+        // Preserve current state on transient network failure during background revalidation
+      } finally {
+        revalidatingRef.current = false;
+      }
+    },
+    [t]
+  );
 
   useEffect(() => {
     let active = true;
@@ -39,15 +161,28 @@ function PharmaHelperRoot() {
         ]);
         if (!active) return;
 
+        lastRevalidatedAtRef.current = Date.now();
         setAdminClaimed(setupRes.adminClaimed);
         if (meRes.user) {
           setUser(meRes.user);
-          if (meRes.user.preferredLocale === 'fr' || meRes.user.preferredLocale === 'ar') {
+          setAuthNotice(null);
+          const savedLocalLocale =
+            typeof window !== 'undefined' ? window.localStorage.getItem('ph_locale') : null;
+          if (
+            !savedLocalLocale &&
+            (meRes.user.preferredLocale === 'fr' || meRes.user.preferredLocale === 'ar')
+          ) {
             setLocale(meRes.user.preferredLocale);
           }
-          if (meRes.user.preferredTheme === 'light' || meRes.user.preferredTheme === 'dark') {
+          const savedLocalTheme =
+            typeof window !== 'undefined' ? window.localStorage.getItem('ph_theme') : null;
+          if (
+            !savedLocalTheme &&
+            (meRes.user.preferredTheme === 'light' || meRes.user.preferredTheme === 'dark')
+          ) {
             setTheme(meRes.user.preferredTheme);
           }
+          await refreshActiveExam();
         }
         await loadCurriculum();
       } finally {
@@ -58,24 +193,102 @@ function PharmaHelperRoot() {
     return () => {
       active = false;
     };
-  }, [loadCurriculum, setLocale, setTheme]);
+  }, [loadCurriculum, refreshActiveExam, setLocale, setTheme]);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsubscribe = subscribeUnauthenticatedResponse(() => {
+      void revalidateSession({ fromUnauthorized: true });
+    });
+    function maybeRevalidateOnFocus() {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (Date.now() - lastRevalidatedAtRef.current < 15_000) return;
+      void revalidateSession({ fromUnauthorized: true });
+    }
+    window.addEventListener('focus', maybeRevalidateOnFocus);
+    document.addEventListener('visibilitychange', maybeRevalidateOnFocus);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', maybeRevalidateOnFocus);
+      document.removeEventListener('visibilitychange', maybeRevalidateOnFocus);
+    };
+  }, [revalidateSession, user]);
 
   async function handleLogout() {
-    await apiFetch('/api/auth/logout', { method: 'POST' });
-    setUser(null);
-    setActiveRoute('home');
+    try {
+      await disconnectAdminGoogleDrive();
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Always clear local session state even if server session was already invalidated
+    } finally {
+      setUser(null);
+      setActiveExamAttempt(null);
+      setAuthNotice(null);
+      navigate('home');
+      try {
+        const setupRes = await apiFetch<{ adminClaimed: boolean }>('/api/auth/setup-status');
+        setAdminClaimed(setupRes.adminClaimed);
+      } catch {
+        // Ignore transient error refreshing setup status on logout
+      }
+    }
   }
 
   function handleAuthenticated(nextUser: ApiUser) {
+    lastRevalidatedAtRef.current = Date.now();
+    setAuthNotice(null);
     setUser(nextUser);
-    setActiveRoute('home');
+    const savedLocalLocale =
+      typeof window !== 'undefined' ? window.localStorage.getItem('ph_locale') : null;
+    if (
+      !savedLocalLocale &&
+      (nextUser.preferredLocale === 'fr' || nextUser.preferredLocale === 'ar')
+    ) {
+      setLocale(nextUser.preferredLocale);
+    }
+    const savedLocalTheme =
+      typeof window !== 'undefined' ? window.localStorage.getItem('ph_theme') : null;
+    if (
+      !savedLocalTheme &&
+      (nextUser.preferredTheme === 'light' || nextUser.preferredTheme === 'dark')
+    ) {
+      setTheme(nextUser.preferredTheme);
+    }
+    navigate('home');
     void loadCurriculum();
+    void refreshActiveExam();
+  }
+
+  function handleRetryIncorrectFromExam(questionIds: string[]) {
+    if (questionIds.length === 0) return;
+    setPendingPracticeRetry({ questionIds, nonce: Date.now() });
+    navigate('practice');
+  }
+
+  function handlePracticeTargetFromAnalytics(target: {
+    studyYear: number;
+    moduleId: string;
+    chapterId: string | null;
+    filter: 'all' | 'incorrect';
+  }) {
+    setPendingPracticeTarget({ ...target, nonce: Date.now() });
+    navigate('practice');
+  }
+
+  function handleExamTarget(target: {
+    studyYear: number;
+    moduleId: string;
+    chapterId: string | null;
+  }) {
+    setPendingExamTarget({ ...target, nonce: Date.now() });
+    navigate('exams');
   }
 
   if (booting) {
     return (
-      <div className="min-h-screen bg-[var(--ph-bg)] text-[var(--ph-text)] flex items-center justify-center p-6">
-        <p className="text-sm text-[var(--ph-text-muted)]">Pharma-Helper...</p>
+      <div className="min-h-screen bg-[var(--ph-bg)] text-[var(--ph-text)] flex flex-col items-center justify-center gap-3 p-6">
+        <BrandMark className="h-10 w-10" />
+        <BrandWordmark className="text-lg" />
       </div>
     );
   }
@@ -85,6 +298,7 @@ function PharmaHelperRoot() {
       <AuthView
         adminClaimed={adminClaimed}
         universities={universities}
+        sessionNotice={authNotice}
         onAuthenticated={handleAuthenticated}
         onAdminClaimed={() => setAdminClaimed(true)}
       />
@@ -96,24 +310,80 @@ function PharmaHelperRoot() {
   return (
     <AppShell
       user={user}
+      modules={modules}
       activeRoute={activeRoute}
-      onNavigate={setActiveRoute}
+      onNavigate={navigate}
+      onOpenPracticeTarget={handlePracticeTargetFromAnalytics}
       onLogout={handleLogout}
     >
       {activeRoute === 'home' ? (
-        <StudentDashboard user={user} modules={modules} onNavigate={setActiveRoute} />
+        <StudentDashboard
+          user={user}
+          universities={universities}
+          modules={modules}
+          activeExamAttempt={activeExamAttempt}
+          onNavigate={navigate}
+          onOpenPracticeTarget={handlePracticeTargetFromAnalytics}
+          onOpenExamTarget={handleExamTarget}
+        />
       ) : null}
 
       {activeRoute === 'practice' ? (
-        <CurriculumBrowser mode="practice" defaultYear={user.studyYear} modules={modules} />
+        <PracticeWorkspace
+          defaultYear={user.studyYear}
+          userUniversityId={user.universityId}
+          universities={universities}
+          modules={modules}
+          pendingRetryRequest={pendingPracticeRetry}
+          onRetryConsumed={() => setPendingPracticeRetry(null)}
+          pendingTargetFilter={pendingPracticeTarget}
+          onTargetFilterConsumed={() => setPendingPracticeTarget(null)}
+          onOpenAnalytics={() => navigate('analytics')}
+        />
+      ) : null}
+
+      {activeRoute === 'exams' ? (
+        <ExamSimulatorWorkspace
+          defaultYear={user.studyYear}
+          userUniversityId={user.universityId}
+          universities={universities}
+          modules={modules}
+          pendingExamTarget={pendingExamTarget}
+          onExamTargetConsumed={() => setPendingExamTarget(null)}
+          onRetryIncorrectQuestions={handleRetryIncorrectFromExam}
+          onActiveAttemptChange={setActiveExamAttempt}
+        />
       ) : null}
 
       {activeRoute === 'revise' ? (
-        <CurriculumBrowser mode="revise" defaultYear={user.studyYear} modules={modules} />
+        <RevisionWorkspace
+          defaultYear={user.studyYear}
+          modules={modules}
+          onNavigate={navigate}
+        />
+      ) : null}
+
+      {activeRoute === 'analytics' ? (
+        <AnalyticsWorkspace
+          defaultYear={user.studyYear}
+          userPreferredTimezone={user.preferredTimezone}
+          onPracticeTarget={handlePracticeTargetFromAnalytics}
+          onOpenRevision={() => navigate('revise')}
+        />
       ) : null}
 
       {activeRoute === 'library' ? (
-        <CurriculumBrowser mode="library" defaultYear={user.studyYear} modules={modules} />
+        <CurriculumBrowser
+          mode="library"
+          defaultYear={user.studyYear}
+          userUniversityId={user.universityId}
+          universities={universities}
+          modules={modules}
+          libraryTabRequest={libraryTabRequest}
+          onOpenPracticeTarget={handlePracticeTargetFromAnalytics}
+          onOpenExamTarget={handleExamTarget}
+          onOpenRevision={() => navigate('revise')}
+        />
       ) : null}
 
       {activeRoute === 'me' ? (
@@ -123,7 +393,8 @@ function PharmaHelperRoot() {
           onUserUpdated={setUser}
           onAccountDeleted={() => {
             setUser(null);
-            setActiveRoute('home');
+            setActiveExamAttempt(null);
+            navigate('home');
           }}
         />
       ) : null}
@@ -131,6 +402,7 @@ function PharmaHelperRoot() {
       {activeRoute === 'admin' && canAccessStaffConsole ? (
         <AdminConsole
           user={user}
+          universities={universities}
           modules={modules}
           onCurriculumChanged={loadCurriculum}
         />

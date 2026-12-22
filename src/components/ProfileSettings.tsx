@@ -5,7 +5,18 @@ import { Dialog, DialogContent } from './ui/dialog';
 import { Input, SelectField } from './ui/input';
 import { useI18n, type Locale } from '../i18n/I18nContext';
 import { useTheme, type ThemeMode } from './ThemeProvider';
-import { apiFetch, ApiClientError, type ApiUser, type UniversityItem } from '../lib/api';
+import { apiFetch, ApiClientError, getBrowserTimeZone, type ApiUser, type UniversityItem } from '../lib/api';
+
+const COMMON_IANA_TIMEZONES = [
+  'Africa/Algiers',
+  'Europe/Paris',
+  'Africa/Tunis',
+  'Africa/Casablanca',
+  'UTC',
+  'Europe/London',
+  'Asia/Riyadh',
+  'America/New_York',
+];
 
 interface ProfileSettingsProps {
   user: ApiUser;
@@ -27,10 +38,20 @@ export function ProfileSettings({
   const [email, setEmail] = useState(user.email ?? '');
   const [studyYear, setStudyYear] = useState(String(user.studyYear));
   const [universityId, setUniversityId] = useState(user.universityId ?? '');
+  const [preferredTimezone, setPreferredTimezone] = useState(user.preferredTimezone ?? '');
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  const detectedTz = getBrowserTimeZone();
+  const timezoneOptions = Array.from(
+    new Set(
+      [...COMMON_IANA_TIMEZONES, detectedTz, preferredTimezone].filter(
+        (z): z is string => Boolean(z && z.trim())
+      )
+    )
+  );
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -44,8 +65,9 @@ export function ProfileSettings({
           email: email.trim() ? email.trim() : null,
           studyYear: Number(studyYear),
           universityId: universityId || null,
-          preferredLocale: locale,
+          preferredLocale: locale === 'ar' ? 'ar' : 'fr',
           preferredTheme: theme,
+          preferredTimezone: preferredTimezone.trim() ? preferredTimezone.trim() : null,
         }),
       });
       onUserUpdated(res.user);
@@ -126,7 +148,12 @@ export function ProfileSettings({
         <div className="space-y-1 border-b border-[var(--ph-border)] pb-4">
           <h2 className="text-base font-semibold">{t('profile.accountInfo')}</h2>
           <p className="text-xs text-[var(--ph-text-subtle)]">
-            @{user.username} · {user.role} · {user.permissions.join(', ')}
+            <span dir="ltr">@{user.username}</span> ·{' '}
+            {user.role === 'admin'
+              ? t('common.roleAdmin')
+              : user.role === 'moderator'
+                ? t('common.roleModerator')
+                : t('common.roleStudent')}
           </p>
         </div>
 
@@ -195,7 +222,7 @@ export function ProfileSettings({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label htmlFor="prof-lang" className="block text-sm font-medium mb-1.5">
-              {t('common.languageFr')} / {t('common.languageAr')}
+              {t('common.switchLanguage')}
             </label>
             <SelectField
               id="prof-lang"
@@ -204,6 +231,7 @@ export function ProfileSettings({
             >
               <option value="fr">{t('common.languageFr')} (LTR)</option>
               <option value="ar">{t('common.languageAr')} (RTL)</option>
+              <option value="en">{t('common.languageEn')} (LTR)</option>
             </SelectField>
           </div>
 
@@ -220,6 +248,36 @@ export function ProfileSettings({
               <option value="dark">{t('common.themeDark')}</option>
             </SelectField>
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="prof-timezone" className="block text-sm font-medium">
+              {t('profile.timezoneLabel')}
+            </label>
+            <button
+              type="button"
+              onClick={() => setPreferredTimezone(detectedTz)}
+              className="text-xs font-medium text-[var(--ph-primary)] hover:underline cursor-pointer"
+            >
+              {t('profile.timezoneDetectBtn')} ({detectedTz})
+            </button>
+          </div>
+          <SelectField
+            id="prof-timezone"
+            value={preferredTimezone}
+            onChange={(e) => setPreferredTimezone(e.target.value)}
+          >
+            <option value="">
+              {t('profile.timezoneAutoOption')} ({detectedTz})
+            </option>
+            {timezoneOptions.map((tz) => (
+              <option key={tz} value={tz}>
+                {tz}
+              </option>
+            ))}
+          </SelectField>
+          <p className="text-xs text-[var(--ph-text-subtle)]">{t('profile.timezoneHint')}</p>
         </div>
 
         <div className="pt-2">

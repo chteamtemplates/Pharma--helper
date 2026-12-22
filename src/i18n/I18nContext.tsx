@@ -1,14 +1,14 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import frMessages from './messages/fr.json';
 import arMessages from './messages/ar.json';
+import enMessages from './messages/en.json';
 
-export type Locale = 'fr' | 'ar';
+export type Locale = 'fr' | 'ar' | 'en';
 
-type Messages = typeof frMessages;
-
-const CATALOGS: Record<Locale, Messages> = {
-  fr: frMessages,
-  ar: arMessages,
+const CATALOGS: Record<Locale, Record<string, unknown>> = {
+  fr: frMessages as unknown as Record<string, unknown>,
+  ar: arMessages as unknown as Record<string, unknown>,
+  en: enMessages as unknown as Record<string, unknown>,
 };
 
 interface I18nContextValue {
@@ -20,17 +20,17 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
-function resolvePath(obj: unknown, path: string): string {
+function resolvePathOptional(obj: unknown, path: string): string | null {
   const parts = path.split('.');
   let current: unknown = obj;
   for (const part of parts) {
     if (current && typeof current === 'object' && part in current) {
       current = (current as Record<string, unknown>)[part];
     } else {
-      return path;
+      return null;
     }
   }
-  return typeof current === 'string' ? current : path;
+  return typeof current === 'string' ? current : null;
 }
 
 export function I18nProvider({
@@ -43,7 +43,7 @@ export function I18nProvider({
   const [locale, setLocaleState] = useState<Locale>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('ph_locale');
-      if (saved === 'fr' || saved === 'ar') return saved;
+      if (saved === 'fr' || saved === 'ar' || saved === 'en') return saved;
     }
     return initialLocale;
   });
@@ -58,12 +58,16 @@ export function I18nProvider({
 
   const value = useMemo<I18nContextValue>(() => {
     const messages = CATALOGS[locale];
+    const fallback = CATALOGS.fr;
     return {
       locale,
       dir,
       setLocale: setLocaleState,
       t: (key: string, params?: Record<string, string | number>) => {
-        let text = resolvePath(messages, key);
+        let text =
+          resolvePathOptional(messages, key) ??
+          (locale === 'en' ? resolvePathOptional(fallback, key) : null) ??
+          key;
         if (params) {
           for (const [paramKey, paramVal] of Object.entries(params)) {
             text = text.replaceAll(`{${paramKey}}`, String(paramVal));

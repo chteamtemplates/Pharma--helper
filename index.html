@@ -1,21 +1,41 @@
 <!doctype html>
-<html lang="fr" dir="ltr">
+<html lang="fr" dir="ltr" data-theme="dark" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pharma-Helper</title>
-    <meta name="description" content="Educational platform for pharmacy students in Algeria covering Years 1-6 curriculum, structured practice, spaced repetition, and bilingual French/Arabic support." />
+    <meta name="description" content="Academic platform for pharmacy students in Algeria covering curriculum, structured practice, timed mock exams, spaced repetition, and analytics in French, Arabic, and English." />
     <meta property="og:title" content="Pharma-Helper" />
-    <meta property="og:description" content="Educational platform for pharmacy students in Algeria covering Years 1-6 curriculum, structured practice, spaced repetition, and bilingual French/Arabic support." />
+    <meta property="og:description" content="Academic platform for pharmacy students in Algeria covering curriculum, structured practice, timed mock exams, spaced repetition, and analytics in French, Arabic, and English." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0D0F12" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('ph_theme');
+          var theme = (t === 'light' || t === 'dark') ? t : 'dark';
+          var root = document.documentElement;
+          root.setAttribute('data-theme', theme);
+          if (theme === 'dark') root.classList.add('dark');
+          else root.classList.remove('dark');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0D0F12' : '#F6F7F9');
+
+          var l = localStorage.getItem('ph_locale');
+          var locale = (l === 'fr' || l === 'ar' || l === 'en') ? l : 'fr';
+          root.lang = locale;
+          root.dir = locale === 'ar' ? 'rtl' : 'ltr';
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400..900&display=swap" rel="stylesheet" />
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

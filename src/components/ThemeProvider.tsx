@@ -15,17 +15,21 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('ph_theme');
       if (saved === 'light' || saved === 'dark') return saved;
-      if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark';
     }
-    return 'light';
+    return 'dark';
   });
 
   useEffect(() => {
     const root = document.documentElement;
+    root.setAttribute('data-theme', theme);
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#0D0F12' : '#F6F7F9');
     }
     window.localStorage.setItem('ph_theme', theme);
   }, [theme]);
