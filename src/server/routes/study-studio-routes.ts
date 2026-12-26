@@ -1,0 +1,1403 @@
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import multer, { MulterError } from 'multer';
+import { PDFParse } from 'pdf-parse';
+import { z } from 'zod';
+import { requireAuth } from '../auth/middleware';
+import type { DatabaseConnection } from '../db/client';
+import { studyArtifacts, studySources, users } from '../db/schema';
+import {
+  FREE_DAILY_AI_LIMIT,
+  FREE_MAX_ITEMS,
+  FREE_MAX_SOURCES,
+  computeUserQuota,
+  getTodayUtcDate,
+} from '../services/auth-service';
+
+const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_TEXT_CHARS = 60_000;
+const MAX_TITLE_CHARS = 200;
+const MAX_MODULE_NAME_CHARS = 120;
+const PDF_MAGIC_BYTES = Buffer.from('%PDF-');
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-pro',
+  'gemini-1.0-pro',
+  'gemini-1.5-flash',
+  'gemini-1.5-flash-latest',
+  'gemini-1.5-pro',
+  'gemini-1.5-pro-latest',
+  'gemini-2.0-flash-exp',
+]);
+function getDefaultGeminiModel(): string {
+  const configuredGeminiModel = process.env.GEMINI_MODEL?.trim();
+  return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase())
+    ? configuredGeminiModel
+    : 'gemini-3.5-flash-lite';
+}
+
+function getGeminiFallbackModels(defaultModel: string = getDefaultGeminiModel()): string[] {
+  return Array.from(
+    new Set(
+      (process.env.GEMINI_FALLBACK_MODEL ?? '')
+        .split(',')
+        .map((model) => model.trim())
+        .filter(
+          (model) =>
+            model.length > 0 &&
+            !DEPRECATED_GEMINI_MODELS.has(model.toLowerCase()) &&
+            model !== defaultModel
+        )
+    )
+  );
+}
+
+function getModelReasoningRank(model: string): number {
+  const lower = model.toLowerCase();
+  if (lower.includes('pro')) return 0;
+  if (lower.includes('flash') && !lower.includes('lite')) return 1;
+  if (lower.includes('lite')) return 2;
+  return 1;
+}
+
+function getGeminiModels(): string[] {
+  const defaultModel = getDefaultGeminiModel();
+  const fallbackModels = getGeminiFallbackModels(defaultModel);
+  return Array.from(new Set([defaultModel, ...fallbackModels]))
+    .map((model, index) => ({ model, index, rank: getModelReasoningRank(model) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.model);
+}
+
+const ARTIFACT_GENERATION_CONFIG: Record<
+  ArtifactType,
+  { temperature: number; maxOutputTokens: number }
+> = {
+  mindmap: {
+    temperature: 0.3,
+    maxOutputTokens: 8192,
+  },
+  flashcards: {
+    temperature: 0.4,
+    maxOutputTokens: 16384,
+  },
+  quiz: {
+    temperature: 0.25,
+    maxOutputTokens: 16384,
+  },
+  summary: {
+    temperature: 0.55,
+    maxOutputTokens: 8192,
+  },
+};
+const GEMINI_RETRY_BACKOFF_MS = [1200] as const;
+
+function isThinkingGeminiModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return (
+    lower.includes('hydrogen') ||
+    lower.includes('thinking') ||
+    (!lower.includes('lite') && /gemini-(2\.5|3|4)/.test(lower))
+  );
+}
+const EXTERNAL_PROVIDER_TIMEOUT_MS = 30_000;
+const PROVIDER_CYCLE_TIMEOUT_MS = 85_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const DEFAULT_NVIDIA_MODEL = 'moonshotai/kimi-k3.1-pro';
+const DEFAULT_AI_PROVIDER_ORDER = 'gemini-primary,groq,openrouter,gemini-fallback';
+
+type AiProviderName =
+  | 'gemini-primary'
+  | 'groq'
+  | 'openrouter'
+  | 'nvidia'
+  | 'gemini-fallback';
+
+const SUPPORTED_AI_PROVIDERS = new Set<AiProviderName>([
+  'gemini-primary',
+  'groq',
+  'openrouter',
+  'nvidia',
+  'gemini-fallback',
+]);
+
+function getProviderOrder(): AiProviderName[] {
+  const raw = process.env.AI_PROVIDER_ORDER?.trim() || DEFAULT_AI_PROVIDER_ORDER;
+  const parsed = raw
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry): entry is AiProviderName =>
+      SUPPORTED_AI_PROVIDERS.has(entry as AiProviderName)
+    );
+  return Array.from(new Set(parsed));
+}
+
+type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
+type ArtifactLanguage = 'fr' | 'ar' | 'en';
+type DifficultyLevel = 'easy' | 'medium' | 'hard';
+
+const DEFAULT_ITEM_COUNT = 10;
+const MAX_FOCUS_TOPIC_CHARS = 200;
+
+interface GenerationOptions {
+  count?: number;
+  difficulty: DifficultyLevel;
+  focusTopic?: string;
+}
+
+const textSourceSchema = z.object({
+  title: z.string().trim().min(1).max(MAX_TITLE_CHARS),
+  moduleName: z.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
+  text: z.string().trim().min(1),
+});
+
+const generateBodySchema = z.object({
+  type: z.enum(['mindmap', 'flashcards', 'quiz', 'summary']),
+  language: z.enum(['fr', 'ar', 'en']).optional().default('fr'),
+  count: z.number().int().min(3).max(20).optional(),
+  difficulty: z.enum(['easy', 'medium', 'hard']).optional().default('medium'),
+  focusTopic: z.string().trim().max(MAX_FOCUS_TOPIC_CHARS).optional(),
+  regenerate: z.boolean().optional().default(false),
+});
+
+const mindmapPayloadSchema = z.object({
+  title: z.string().trim().min(1),
+  markdown: z.string().trim().min(1),
+});
+
+const summaryPayloadSchema = z.object({
+  hookTitle: z.string().trim().min(1),
+  storyIntro: z.string().trim().min(1),
+  bigPicture: z.string().trim().min(1),
+  keyTakeaways: z.array(z.string().trim().min(1)).min(3).max(6),
+  whyItMatters: z.string().trim().min(1),
+});
+
+function createFlashcardsPayloadSchema(targetCount?: number) {
+  const minCards = targetCount !== undefined ? Math.max(3, targetCount - 2) : 10;
+  const maxCards = targetCount !== undefined ? Math.min(25, targetCount + 2) : 15;
+  return z.object({
+    cards: z
+      .array(
+        z.object({
+          front: z.string().trim().min(1),
+          back: z.string().trim().min(1),
+          tag: z.string().trim().min(1),
+        })
+      )
+      .min(minCards)
+      .max(maxCards),
+  });
+}
+
+function createQuizPayloadSchema(targetCount?: number) {
+  const minQuestions = targetCount !== undefined ? Math.max(3, targetCount - 2) : 8;
+  const maxQuestions = targetCount !== undefined ? Math.min(25, targetCount + 2) : 10;
+  return z.object({
+    questions: z
+      .array(
+        z.object({
+          question: z.string().trim().min(1),
+          options: z.array(z.string().trim().min(1)).length(4),
+          correctIndex: z.number().int().min(0).max(3),
+          explanation: z.string().trim().min(1),
+          sourceQuote: z.string().trim().min(1),
+        })
+      )
+      .min(minQuestions)
+      .max(maxQuestions),
+  });
+}
+
+function sanitizeTitle(raw: string): string {
+  const base = path.basename(raw.replace(/\\/g, '/'));
+  const cleaned = base
+    .replace(/\.pdf$/i, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Untitled document';
+  return cleaned.slice(0, MAX_TITLE_CHARS);
+}
+
+function sanitizeModuleName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, MAX_MODULE_NAME_CHARS);
+}
+
+function computeSourceHash(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+  }
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fencedMatch?.[1]) {
+    return fencedMatch[1].trim();
+  }
+  return trimmed;
+}
+
+function isTransientGenerationError(err: unknown): boolean {
+  if (err instanceof z.ZodError) {
+    return false;
+  }
+
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+
+  if (status === 400 || status === 401 || status === 403 || status === 404) {
+    return false;
+  }
+  if (status === 503 || status === 429) {
+    return true;
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  return /\b(503|429)\b|unavailable|resource_exhausted|quota|rate[_ ]?limit|too many requests|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network/i.test(
+    rawMessage
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatFallbackReason(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    const summary = err.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
+      .join('; ');
+    return `schema validation failed (${summary})`;
+  }
+  if (err instanceof SyntaxError) {
+    return `invalid JSON (${err.message})`;
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return `timed out after ${EXTERNAL_PROVIDER_TIMEOUT_MS}ms`;
+  }
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+  const rawMessage = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  if (status) {
+    return `HTTP ${status}: ${rawMessage}`;
+  }
+  return rawMessage;
+}
+
+function parseAndValidateAiJson(
+  type: ArtifactType,
+  rawOutput: string,
+  targetCount?: number
+): unknown {
+  const parsedJson: unknown = JSON.parse(stripJsonCodeFence(rawOutput));
+  return validateArtifactPayload(type, parsedJson, targetCount);
+}
+
+async function tryGenerateWithOpenAICompatible(
+  url: string,
+  prompt: string,
+  type: ArtifactType,
+  apiKey: string,
+  model: string,
+  targetCount?: number
+): Promise<{ payload: unknown } | { error: unknown; reason: string }> {
+  const genConfig = ARTIFACT_GENERATION_CONFIG[type];
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), EXTERNAL_PROVIDER_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: genConfig.temperature,
+        max_tokens: genConfig.maxOutputTokens,
+        response_format: { type: 'json_object' },
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const httpErr = Object.assign(new Error(`Request failed with status ${res.status}`), {
+        status: res.status,
+      });
+      return { error: httpErr, reason: `HTTP ${res.status}` };
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+        };
+      }>;
+    };
+    const rawOutput = data.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!rawOutput) {
+      const emptyErr = new Error('AI provider returned an empty response.');
+      return { error: emptyErr, reason: 'empty content' };
+    }
+
+    const payload = parseAndValidateAiJson(type, rawOutput, targetCount);
+    return { payload };
+  } catch (err) {
+    return { error: err, reason: formatFallbackReason(err) };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  prompt: string,
+  type: ArtifactType,
+  modelsToTry: string[] = getGeminiModels(),
+  difficulty: DifficultyLevel = 'medium'
+) {
+  const genConfig = ARTIFACT_GENERATION_CONFIG[type];
+  const thinkingBudget = difficulty === 'hard' ? 2048 : 1024;
+  let lastError: unknown;
+
+  for (let modelIndex = 0; modelIndex < modelsToTry.length; modelIndex++) {
+    const model = modelsToTry[modelIndex];
+    const maxAttempts = GEMINI_RETRY_BACKOFF_MS.length + 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            temperature: genConfig.temperature,
+            maxOutputTokens: genConfig.maxOutputTokens,
+            ...(isThinkingGeminiModel(model)
+              ? { thinkingConfig: { thinkingBudget } }
+              : {}),
+          },
+        });
+      } catch (err) {
+        lastError = err;
+        if (!isTransientGenerationError(err)) {
+          throw err;
+        }
+
+        if (attempt < GEMINI_RETRY_BACKOFF_MS.length) {
+          const delayMs = GEMINI_RETRY_BACKOFF_MS[attempt];
+          console.warn(
+            `[study-studio] Transient Gemini error on model "${model}" (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms.`,
+            err
+          );
+          await sleep(delayMs);
+          continue;
+        }
+
+        if (modelIndex < modelsToTry.length - 1) {
+          console.warn(
+            `[study-studio] Gemini model "${model}" exhausted ${maxAttempts} attempts; falling back to "${modelsToTry[modelIndex + 1]}".`,
+            err
+          );
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+function classifyGenerationError(err: unknown): { status: number; message: string } {
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+
+  if (status === 401 || status === 403 || /api[_ ]?key|unauthorized|permission|invalid.*key/i.test(rawMessage)) {
+    return { status: 502, message: 'Gemini API key is invalid or lacks permission.' };
+  }
+  if (status === 429 || /quota|rate[_ ]?limit|resource_exhausted|too many requests/i.test(rawMessage)) {
+    return { status: 429, message: 'Gemini API quota or rate limit exceeded. Please try again later.' };
+  }
+  if (status === 404 || /model.*not found|not_found|unsupported model|deprecated/i.test(rawMessage)) {
+    return {
+      status: 502,
+      message:
+        process.env.NODE_ENV === 'production'
+          ? 'Configured AI model is currently unavailable.'
+          : `Configured Gemini model "${getGeminiModels()[0]}" was not found or is unsupported.`,
+    };
+  }
+  if (/timeout|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
+    return { status: 504, message: 'Request to Gemini AI timed out or failed due to a network error.' };
+  }
+  if (/sqlite|drizzle|database/i.test(rawMessage)) {
+    return { status: 500, message: 'Database error while saving generated study artifact.' };
+  }
+  return { status: 500, message: 'Failed to generate study artifact.' };
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_PDF_BYTES,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const mimeOk = file.mimetype === 'application/pdf';
+    const extOk = file.originalname.toLowerCase().endsWith('.pdf');
+    if (!mimeOk || !extOk) {
+      cb(new Error('ONLY_PDF_ALLOWED'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function handleUploadMiddleware(req: Request, res: Response, next: NextFunction): void {
+  if (!req.is('multipart/form-data')) {
+    next();
+    return;
+  }
+  upload.single('file')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'PDF file exceeds the 10 MB limit.' });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid file upload request.' });
+      return;
+    }
+    if (err instanceof Error && err.message === 'ONLY_PDF_ALLOWED') {
+      res.status(400).json({ error: 'Only PDF files are accepted.' });
+      return;
+    }
+    res.status(400).json({ error: 'File upload failed.' });
+  });
+}
+
+async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
+  if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
+    throw new Error('INVALID_PDF_SIGNATURE');
+  }
+  const parser = new PDFParse({ data: buffer });
+  try {
+    const result = await parser.getText();
+    return (result.text ?? '').trim();
+  } finally {
+    await parser.destroy().catch(() => undefined);
+  }
+}
+
+function buildGenerationPrompt(
+  type: ArtifactType,
+  language: ArtifactLanguage,
+  sourceTitle: string,
+  moduleName: string | null,
+  sourceText: string,
+  options: GenerationOptions = { difficulty: 'medium' }
+): string {
+  const langInstruction =
+    language === 'ar'
+      ? 'Language rule: Write all content in clear Modern Standard Arabic. Keep established scientific, medical, pharmacological, and chemical terms in French parentheses or exact technical form only where standard in pharmacy education (e.g., "التوافر الحيوي (biodisponibilité)", "β-bloquant")—never produce awkward half-translated sentences.'
+      : language === 'en'
+        ? 'Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source.'
+        : 'Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.';
+
+  const sanitizedFocus = (options.focusTopic ?? '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_FOCUS_TOPIC_CHARS);
+
+  const focusInstruction =
+    (type === 'flashcards' || type === 'quiz') && sanitizedFocus
+      ? `Focus priority: Prioritize "${sanitizedFocus}" when selecting concepts and questions, while remaining strictly grounded in the source text. Do not invent facts outside the text.`
+      : null;
+
+  const targetCount = options.count ?? DEFAULT_ITEM_COUNT;
+  const difficultyInstruction =
+    options.difficulty === 'easy'
+      ? 'Difficulty level: EASY — focus on direct foundational definitions, core concepts, main classifications, and straightforward recall with clearly distinct distractors.'
+      : options.difficulty === 'hard'
+        ? 'Difficulty level: HARD — emphasize subtle exam traps (pièges), nuanced mechanisms, exceptions, exact thresholds/conditions, comparisons between closely related concepts, and highly plausible distractors.'
+        : 'Difficulty level: MEDIUM — balance direct factual recall, conceptual understanding, comparisons/exceptions, and realistic exam distractors.';
+
+  const contextHeader = [
+    `Source title: ${sourceTitle}`,
+    moduleName ? `Module: ${moduleName}` : null,
+    langInstruction,
+    focusInstruction,
+    'Base ALL content strictly on the provided source text. Do not invent facts outside the text.',
+    'Return ONLY valid JSON matching the exact schema requested, with no markdown code fences or commentary.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let taskSpec: string;
+  if (type === 'mindmap') {
+    taskSpec = `Generate a structured hierarchical mindmap suitable for markmap.
+Output JSON schema:
+{
+  "title": string,
+  "markdown": string
+}
+Rules for "markdown":
+- Must use hierarchical Markdown headings starting with "# " for the central topic, "## " for 3–5 main branches, and "### " for 2–4 sub-branches each (plus optional "- " bullet leaves).
+- Every node label MUST be short and concise (2–6 words max per node): keywords or core concepts only, NEVER full sentences or paragraphs.
+- High-yield pharmacy study structure.`;
+  } else if (type === 'summary') {
+    taskSpec = `Write a short, captivating, story-like preview ("trailer") of this course, as if an engaging mentor is exciting a pharmacy student right before they study it.
+Output JSON schema:
+{
+  "hookTitle": string,
+  "storyIntro": string,
+  "bigPicture": string,
+  "keyTakeaways": string[],
+  "whyItMatters": string
+}
+Quality rules:
+- Strictly grounded in the provided source text (zero invented facts, zero outside claims).
+- Tone: warm, vivid, curious, and memorable—NOT a dry textbook summary or bullet dump.
+- "hookTitle": a catchy, punchy headline (5–10 words) that makes the student want to learn the lesson.
+- "storyIntro": one engaging short paragraph (3–5 sentences) framing the core problem, mystery, or real-world story hidden inside this course.
+- "bigPicture": a concise 2–3 sentence mental model showing how the pieces of the lesson fit together.
+- "keyTakeaways": 3 to 5 crisp, memorable bullet takeaways (1 sentence each) capturing the highest-yield ideas from the source.
+- "whyItMatters": a brief 2–3 sentence note explaining why this lesson matters for pharmacy exams and clinical/scientific intuition.`;
+  } else if (type === 'flashcards') {
+    taskSpec = `Generate EXACTLY ${targetCount} high-yield Active Recall flashcards for university pharmacy exam revision.
+Output JSON schema:
+{
+  "cards": [
+    {
+      "front": string,
+      "back": string,
+      "tag": string
+    }
+  ]
+}
+Quality rules:
+- "cards" length MUST be EXACTLY ${targetCount}.
+- ${difficultyInstruction}
+- One concept per card: each "front" must be a crisp, specific recall question (never vague prompts like "Summarize X" or "What does the text say about Y?").
+- Each "back" must be a concise, structured, directly testable answer strictly grounded in the source text (short core answer + brief structured cue/points only when needed).
+- Prioritize high-yield exam content: mechanisms of action, classifications, exact numbers/thresholds/doses, exceptions/special cases, and key comparisons/differences between related concepts.
+- Avoid generic filler, duplicated concepts, or overlapping cards; distribute coverage evenly across the entire source text (beginning, middle, and end).
+- "tag" is a concise topic label (1–3 words) in the requested language.`;
+  } else {
+    taskSpec = `Generate EXACTLY ${targetCount} university-level multiple-choice exam questions (QCM/QCS style, exactly 1 correct answer each).
+Output JSON schema:
+{
+  "questions": [
+    {
+      "question": string,
+      "options": [string, string, string, string],
+      "correctIndex": 0 | 1 | 2 | 3,
+      "explanation": string,
+      "sourceQuote": string
+    }
+  ]
+}
+Quality rules:
+- "questions" length MUST be EXACTLY ${targetCount}.
+- ${difficultyInstruction}
+- Strict grounding: every fact, option, and answer MUST be strictly supported by the provided source text (zero outside knowledge or hallucinations).
+- Distractors: each question MUST have EXACTLY 4 distinct options of similar length, register, and scientific category. Wrong options must be realistic and plausible—never silly, absurd, or giveaway options (do NOT use "all of the above" / "none of the above").
+- Coverage & uniqueness: no duplicate or near-duplicate questions; distribute questions evenly across the entire source text (beginning, middle, and end).
+- "correctIndex" is the 0-based index (0, 1, 2, or 3) of the single correct option; vary the position of correctIndex across questions.
+- "explanation" MUST be concise and clear: (1) state why the correct option is right, and (2) briefly state why the main trap/distractor is wrong.
+- "sourceQuote" MUST be a short verbatim excerpt copied directly from the source text that proves the correct answer.`;
+  }
+
+  return `${contextHeader}\n\n${taskSpec}\n\n--- SOURCE TEXT START ---\n${sourceText}\n--- SOURCE TEXT END ---`;
+}
+
+function validateArtifactPayload(
+  type: ArtifactType,
+  parsed: unknown,
+  targetCount?: number
+): unknown {
+  if (type === 'mindmap') {
+    return mindmapPayloadSchema.parse(parsed);
+  }
+  if (type === 'summary') {
+    return summaryPayloadSchema.parse(parsed);
+  }
+  if (type === 'flashcards') {
+    return createFlashcardsPayloadSchema(targetCount).parse(parsed);
+  }
+  return createQuizPayloadSchema(targetCount).parse(parsed);
+}
+
+function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
+  let initPromise: Promise<void> | null = null;
+  return () => {
+    if (!initPromise) {
+      initPromise = (async () => {
+        await conn.db.run(sql`
+          CREATE TABLE IF NOT EXISTS study_sources (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            module_name TEXT,
+            source_hash TEXT NOT NULL,
+            extracted_text TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          )
+        `);
+        await conn.db.run(sql`
+          CREATE UNIQUE INDEX IF NOT EXISTS uq_study_sources_user_hash
+          ON study_sources (user_id, source_hash)
+        `);
+        await conn.db.run(sql`
+          CREATE INDEX IF NOT EXISTS idx_study_sources_user_created
+          ON study_sources (user_id, created_at)
+        `);
+        await conn.db.run(sql`
+          CREATE TABLE IF NOT EXISTS study_artifacts (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
+            type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
+            language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          )
+        `);
+        // Safely widen CHECK constraints on pre-existing study_artifacts tables without losing rows
+        const tableMeta = await conn.db.all<{ sql?: string }>(sql`
+          SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_artifacts'
+        `);
+        const createSql = tableMeta[0]?.sql ?? '';
+        if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'"))) {
+          await conn.db.run(sql`
+            CREATE TABLE IF NOT EXISTS study_artifacts_new (
+              id TEXT PRIMARY KEY,
+              source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
+              type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
+              language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+              payload_json TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            )
+          `);
+          await conn.db.run(sql`
+            INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
+            SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
+          `);
+          await conn.db.run(sql`DROP TABLE study_artifacts`);
+          await conn.db.run(sql`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+        }
+        await conn.db.run(sql`
+          CREATE UNIQUE INDEX IF NOT EXISTS uq_study_artifacts_source_type_lang
+          ON study_artifacts (source_id, type, language)
+        `);
+        await conn.db.run(sql`
+          CREATE INDEX IF NOT EXISTS idx_study_artifacts_source
+          ON study_artifacts (source_id)
+        `);
+      })().catch((err) => {
+        initPromise = null;
+        throw err;
+      });
+    }
+    return initPromise;
+  };
+}
+
+export function createStudyStudioRouter(conn: DatabaseConnection): express.Router {
+  const router = express.Router();
+  const ensureTables = createTableInitializer(conn);
+
+  router.use(requireAuth);
+  router.use((_req, res, next) => {
+    ensureTables().then(
+      () => next(),
+      () => {
+        res.status(500).json({ error: 'Study Studio storage initialization failed.' });
+      }
+    );
+  });
+
+  // POST /api/studio/sources
+  router.post(
+    '/sources',
+    handleUploadMiddleware,
+    async (req: Request, res: Response): Promise<void> => {
+      try {
+        const userId = req.currentUser!.id;
+        let title: string;
+        let moduleName: string | null;
+        let rawText: string;
+
+        if (req.file) {
+          const formTitle = typeof req.body?.title === 'string' ? req.body.title : '';
+          title = sanitizeTitle(formTitle || req.file.originalname);
+          moduleName = sanitizeModuleName(req.body?.moduleName);
+          try {
+            rawText = await extractTextFromPdfBuffer(req.file.buffer);
+          } catch (err) {
+            if (err instanceof Error && err.message === 'INVALID_PDF_SIGNATURE') {
+              res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
+              return;
+            }
+            res.status(400).json({ error: 'Failed to extract text from the uploaded PDF.' });
+            return;
+          }
+        } else {
+          const parsed = textSourceSchema.safeParse(req.body);
+          if (!parsed.success) {
+            res.status(400).json({
+              error: 'Provide either a PDF file (field "file") or JSON { title, moduleName?, text }.',
+            });
+            return;
+          }
+          title = sanitizeTitle(parsed.data.title);
+          moduleName = sanitizeModuleName(parsed.data.moduleName);
+          rawText = parsed.data.text;
+        }
+
+        const extractedText = rawText.trim().slice(0, MAX_TEXT_CHARS);
+        if (!extractedText) {
+          res.status(400).json({ error: 'No readable text could be extracted from the source.' });
+          return;
+        }
+
+        const sourceHash = computeSourceHash(extractedText);
+
+        const existingRows = await conn.db
+          .select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            sourceHash: studySources.sourceHash,
+            createdAt: studySources.createdAt,
+            extractedText: studySources.extractedText,
+          })
+          .from(studySources)
+          .where(and(eq(studySources.userId, userId), eq(studySources.sourceHash, sourceHash)))
+          .limit(1);
+
+        if (existingRows.length > 0) {
+          const existing = existingRows[0];
+          res.status(200).json({
+            deduplicated: true,
+            source: {
+              id: existing.id,
+              title: existing.title,
+              moduleName: existing.moduleName,
+              sourceHash: existing.sourceHash,
+              textLength: existing.extractedText.length,
+              createdAt: existing.createdAt,
+            },
+          });
+          return;
+        }
+
+        // Enforce saved source limit for Free users before inserting a new source
+        const isUnlimitedSourceUser =
+          req.currentUser!.plan === 'pro' || req.currentUser!.role === 'admin';
+        if (!isUnlimitedSourceUser) {
+          const countRows = await conn.db
+            .select({ count: sql<number>`count(*)` })
+            .from(studySources)
+            .where(eq(studySources.userId, userId));
+          const currentCount = Number(countRows[0]?.count ?? 0);
+          if (currentCount >= FREE_MAX_SOURCES) {
+            res.status(403).json({
+              error: `Limite atteinte : le plan Gratuit permet au maximum ${FREE_MAX_SOURCES} sources enregistrées. Passez en Pro pour un accès illimité.`,
+              code: 'FREE_SOURCE_LIMIT_REACHED',
+            });
+            return;
+          }
+        }
+
+        const id = randomUUID();
+        const createdAt = new Date().toISOString();
+
+        await conn.db.insert(studySources).values({
+          id,
+          userId,
+          title,
+          moduleName,
+          sourceHash,
+          extractedText,
+          createdAt,
+        });
+
+        res.status(201).json({
+          deduplicated: false,
+          source: {
+            id,
+            title,
+            moduleName,
+            sourceHash,
+            textLength: extractedText.length,
+            createdAt,
+          },
+        });
+      } catch {
+        res.status(500).json({ error: 'Failed to save study source.' });
+      }
+    }
+  );
+
+  // GET /api/studio/sources
+  router.get('/sources', async (req: Request, res: Response): Promise<void> => {
+    try {
+      const userId = req.currentUser!.id;
+      const rows = await conn.db
+        .select({
+          id: studySources.id,
+          title: studySources.title,
+          moduleName: studySources.moduleName,
+          sourceHash: studySources.sourceHash,
+          textLength: sql<number>`length(${studySources.extractedText})`,
+          createdAt: studySources.createdAt,
+        })
+        .from(studySources)
+        .where(eq(studySources.userId, userId))
+        .orderBy(desc(studySources.createdAt));
+
+      if (rows.length === 0) {
+        res.json({ sources: [] });
+        return;
+      }
+
+      const sourceIds = rows.map((r) => r.id);
+      const artifactRows = await conn.db
+        .select({
+          id: studyArtifacts.id,
+          sourceId: studyArtifacts.sourceId,
+          type: studyArtifacts.type,
+          language: studyArtifacts.language,
+          createdAt: studyArtifacts.createdAt,
+        })
+        .from(studyArtifacts)
+        .where(inArray(studyArtifacts.sourceId, sourceIds));
+
+      const artifactsBySource = new Map<
+        string,
+        Array<{ id: string; type: ArtifactType; language: ArtifactLanguage; createdAt: string }>
+      >();
+      for (const a of artifactRows) {
+        const list = artifactsBySource.get(a.sourceId) ?? [];
+        list.push({
+          id: a.id,
+          type: a.type,
+          language: a.language,
+          createdAt: a.createdAt,
+        });
+        artifactsBySource.set(a.sourceId, list);
+      }
+
+      res.json({
+        sources: rows.map((r) => {
+          const artifacts = artifactsBySource.get(r.id) ?? [];
+          const artifactTypes = Array.from(new Set(artifacts.map((a) => a.type)));
+          return {
+            id: r.id,
+            title: r.title,
+            moduleName: r.moduleName,
+            sourceHash: r.sourceHash,
+            textLength: Number(r.textLength ?? 0),
+            createdAt: r.createdAt,
+            artifactTypes,
+            artifacts,
+          };
+        }),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load study sources.' });
+    }
+  });
+
+  // POST /api/studio/sources/:id/generate
+  router.post(
+    '/sources/:id/generate',
+    async (req: Request, res: Response): Promise<void> => {
+      try {
+        const userId = req.currentUser!.id;
+        const sourceId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+        if (!sourceId) {
+          res.status(400).json({ error: 'Invalid source ID.' });
+          return;
+        }
+
+        const parsedBody = generateBodySchema.safeParse(req.body);
+        if (!parsedBody.success) {
+          res.status(400).json({
+            error: 'Invalid body. Expected { type: "mindmap"|"flashcards"|"quiz"|"summary", language?: "fr"|"ar"|"en", count?: 3..20, difficulty?: "easy"|"medium"|"hard", focusTopic?: string, regenerate?: boolean }.',
+          });
+          return;
+        }
+
+        const { type, language, count, difficulty, focusTopic, regenerate } = parsedBody.data;
+        const normalizedFocus = focusTopic?.trim() || undefined;
+        const hasCustomSettings =
+          (type === 'flashcards' || type === 'quiz') &&
+          ((count !== undefined && count !== DEFAULT_ITEM_COUNT) ||
+            difficulty !== 'medium' ||
+            Boolean(normalizedFocus));
+        const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
+
+        const userRows = await conn.db
+          .select({
+            id: users.id,
+            role: users.role,
+            plan: users.plan,
+            dailyAiCount: users.dailyAiCount,
+            dailyAiDate: users.dailyAiDate,
+          })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1);
+        const dbUser = userRows[0];
+        if (!dbUser) {
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+        const initialQuota = computeUserQuota(dbUser);
+        const isUnlimitedUser = initialQuota.plan === 'pro' || dbUser.role === 'admin';
+
+        if (!isUnlimitedUser && (type === 'flashcards' || type === 'quiz') && count !== undefined && count > FREE_MAX_ITEMS) {
+          res.status(403).json({
+            error: `Le plan Gratuit est limité à ${FREE_MAX_ITEMS} éléments par génération. Passez en Pro pour générer jusqu’à 20 éléments.`,
+            code: 'FREE_ITEM_COUNT_LIMIT',
+            usage: initialQuota,
+          });
+          return;
+        }
+
+        const sourceRows = await conn.db
+          .select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            extractedText: studySources.extractedText,
+          })
+          .from(studySources)
+          .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)))
+          .limit(1);
+
+        if (sourceRows.length === 0) {
+          res.status(404).json({ error: 'Study source not found.' });
+          return;
+        }
+        const source = sourceRows[0];
+
+        // Return cached artifact if available and not regenerating with new settings
+        if (!shouldBypassCache) {
+          const cachedRows = await conn.db
+            .select({
+              id: studyArtifacts.id,
+              payloadJson: studyArtifacts.payloadJson,
+              createdAt: studyArtifacts.createdAt,
+            })
+            .from(studyArtifacts)
+            .where(
+              and(
+                eq(studyArtifacts.sourceId, sourceId),
+                eq(studyArtifacts.type, type),
+                eq(studyArtifacts.language, language)
+              )
+            )
+            .limit(1);
+
+          if (cachedRows.length > 0) {
+            const cached = cachedRows[0];
+            res.status(200).json({
+              cached: true,
+              id: cached.id,
+              sourceId,
+              type,
+              language,
+              payload: JSON.parse(cached.payloadJson) as unknown,
+              createdAt: cached.createdAt,
+              usage: initialQuota,
+            });
+            return;
+          }
+        }
+
+        // Enforce daily AI generation quota for Free users (only when actually calling AI)
+        if (!isUnlimitedUser && initialQuota.dailyAiUsed >= FREE_DAILY_AI_LIMIT) {
+          res.status(429).json({
+            error: `Limite quotidienne atteinte (${FREE_DAILY_AI_LIMIT}/${FREE_DAILY_AI_LIMIT} générations IA aujourd’hui). Revenez demain ou activez le plan Pro pour un accès illimité.`,
+            code: 'FREE_DAILY_AI_LIMIT_REACHED',
+            usage: initialQuota,
+          });
+          return;
+        }
+
+        const targetCount = type === 'flashcards' || type === 'quiz' ? count : undefined;
+        const prompt = buildGenerationPrompt(
+          type,
+          language,
+          source.title,
+          source.moduleName,
+          source.extractedText,
+          { count: targetCount, difficulty, focusTopic: normalizedFocus }
+        );
+
+        let validatedPayload: unknown = null;
+        let succeededProvider: AiProviderName | null = null;
+        let anyProviderAttempted = false;
+        let lastError: unknown = null;
+
+        const providerOrder = getProviderOrder();
+        const defaultGeminiModel = getDefaultGeminiModel();
+        const geminiFallbackModels = getGeminiFallbackModels(defaultGeminiModel);
+        const geminiModels = getGeminiModels();
+        const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+
+        console.info(
+          `[study-studio] Starting ${type} generation (GEMINI_MODEL="${defaultGeminiModel}", AI_PROVIDER_ORDER="${providerOrder.join(',')}", fallbackModels="${geminiFallbackModels.join(',')}").`
+        );
+
+        for (let i = 0; i < providerOrder.length; i++) {
+          const provider = providerOrder[i];
+          const hasNext = i < providerOrder.length - 1;
+          const fallbackSuffix = hasNext ? ` falling back to "${providerOrder[i + 1]}".` : ' no more providers left.';
+
+          if (provider === 'gemini-primary' || provider === 'gemini-fallback') {
+            if (!geminiApiKey) {
+              console.warn(`[study-studio] Skipping provider "${provider}": GEMINI_API_KEY is not set.`);
+              continue;
+            }
+            const models =
+              provider === 'gemini-primary'
+                ? [defaultGeminiModel]
+                : geminiFallbackModels.length > 0
+                  ? geminiFallbackModels
+                  : geminiModels;
+            anyProviderAttempted = true;
+            try {
+              const ai = new GoogleGenAI({ apiKey: geminiApiKey });
+              const response = await withTimeout(
+                generateContentWithRetry(ai, prompt, type, models, difficulty),
+                PROVIDER_CYCLE_TIMEOUT_MS,
+                `Gemini provider "${provider}"`
+              );
+              const candidate = response.candidates?.[0];
+              const parts = candidate?.content?.parts ?? [];
+              let rawOutput = response.text?.trim() ?? '';
+              if (!rawOutput && parts.length > 0) {
+                rawOutput = parts
+                  .filter((part) => !(part as { thought?: boolean }).thought && typeof part.text === 'string')
+                  .map((part) => part.text ?? '')
+                  .join('')
+                  .trim();
+              }
+              if (!rawOutput) {
+                const partsSummary = parts.map((part) => ({
+                  thought: Boolean((part as { thought?: boolean }).thought),
+                  hasText: typeof part.text === 'string' && part.text.length > 0,
+                  textLength: typeof part.text === 'string' ? part.text.length : 0,
+                }));
+                console.warn(
+                  `[study-studio] Provider "${provider}" empty content diagnostics:`,
+                  {
+                    model: models[0],
+                    finishReason: candidate?.finishReason,
+                    promptFeedback: response.promptFeedback,
+                    usageMetadata: response.usageMetadata,
+                    parts: partsSummary,
+                  }
+                );
+                const emptyErr = new Error('AI provider returned an empty response.');
+                lastError = emptyErr;
+                console.warn(`[study-studio] Provider "${provider}" failed (empty content);${fallbackSuffix}`);
+                continue;
+              }
+              validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
+              succeededProvider = provider;
+              console.info(`[study-studio] Generation succeeded with provider "${provider}" (models: ${models.join(', ')}).`);
+              break;
+            } catch (err) {
+              lastError = err;
+              console.warn(
+                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err)});${fallbackSuffix}`
+              );
+              continue;
+            }
+          }
+
+          const providerConfig =
+            provider === 'groq'
+              ? {
+                  url: GROQ_API_URL,
+                  apiKey: process.env.GROQ_API_KEY?.trim() ?? '',
+                  keyName: 'GROQ_API_KEY',
+                  model: process.env.GROQ_MODEL?.trim() ?? '',
+                  modelName: 'GROQ_MODEL',
+                }
+              : provider === 'openrouter'
+                ? {
+                    url: OPENROUTER_API_URL,
+                    apiKey: process.env.OPENROUTER_API_KEY?.trim() ?? '',
+                    keyName: 'OPENROUTER_API_KEY',
+                    model: process.env.OPENROUTER_MODEL?.trim() ?? '',
+                    modelName: 'OPENROUTER_MODEL',
+                  }
+                : {
+                    url: NVIDIA_API_URL,
+                    apiKey: process.env.NVIDIA_API_KEY?.trim() ?? '',
+                    keyName: 'NVIDIA_API_KEY',
+                    model: process.env.NVIDIA_MODEL?.trim() || DEFAULT_NVIDIA_MODEL,
+                    modelName: 'NVIDIA_MODEL',
+                  };
+
+          if (!providerConfig.apiKey) {
+            console.warn(
+              `[study-studio] Skipping provider "${provider}": ${providerConfig.keyName} is not set.`
+            );
+            continue;
+          }
+          if (!providerConfig.model) {
+            console.warn(
+              `[study-studio] Skipping provider "${provider}": ${providerConfig.modelName} is not set.`
+            );
+            continue;
+          }
+
+          anyProviderAttempted = true;
+          const result = await tryGenerateWithOpenAICompatible(
+            providerConfig.url,
+            prompt,
+            type,
+            providerConfig.apiKey,
+            providerConfig.model,
+            targetCount
+          );
+          if ('payload' in result) {
+            validatedPayload = result.payload;
+            succeededProvider = provider;
+            console.info(
+              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}).`
+            );
+            break;
+          }
+          lastError = result.error;
+          console.warn(
+            `[study-studio] Provider "${provider}" (model: ${providerConfig.model}) failed (${result.reason});${fallbackSuffix}`
+          );
+        }
+
+        if (succeededProvider === null) {
+          if (!anyProviderAttempted) {
+            res.status(503).json({
+              error: 'AI generation is not available because no AI provider API key is configured.',
+            });
+            return;
+          }
+          if (lastError instanceof z.ZodError) {
+            const summary = lastError.issues
+              .slice(0, 3)
+              .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
+              .join('; ');
+            console.warn(`[study-studio] AI output schema validation failed: ${summary}`);
+            res.status(502).json({
+              error:
+                process.env.NODE_ENV === 'production'
+                  ? 'AI output did not match the expected format. Please retry.'
+                  : `AI output failed schema validation (${summary}).`,
+            });
+            return;
+          }
+          if (lastError instanceof SyntaxError) {
+            res.status(502).json({ error: 'AI provider returned invalid JSON output.' });
+            return;
+          }
+          throw lastError ?? new Error('All configured AI providers failed.');
+        }
+
+        const artifactId = randomUUID();
+        const createdAt = new Date().toISOString();
+        const payloadJson = JSON.stringify(validatedPayload);
+
+        // Increment daily AI counter after a successful fresh generation
+        const today = getTodayUtcDate();
+        const nextDailyCount =
+          dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1;
+        await conn.db
+          .update(users)
+          .set({
+            dailyAiCount: nextDailyCount,
+            dailyAiDate: today,
+            updatedAt: createdAt,
+          })
+          .where(eq(users.id, userId));
+        const updatedQuota = computeUserQuota({
+          role: dbUser.role,
+          plan: dbUser.plan,
+          dailyAiCount: nextDailyCount,
+          dailyAiDate: today,
+        });
+
+        if (shouldBypassCache) {
+          const existingRows = await conn.db
+            .select({ id: studyArtifacts.id })
+            .from(studyArtifacts)
+            .where(
+              and(
+                eq(studyArtifacts.sourceId, sourceId),
+                eq(studyArtifacts.type, type),
+                eq(studyArtifacts.language, language)
+              )
+            )
+            .limit(1);
+
+          if (existingRows.length > 0) {
+            const existingId = existingRows[0].id;
+            await conn.db
+              .update(studyArtifacts)
+              .set({
+                payloadJson,
+                createdAt,
+              })
+              .where(and(eq(studyArtifacts.id, existingId), eq(studyArtifacts.sourceId, sourceId)));
+
+            res.status(200).json({
+              cached: false,
+              id: existingId,
+              sourceId,
+              type,
+              language,
+              payload: validatedPayload,
+              createdAt,
+              usage: updatedQuota,
+            });
+            return;
+          }
+        }
+
+        await conn.db
+          .insert(studyArtifacts)
+          .values({
+            id: artifactId,
+            sourceId,
+            type,
+            language,
+            payloadJson,
+            createdAt,
+          })
+          .onConflictDoNothing();
+
+        // Re-read in case of concurrent generation for the same (sourceId, type, language)
+        const storedRows = await conn.db
+          .select({
+            id: studyArtifacts.id,
+            payloadJson: studyArtifacts.payloadJson,
+            createdAt: studyArtifacts.createdAt,
+          })
+          .from(studyArtifacts)
+          .where(
+            and(
+              eq(studyArtifacts.sourceId, sourceId),
+              eq(studyArtifacts.type, type),
+              eq(studyArtifacts.language, language)
+            )
+          )
+          .limit(1);
+
+        const stored = storedRows[0];
+        res.status(stored && stored.id !== artifactId ? 200 : 201).json({
+          cached: Boolean(stored && stored.id !== artifactId),
+          id: stored?.id ?? artifactId,
+          sourceId,
+          type,
+          language,
+          payload: stored ? (JSON.parse(stored.payloadJson) as unknown) : validatedPayload,
+          createdAt: stored?.createdAt ?? createdAt,
+          usage: updatedQuota,
+        });
+      } catch (err) {
+        console.error('[study-studio] Failed to generate study artifact:', err);
+        const classified = classifyGenerationError(err);
+        res.status(classified.status).json({ error: classified.message });
+      }
+    }
+  );
+
+  // DELETE /api/studio/sources/:id
+  router.delete('/sources/:id', async (req: Request, res: Response): Promise<void> => {
+    try {
+      const userId = req.currentUser!.id;
+      const sourceId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      if (!sourceId) {
+        res.status(400).json({ error: 'Invalid source ID.' });
+        return;
+      }
+
+      const existing = await conn.db
+        .select({ id: studySources.id })
+        .from(studySources)
+        .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)))
+        .limit(1);
+
+      if (existing.length === 0) {
+        res.status(404).json({ error: 'Study source not found.' });
+        return;
+      }
+
+      await conn.db.delete(studyArtifacts).where(eq(studyArtifacts.sourceId, sourceId));
+      await conn.db
+        .delete(studySources)
+        .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)));
+
+      res.json({ ok: true, id: sourceId });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete study source.' });
+    }
+  });
+
+  return router;
+}

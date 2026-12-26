@@ -9,6 +9,10 @@ coverage/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
 content/private/
 uploads/
 __pycache__/

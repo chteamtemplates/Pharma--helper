@@ -115,6 +115,7 @@ import {
   type WorkflowJobType,
 } from './src/server/services/durable-job-service';
 import { SlidingWindowRateLimiter } from './src/server/services/rate-limit';
+import { createStudyStudioRouter } from './src/server/routes/study-studio-routes';
 
 dotenv.config();
 
@@ -150,6 +151,17 @@ export async function createApiApp(
   const app = express();
   app.set('trust proxy', true);
   app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (process.env.NODE_ENV === 'production' || req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
 
   const authService = new AuthService(conn);
   const curriculumService = new CurriculumService(conn);
@@ -245,6 +257,7 @@ export async function createApiApp(
   });
   app.use('/api', verifyCsrfOrigin);
   app.use('/api', attachCurrentUser(authService));
+  app.use('/api/studio', createStudyStudioRouter(conn));
 
   app.get(
     '/api/health',
@@ -273,7 +286,10 @@ export async function createApiApp(
           connectivity: {
             ok: connectivity.ok,
             latencyMs: connectivity.latencyMs,
-            error: connectivity.error ?? null,
+            error:
+              process.env.NODE_ENV === 'production' && connectivity.error
+                ? 'Database connectivity check failed'
+                : (connectivity.error ?? null),
           },
         },
         storage: {
@@ -3270,6 +3286,42 @@ export async function createApiApp(
           parsed.data.reason
         );
         res.json(result);
+      } catch (err) {
+        if (err instanceof AuthError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        res.status(500).json({ error: 'Internal server error' });
+      }
+    })
+  );
+
+  const userPlanSchema = z.object({
+    plan: z.enum(['free', 'pro']),
+  });
+
+  app.patch(
+    '/api/admin/users/:id/plan',
+    requirePermission('users:manage'),
+    asyncRoute(async (req: Request, res: Response) => {
+      const limit = sensitiveAdminRateLimiter.check(`admin-plan:${req.currentUser!.id}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({ error: 'Too many sensitive admin requests, please wait' });
+        return;
+      }
+      const parsed = userPlanSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid plan payload', code: 'VALIDATION_ERROR' });
+        return;
+      }
+      try {
+        const updated = await authService.setUserPlan(
+          req.currentUser!.id,
+          String(req.params.id),
+          parsed.data.plan
+        );
+        res.json({ user: updated });
       } catch (err) {
         if (err instanceof AuthError) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });

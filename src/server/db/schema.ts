@@ -49,6 +49,11 @@ export const users = sqliteTable(
       .notNull()
       .default('light'),
     preferredTimezone: text('preferred_timezone'),
+    plan: text('plan', { enum: ['free', 'pro'] })
+      .notNull()
+      .default('free'),
+    dailyAiCount: integer('daily_ai_count').notNull().default(0),
+    dailyAiDate: text('daily_ai_date'),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
     createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
     updatedAt: text('updated_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
@@ -1528,6 +1533,47 @@ export const questionSourceTriage = sqliteTable(
   (table) => [
     uniqueIndex('uq_qsource_triage_scan_file').on(table.scanId, table.driveFileId),
     index('idx_qsource_triage_scan_status').on(table.scanId, table.triageStatus),
+  ]
+);
+
+// ============================================================================
+// STUDY STUDIO V1 (ADDITIVE: USER SOURCES & CACHED GENERATED ARTIFACTS)
+// ============================================================================
+
+export const studySources = sqliteTable(
+  'study_sources',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    moduleName: text('module_name'),
+    sourceHash: text('source_hash').notNull(),
+    extractedText: text('extracted_text').notNull(),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    uniqueIndex('uq_study_sources_user_hash').on(table.userId, table.sourceHash),
+    index('idx_study_sources_user_created').on(table.userId, table.createdAt),
+  ]
+);
+
+export const studyArtifacts = sqliteTable(
+  'study_artifacts',
+  {
+    id: text('id').primaryKey(),
+    sourceId: text('source_id')
+      .notNull()
+      .references(() => studySources.id, { onDelete: 'cascade' }),
+    type: text('type', { enum: ['mindmap', 'flashcards', 'quiz', 'summary'] }).notNull(),
+    language: text('language', { enum: ['fr', 'ar', 'en'] }).notNull().default('fr'),
+    payloadJson: text('payload_json').notNull(),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    uniqueIndex('uq_study_artifacts_source_type_lang').on(table.sourceId, table.type, table.language),
+    index('idx_study_artifacts_source').on(table.sourceId),
   ]
 );
 

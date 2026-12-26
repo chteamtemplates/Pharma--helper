@@ -22,6 +22,7 @@ export {
 export type { DriveLinkTestStatus, ManifestReversibilityAudit };
 
 export type UserRole = 'student' | 'moderator' | 'admin';
+export type UserPlan = 'free' | 'pro';
 
 export interface StudentDriveYearLinkItem {
   studyYear: 1 | 2 | 3 | 4 | 5 | 6;
@@ -67,6 +68,10 @@ export interface ApiUser {
   preferredLocale: 'fr' | 'ar';
   preferredTheme: 'light' | 'dark' | 'system';
   preferredTimezone?: string | null;
+  plan?: UserPlan;
+  dailyAiUsed?: number;
+  dailyAiLimit?: number | null;
+  remainingToday?: number | null;
   isActive: boolean;
   createdAt: string;
 }

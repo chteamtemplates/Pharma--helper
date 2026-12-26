@@ -120,45 +120,44 @@ export function setSessionCookie(
     60,
     Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000)
   );
-  const httpsRequest = isHttpsRequest(req);
+  const isSecure = process.env.NODE_ENV === 'production' || isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     `Max-Age=${maxAgeSeconds}`,
     'HttpOnly',
+    'SameSite=Lax',
   ];
 
-  if (httpsRequest) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+  if (isSecure) {
+    parts.push('Secure');
   }
 
   writeSessionSetCookieHeader(res, parts.join('; '));
 
   return {
     httpOnly: true,
-    secure: httpsRequest,
-    sameSite: httpsRequest ? 'None' : 'Lax',
-    partitioned: httpsRequest,
+    secure: isSecure,
+    sameSite: 'Lax',
+    partitioned: false,
     path: '/',
     maxAgeSeconds,
   };
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
+  const isSecure = process.env.NODE_ENV === 'production' || isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     'HttpOnly',
+    'SameSite=Lax',
   ];
 
-  if (isHttpsRequest(req)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+  if (isSecure) {
+    parts.push('Secure');
   }
 
   writeSessionSetCookieHeader(res, parts.join('; '));

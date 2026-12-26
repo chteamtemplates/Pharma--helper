@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { CommandPalette } from './CommandPalette';
+import { Sparkles } from 'lucide-react';
 import {
   IconAdmin,
   IconAnalytics,
@@ -21,7 +22,7 @@ import { useI18n, type Locale } from '../i18n/I18nContext';
 import { useTheme } from './ThemeProvider';
 import { type ApiUser, type ModuleItem } from '../lib/api';
 
-export type AppRoute = 'home' | 'practice' | 'exams' | 'revise' | 'analytics' | 'library' | 'me' | 'admin';
+export type AppRoute = 'home' | 'practice' | 'exams' | 'revise' | 'studio' | 'analytics' | 'library' | 'me' | 'admin';
 
 interface AppShellProps {
   user: ApiUser;
@@ -83,6 +84,7 @@ export function AppShell({
     { id: 'practice', label: t('nav.practice'), icon: IconPractice },
     { id: 'exams', label: t('nav.exams'), icon: IconExams },
     { id: 'revise', label: t('nav.revise'), icon: IconRevise },
+    { id: 'studio', label: locale === 'ar' ? 'الاستوديو' : 'Studio', icon: Sparkles },
     { id: 'analytics', label: t('nav.analytics'), icon: IconAnalytics },
     { id: 'library', label: t('nav.library'), icon: IconLibrary },
   ];
@@ -392,7 +394,7 @@ export function AppShell({
       {/* Mobile bottom tab navigation (exactly 5 core student destinations) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--ph-border)] ph-header-glass grid grid-cols-6 px-1 pb-safe"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--ph-border)] ph-header-glass grid grid-cols-7 px-1 pb-safe"
       >
         {coreNavItems.map((item) => {
           const Icon = item.icon;

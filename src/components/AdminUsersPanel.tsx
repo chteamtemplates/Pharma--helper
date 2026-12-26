@@ -86,6 +86,27 @@ export function AdminUsersPanel({ currentUser, onDataChanged }: AdminUsersPanelP
     }
   }
 
+  async function handleTogglePlan(u: AdminUserActivityItem) {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    const nextPlan = u.plan === 'pro' ? 'free' : 'pro';
+    try {
+      await apiFetch(`/api/admin/users/${u.id}/plan`, {
+        method: 'PATCH',
+        body: JSON.stringify({ plan: nextPlan }),
+      });
+      setNoticeMsg(
+        nextPlan === 'pro'
+          ? `Plan Pro activé pour @${u.username}.`
+          : `Plan Pro désactivé pour @${u.username}.`
+      );
+      await loadUsers();
+      onDataChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Plan update failed');
+    }
+  }
+
   async function handleActivateUser(u: AdminUserActivityItem) {
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -288,12 +309,25 @@ export function AdminUsersPanel({ currentUser, onDataChanged }: AdminUsersPanelP
               </div>
 
               <div className="text-xs text-[var(--ph-text-muted)] font-mono-tabular flex flex-wrap gap-3">
+                <span>
+                  {u.plan === 'pro' ? 'Pro' : 'Free'} · IA:{' '}
+                  {u.dailyAiUsed ?? 0}/{u.plan === 'pro' || u.role === 'admin' ? '∞' : u.dailyAiLimit ?? 3}
+                </span>
+                <span>{new Date(u.createdAt).toLocaleDateString(locale === 'ar' ? 'ar-DZ' : 'fr-FR')}</span>
                 <span>{u.attemptsCount} att.</span>
                 <span>{u.flashcardsReviewedCount} FSRS</span>
                 <span>{u.activeSessionsCount} sess.</span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--ph-border)]">
+                <Button
+                  variant={u.plan === 'pro' ? 'outline' : 'primary'}
+                  size="sm"
+                  onClick={() => handleTogglePlan(u)}
+                >
+                  <span>{u.plan === 'pro' ? 'Désactiver Pro' : 'Activer Pro'}</span>
+                </Button>
+
                 <SelectField
                   aria-label={`Role for ${u.username}`}
                   value={u.role}
@@ -339,6 +373,8 @@ export function AdminUsersPanel({ currentUser, onDataChanged }: AdminUsersPanelP
               <th className="py-3 px-4 font-semibold text-start">{t('auth.username')}</th>
               <th className="py-3 px-4 font-semibold text-start">{t('auth.fullName')}</th>
               <th className="py-3 px-4 font-semibold text-start">{t('common.year')}</th>
+              <th className="py-3 px-4 font-semibold text-start">Plan / IA</th>
+              <th className="py-3 px-4 font-semibold text-start">Inscription</th>
               <th className="py-3 px-4 font-semibold text-start">{t('admin.colStatus')}</th>
               <th className="py-3 px-4 font-semibold text-start">{t('admin.colRole')}</th>
               <th className="py-3 px-4 font-semibold text-start">{t('admin.colActivity')}</th>
@@ -367,6 +403,26 @@ export function AdminUsersPanel({ currentUser, onDataChanged }: AdminUsersPanelP
                   </td>
                   <td className="py-3 px-4 font-mono-tabular">{u.studyYear}</td>
                   <td className="py-3 px-4 whitespace-nowrap">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                          u.plan === 'pro'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                            : 'bg-[var(--ph-surface-subtle)] text-[var(--ph-text-muted)] border border-[var(--ph-border)]'
+                        }`}
+                      >
+                        {u.plan === 'pro' ? 'Pro' : 'Free'}
+                      </span>
+                      <span className="text-xs font-mono-tabular text-[var(--ph-text-muted)]">
+                        {u.dailyAiUsed ?? 0}/
+                        {u.plan === 'pro' || u.role === 'admin' ? '∞' : u.dailyAiLimit ?? 3}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="py-3 px-4 text-xs font-mono-tabular text-[var(--ph-text-muted)] whitespace-nowrap">
+                    {new Date(u.createdAt).toLocaleDateString(locale === 'ar' ? 'ar-DZ' : 'fr-FR')}
+                  </td>
+                  <td className="py-3 px-4 whitespace-nowrap">
                     <span
                       className={`text-xs font-medium ${
                         u.isActive ? 'text-[var(--ph-success)]' : 'text-[var(--ph-danger)]'
@@ -393,6 +449,14 @@ export function AdminUsersPanel({ currentUser, onDataChanged }: AdminUsersPanelP
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
                     <div className="flex items-center gap-1.5">
+                      <Button
+                        variant={u.plan === 'pro' ? 'outline' : 'primary'}
+                        size="sm"
+                        onClick={() => handleTogglePlan(u)}
+                        aria-label={`${u.plan === 'pro' ? 'Désactiver Pro' : 'Activer Pro'} ${u.username}`}
+                      >
+                        <span>{u.plan === 'pro' ? 'Désactiver Pro' : 'Activer Pro'}</span>
+                      </Button>
                       <Button
                         variant="outline"
                         size="sm"

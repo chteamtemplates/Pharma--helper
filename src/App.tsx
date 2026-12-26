@@ -8,6 +8,7 @@ import { CurriculumBrowser } from './components/CurriculumBrowser';
 import { PracticeWorkspace } from './components/PracticeWorkspace';
 import { ExamSimulatorWorkspace } from './components/ExamSimulatorWorkspace';
 import { RevisionWorkspace } from './components/RevisionWorkspace';
+import { StudyStudioWorkspace } from './components/StudyStudioWorkspace';
 import { AnalyticsWorkspace } from './components/AnalyticsWorkspace';
 import { ProfileSettings } from './components/ProfileSettings';
 import { AdminConsole } from './components/AdminConsole';
@@ -28,6 +29,7 @@ const VALID_ROUTES = new Set<AppRoute>([
   'practice',
   'exams',
   'revise',
+  'studio',
   'analytics',
   'library',
   'me',
@@ -369,6 +371,8 @@ function PharmaHelperRoot() {
           onNavigate={navigate}
         />
       ) : null}
+
+      {activeRoute === 'studio' ? <StudyStudioWorkspace /> : null}
 
       {activeRoute === 'analytics' ? (
         <AnalyticsWorkspace

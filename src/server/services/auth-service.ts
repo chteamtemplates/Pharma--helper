@@ -22,6 +22,35 @@ import {
 import { validateIanaTimeZone } from './analytics-math';
 
 export type UserRole = 'student' | 'moderator' | 'admin';
+export type UserPlan = 'free' | 'pro';
+
+export const FREE_DAILY_AI_LIMIT = 3;
+export const FREE_MAX_SOURCES = 3;
+export const FREE_MAX_ITEMS = 10;
+
+export function getTodayUtcDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function computeUserQuota(row: {
+  role: string;
+  plan?: string | null;
+  dailyAiCount?: number | null;
+  dailyAiDate?: string | null;
+}): {
+  plan: UserPlan;
+  dailyAiUsed: number;
+  dailyAiLimit: number | null;
+  remainingToday: number | null;
+} {
+  const plan: UserPlan = row.plan === 'pro' ? 'pro' : 'free';
+  const isUnlimited = plan === 'pro' || row.role === 'admin';
+  const today = getTodayUtcDate();
+  const dailyAiUsed = row.dailyAiDate === today ? Number(row.dailyAiCount ?? 0) : 0;
+  const dailyAiLimit = isUnlimited ? null : FREE_DAILY_AI_LIMIT;
+  const remainingToday = isUnlimited ? null : Math.max(0, FREE_DAILY_AI_LIMIT - dailyAiUsed);
+  return { plan, dailyAiUsed, dailyAiLimit, remainingToday };
+}
 
 export type Permission =
   | 'study:read'
@@ -152,6 +181,10 @@ export interface PublicUser {
   preferredLocale: 'fr' | 'ar';
   preferredTheme: 'light' | 'dark' | 'system';
   preferredTimezone: string | null;
+  plan: UserPlan;
+  dailyAiUsed: number;
+  dailyAiLimit: number | null;
+  remainingToday: number | null;
   isActive: boolean;
   createdAt: string;
 }
@@ -189,6 +222,7 @@ export function hashSessionToken(rawToken: string): string {
 
 export function toPublicUser(row: typeof users.$inferSelect): PublicUser {
   const role = row.role as UserRole;
+  const quota = computeUserQuota(row);
   return {
     id: row.id,
     username: row.username,
@@ -201,6 +235,10 @@ export function toPublicUser(row: typeof users.$inferSelect): PublicUser {
     preferredLocale: (row.preferredLocale as 'fr' | 'ar') ?? 'fr',
     preferredTheme: (row.preferredTheme as 'light' | 'dark' | 'system') ?? 'light',
     preferredTimezone: row.preferredTimezone ?? null,
+    plan: quota.plan,
+    dailyAiUsed: quota.dailyAiUsed,
+    dailyAiLimit: quota.dailyAiLimit,
+    remainingToday: quota.remainingToday,
     isActive: Boolean(row.isActive),
     createdAt: row.createdAt,
   };
@@ -1345,6 +1383,47 @@ export class AuthService {
 
       const updated = (await tx.select().from(users).where(eq(users.id, targetUserId)).get())!;
       return { user: toPublicUser(updated), sessionsRevoked };
+    });
+  }
+
+  async setUserPlan(actorId: string, targetUserId: string, nextPlan: UserPlan): Promise<PublicUser> {
+    return runWriteTransactionOn(this.dbOrConn, async (tx) => {
+      const target = await tx.select().from(users).where(eq(users.id, targetUserId)).get();
+      if (!target) {
+        throw new AuthError('User not found', 404, 'USER_NOT_FOUND');
+      }
+
+      const previousPlan: UserPlan = target.plan === 'pro' ? 'pro' : 'free';
+      if (previousPlan === nextPlan) {
+        return toPublicUser(target);
+      }
+
+      await tx
+        .update(users)
+        .set({ plan: nextPlan, updatedAt: new Date().toISOString() })
+        .where(eq(users.id, targetUserId))
+        .run();
+
+      await tx
+        .insert(auditLog)
+        .values({
+          id: `aud-${crypto.randomUUID()}`,
+          actorUserId: actorId,
+          action: 'admin.user_plan_changed',
+          targetType: 'user',
+          targetId: targetUserId,
+          metadataJson: sanitizeMetadataJson(
+            JSON.stringify({
+              targetUsername: target.username,
+              previousPlan,
+              newPlan: nextPlan,
+            })
+          ),
+        })
+        .run();
+
+      const updated = (await tx.select().from(users).where(eq(users.id, targetUserId)).get())!;
+      return toPublicUser(updated);
     });
   }
 
