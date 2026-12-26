@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
-import { createApiApp } from '../server';
-import { createDatabase } from '../src/server/db/client';
+import { createApiApp } from '../../server';
+import { createDatabase } from './db/client';
 
 type ExpressApp = Awaited<ReturnType<typeof createApiApp>>['app'];
 
