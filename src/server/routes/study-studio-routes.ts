@@ -4,7 +4,6 @@ import { GoogleGenAI } from '@google/genai';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer, { MulterError } from 'multer';
-import { PDFParse } from 'pdf-parse';
 import { z } from 'zod';
 import { requireAuth } from '../auth/middleware';
 import type { DatabaseConnection } from '../db/client';
@@ -528,6 +527,17 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
   if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
     throw new Error('INVALID_PDF_SIGNATURE');
   }
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g.DOMMatrix === 'undefined') {
+    g.DOMMatrix = class DOMMatrix {};
+  }
+  if (typeof g.ImageData === 'undefined') {
+    g.ImageData = class ImageData {};
+  }
+  if (typeof g.Path2D === 'undefined') {
+    g.Path2D = class Path2D {};
+  }
+  const { PDFParse } = await import('pdf-parse');
   const parser = new PDFParse({ data: buffer });
   try {
     const result = await parser.getText();
