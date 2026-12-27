@@ -523,13 +523,202 @@ function handleUploadMiddleware(req: Request, res: Response, next: NextFunction)
   });
 }
 
-async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
-  if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
-    throw new Error('INVALID_PDF_SIGNATURE');
-  }
+function ensurePdfCanvasPolyfills(): void {
   const g = globalThis as Record<string, unknown>;
+
   if (typeof g.DOMMatrix === 'undefined') {
-    g.DOMMatrix = class DOMMatrix {};
+    class DOMMatrixPolyfill {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      m11 = 1;
+      m12 = 0;
+      m21 = 0;
+      m22 = 1;
+      m41 = 0;
+      m42 = 0;
+      is2D = true;
+
+      constructor(init?: number[] | string | Partial<DOMMatrixPolyfill>) {
+        if (Array.isArray(init)) {
+          if (init.length >= 6) {
+            this.a = this.m11 = init[0] ?? 1;
+            this.b = this.m12 = init[1] ?? 0;
+            this.c = this.m21 = init[2] ?? 0;
+            this.d = this.m22 = init[3] ?? 1;
+            this.e = this.m41 = init[4] ?? 0;
+            this.f = this.m42 = init[5] ?? 0;
+          }
+        } else if (init && typeof init === 'object') {
+          this.a = this.m11 = init.a ?? init.m11 ?? 1;
+          this.b = this.m12 = init.b ?? init.m12 ?? 0;
+          this.c = this.m21 = init.c ?? init.m21 ?? 0;
+          this.d = this.m22 = init.d ?? init.m22 ?? 1;
+          this.e = this.m41 = init.e ?? init.m41 ?? 0;
+          this.f = this.m42 = init.f ?? init.m42 ?? 0;
+        }
+      }
+
+      get isIdentity(): boolean {
+        return (
+          this.a === 1 &&
+          this.b === 0 &&
+          this.c === 0 &&
+          this.d === 1 &&
+          this.e === 0 &&
+          this.f === 0
+        );
+      }
+
+      static fromMatrix(other?: Partial<DOMMatrixPolyfill>): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(other);
+      }
+
+      static fromFloat32Array(arr: Float32Array): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+
+      static fromFloat64Array(arr: Float64Array): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+
+      multiplySelf(other: Partial<DOMMatrixPolyfill>): this {
+        const m = new DOMMatrixPolyfill(other);
+        const a = this.a * m.a + this.c * m.b;
+        const b = this.b * m.a + this.d * m.b;
+        const c = this.a * m.c + this.c * m.d;
+        const d = this.b * m.c + this.d * m.d;
+        const e = this.a * m.e + this.c * m.f + this.e;
+        const f = this.b * m.e + this.d * m.f + this.f;
+        this.a = this.m11 = a;
+        this.b = this.m12 = b;
+        this.c = this.m21 = c;
+        this.d = this.m22 = d;
+        this.e = this.m41 = e;
+        this.f = this.m42 = f;
+        return this;
+      }
+
+      multiply(other: Partial<DOMMatrixPolyfill>): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(this).multiplySelf(other);
+      }
+
+      preMultiplySelf(other: Partial<DOMMatrixPolyfill>): this {
+        const m = new DOMMatrixPolyfill(other);
+        const r = m.multiply(this);
+        this.a = this.m11 = r.a;
+        this.b = this.m12 = r.b;
+        this.c = this.m21 = r.c;
+        this.d = this.m22 = r.d;
+        this.e = this.m41 = r.e;
+        this.f = this.m42 = r.f;
+        return this;
+      }
+
+      translateSelf(tx = 0, ty = 0): this {
+        return this.multiplySelf({ a: 1, b: 0, c: 0, d: 1, e: tx, f: ty });
+      }
+
+      translate(tx = 0, ty = 0): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(this).translateSelf(tx, ty);
+      }
+
+      scaleSelf(sx = 1, sy = sx): this {
+        return this.multiplySelf({ a: sx, b: 0, c: 0, d: sy, e: 0, f: 0 });
+      }
+
+      scale(sx = 1, sy = sx): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(this).scaleSelf(sx, sy);
+      }
+
+      invertSelf(): this {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) return this;
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = this.m11 = a;
+        this.b = this.m12 = b;
+        this.c = this.m21 = c;
+        this.d = this.m22 = d;
+        this.e = this.m41 = e;
+        this.f = this.m42 = f;
+        return this;
+      }
+
+      inverse(): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill(this).invertSelf();
+      }
+
+      transformPoint(point?: { x?: number; y?: number; z?: number; w?: number }) {
+        const x = point?.x ?? 0;
+        const y = point?.y ?? 0;
+        return {
+          x: this.a * x + this.c * y + this.e,
+          y: this.b * x + this.d * y + this.f,
+          z: point?.z ?? 0,
+          w: point?.w ?? 1,
+        };
+      }
+
+      toFloat32Array(): Float32Array {
+        return new Float32Array([
+          this.a, this.b, 0, 0,
+          this.c, this.d, 0, 0,
+          0, 0, 1, 0,
+          this.e, this.f, 0, 1,
+        ]);
+      }
+
+      toFloat64Array(): Float64Array {
+        return new Float64Array([
+          this.a, this.b, 0, 0,
+          this.c, this.d, 0, 0,
+          0, 0, 1, 0,
+          this.e, this.f, 0, 1,
+        ]);
+      }
+    }
+
+    g.DOMMatrix = DOMMatrixPolyfill;
+    if (typeof g.DOMMatrixReadOnly === 'undefined') {
+      g.DOMMatrixReadOnly = DOMMatrixPolyfill;
+    }
+  }
+
+  if (typeof g.DOMPoint === 'undefined') {
+    g.DOMPoint = class DOMPoint {
+      x = 0;
+      y = 0;
+      z = 0;
+      w = 1;
+      constructor(x = 0, y = 0, z = 0, w = 1) {
+        this.x = x;
+        this.y = y;
+        this.z = z;
+        this.w = w;
+      }
+    };
+  }
+  if (typeof g.DOMRect === 'undefined') {
+    g.DOMRect = class DOMRect {
+      x = 0;
+      y = 0;
+      width = 0;
+      height = 0;
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+      }
+    };
   }
   if (typeof g.ImageData === 'undefined') {
     g.ImageData = class ImageData {};
@@ -537,13 +726,91 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
   if (typeof g.Path2D === 'undefined') {
     g.Path2D = class Path2D {};
   }
-  const { PDFParse } = await import('pdf-parse');
-  const parser = new PDFParse({ data: buffer });
+}
+
+async function ensurePdfWorkerConfigured(pdfParseMod: {
+  PDFParse?: { setWorker?: (workerSrc?: string) => string };
+}): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+
+  if (typeof g.pdfjsWorker === 'undefined') {
+    const workerCandidates = [
+      'pdfjs-dist/legacy/build/pdf.worker.mjs',
+      'pdfjs-dist/build/pdf.worker.mjs',
+    ];
+    for (const specifier of workerCandidates) {
+      try {
+        const workerMod = (await import(specifier)) as Record<string, unknown>;
+        if (workerMod && typeof workerMod.WorkerMessageHandler !== 'undefined') {
+          g.pdfjsWorker = workerMod;
+          break;
+        }
+      } catch {
+        // Ignore if not resolvable
+      }
+    }
+  }
+
+  if (typeof g.pdfjsWorker === 'undefined' && typeof pdfParseMod.PDFParse?.setWorker === 'function') {
+    try {
+      const workerHelper = (await import('pdf-parse/worker')) as { getData?: () => string };
+      if (typeof workerHelper.getData === 'function') {
+        pdfParseMod.PDFParse.setWorker(workerHelper.getData());
+      }
+    } catch (workerErr) {
+      console.error('[pdf worker config warning]', workerErr);
+    }
+  }
+}
+
+async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
+  if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
+    throw new Error('INVALID_PDF_SIGNATURE');
+  }
+
+  ensurePdfCanvasPolyfills();
+
   try {
-    const result = await parser.getText();
-    return (result.text ?? '').trim();
-  } finally {
-    await parser.destroy().catch(() => undefined);
+    const pdfParseMod = (await import('pdf-parse')) as unknown as {
+      PDFParse?: {
+        new (options: Record<string, unknown>): {
+          getText: () => Promise<{ text?: string }>;
+          destroy: () => Promise<void>;
+        };
+        setWorker?: (workerSrc?: string) => string;
+      };
+      default?: (data: Buffer | Uint8Array) => Promise<{ text?: string }>;
+    };
+
+    await ensurePdfWorkerConfigured(pdfParseMod);
+    const uint8Data = new Uint8Array(buffer);
+
+    if (typeof pdfParseMod.PDFParse === 'function') {
+      const parser = new pdfParseMod.PDFParse({
+        data: uint8Data,
+        verbosity: 0,
+        isEvalSupported: false,
+        useSystemFonts: true,
+        disableFontFace: true,
+        isOffscreenCanvasSupported: false,
+      });
+      try {
+        const result = await parser.getText();
+        return (result.text ?? '').trim();
+      } finally {
+        await parser.destroy().catch(() => undefined);
+      }
+    }
+
+    if (typeof pdfParseMod.default === 'function') {
+      const result = await pdfParseMod.default(uint8Data);
+      return (result.text ?? '').trim();
+    }
+
+    throw new Error('UNSUPPORTED_PDF_PARSE_MODULE');
+  } catch (err) {
+    console.error('[pdf extract error]', err);
+    throw err;
   }
 }
 
@@ -794,6 +1061,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           try {
             rawText = await extractTextFromPdfBuffer(req.file.buffer);
           } catch (err) {
+            console.error('[study-studio] PDF extraction failed:', err);
             if (err instanceof Error && err.message === 'INVALID_PDF_SIGNATURE') {
               res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
               return;
@@ -893,7 +1161,8 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
             createdAt,
           },
         });
-      } catch {
+      } catch (err) {
+        console.error('[study-studio] Failed to save study source:', err);
         res.status(500).json({ error: 'Failed to save study source.' });
       }
     }
@@ -964,7 +1233,8 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           };
         }),
       });
-    } catch {
+    } catch (err) {
+      console.error('[study-studio] Failed to load study sources:', err);
       res.status(500).json({ error: 'Failed to load study sources.' });
     }
   });
@@ -1404,7 +1674,8 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)));
 
       res.json({ ok: true, id: sourceId });
-    } catch {
+    } catch (err) {
+      console.error('[study-studio] Failed to delete study source:', err);
       res.status(500).json({ error: 'Failed to delete study source.' });
     }
   });

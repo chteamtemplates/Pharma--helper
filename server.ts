@@ -367,6 +367,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[register error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
