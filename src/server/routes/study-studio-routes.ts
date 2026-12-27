@@ -1,4 +1,4 @@
-﻿import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -6,7 +6,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer, { MulterError } from 'multer';
 import { z } from 'zod';
 import { requireAuth } from '../auth/middleware';
-import type { DatabaseConnection } from '../db/client';
+import { withDbRetry, type DatabaseConnection } from '../db/client';
 import { studyArtifacts, studySources, users } from '../db/schema';
 import {
   FREE_DAILY_AI_LIMIT,
@@ -21,6 +21,8 @@ const MAX_TEXT_CHARS = 60_000;
 const MAX_TITLE_CHARS = 200;
 const MAX_MODULE_NAME_CHARS = 120;
 const PDF_MAGIC_BYTES = Buffer.from('%PDF-');
+const DEFAULT_PRIMARY_GEMINI_MODEL = 'gemini-helium';
+const DEFAULT_FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const DEPRECATED_GEMINI_MODELS = new Set([
   'gemini-pro',
   'gemini-1.0-pro',
@@ -28,46 +30,71 @@ const DEPRECATED_GEMINI_MODELS = new Set([
   'gemini-1.5-flash-latest',
   'gemini-1.5-pro',
   'gemini-1.5-pro-latest',
+  'gemini-2.0-flash',
   'gemini-2.0-flash-exp',
+  'gemini-2.0-flash-thinking',
+  'gemini-2.0-pro',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-preview',
+  'gemini-2.5-pro-preview',
 ]);
+
 function getDefaultGeminiModel(): string {
   const configuredGeminiModel = process.env.GEMINI_MODEL?.trim();
-  return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase())
-    ? configuredGeminiModel
-    : 'gemini-2.5-flash';
+  if (configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase())) {
+    return configuredGeminiModel;
+  }
+  if (configuredGeminiModel) {
+    console.warn(
+      `[study-studio] Ignoring deprecated GEMINI_MODEL="${configuredGeminiModel}"; using "${DEFAULT_PRIMARY_GEMINI_MODEL}".`
+    );
+  }
+  return DEFAULT_PRIMARY_GEMINI_MODEL;
 }
 
 function getGeminiFallbackModels(defaultModel: string = getDefaultGeminiModel()): string[] {
-  return Array.from(
-    new Set(
-      (process.env.GEMINI_FALLBACK_MODEL ?? '')
-        .split(',')
-        .map((model) => model.trim())
-        .filter(
-          (model) =>
-            model.length > 0 &&
-            !DEPRECATED_GEMINI_MODELS.has(model.toLowerCase()) &&
-            model !== defaultModel
-        )
-    )
-  );
-}
-
-function getModelReasoningRank(model: string): number {
-  const lower = model.toLowerCase();
-  if (lower.includes('pro')) return 0;
-  if (lower.includes('flash') && !lower.includes('lite')) return 1;
-  if (lower.includes('lite')) return 2;
-  return 1;
+  const configured = (process.env.GEMINI_FALLBACK_MODEL ?? '')
+    .split(',')
+    .map((model) => model.trim())
+    .filter(
+      (model) =>
+        model.length > 0 &&
+        !DEPRECATED_GEMINI_MODELS.has(model.toLowerCase()) &&
+        model !== defaultModel
+    );
+  if (configured.length > 0) {
+    return Array.from(new Set(configured));
+  }
+  return defaultModel === DEFAULT_FALLBACK_GEMINI_MODEL
+    ? [DEFAULT_PRIMARY_GEMINI_MODEL]
+    : [DEFAULT_FALLBACK_GEMINI_MODEL];
 }
 
 function getGeminiModels(): string[] {
   const defaultModel = getDefaultGeminiModel();
   const fallbackModels = getGeminiFallbackModels(defaultModel);
-  return Array.from(new Set([defaultModel, ...fallbackModels]))
-    .map((model, index) => ({ model, index, rank: getModelReasoningRank(model) }))
-    .sort((a, b) => a.rank - b.rank || a.index - b.index)
-    .map((entry) => entry.model);
+  return Array.from(new Set([defaultModel, ...fallbackModels]));
+}
+
+function supportsThinkingLevel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return (
+    lower === 'gemini-helium' ||
+    lower.includes('gemini-4-neon') ||
+    lower.includes('gemini-4-hydrogen') ||
+    lower.includes('gemini-4-argon') ||
+    lower.includes('gemini-4-carbon')
+  );
+}
+
+function getThinkingLevelForRequest(
+  model: string,
+  difficulty: DifficultyLevel
+): 'low' | 'medium' | undefined {
+  if (!supportsThinkingLevel(model)) {
+    return undefined;
+  }
+  return difficulty === 'hard' ? 'medium' : 'low';
 }
 
 const ARTIFACT_GENERATION_CONFIG: Record<
@@ -91,18 +118,14 @@ const ARTIFACT_GENERATION_CONFIG: Record<
     maxOutputTokens: 8192,
   },
 };
-const GEMINI_RETRY_BACKOFF_MS = [1200] as const;
 
-function isThinkingGeminiModel(model: string): boolean {
-  const lower = model.toLowerCase();
-  return (
-    lower.includes('hydrogen') ||
-    lower.includes('thinking') ||
-    (!lower.includes('lite') && /gemini-(2\.5|3|4)/.test(lower))
-  );
-}
-const EXTERNAL_PROVIDER_TIMEOUT_MS = 20_000;
-const PROVIDER_CYCLE_TIMEOUT_MS = 45_000;
+// Keep total generation under Vercel's 60s serverless maxDuration so we always return JSON
+const TOTAL_GENERATION_BUDGET_MS = 50_000;
+const DB_RESERVE_MS = 3_000;
+const MIN_ATTEMPT_BUDGET_MS = 3_000;
+const GEMINI_PRIMARY_TIMEOUT_MS = 18_000;
+const GEMINI_FALLBACK_TIMEOUT_MS = 18_000;
+const EXTERNAL_PROVIDER_TIMEOUT_MS = 15_000;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -121,11 +144,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
     );
   });
 }
+
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const DEFAULT_NVIDIA_MODEL = 'moonshotai/kimi-k3.1-pro';
-const DEFAULT_AI_PROVIDER_ORDER = 'gemini-primary,groq,openrouter,gemini-fallback';
+const DEFAULT_AI_PROVIDER_ORDER = 'gemini-primary,gemini-fallback,groq,openrouter';
 
 type AiProviderName =
   | 'gemini-primary'
@@ -150,7 +174,9 @@ function getProviderOrder(): AiProviderName[] {
     .filter((entry): entry is AiProviderName =>
       SUPPORTED_AI_PROVIDERS.has(entry as AiProviderName)
     );
-  return Array.from(new Set(parsed));
+  return parsed.length > 0
+    ? Array.from(new Set(parsed))
+    : ['gemini-primary', 'gemini-fallback', 'groq', 'openrouter'];
 }
 
 type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
@@ -269,37 +295,45 @@ function stripJsonCodeFence(raw: string): string {
   if (fencedMatch?.[1]) {
     return fencedMatch[1].trim();
   }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace > 0 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1).trim();
+  }
   return trimmed;
 }
 
+function getErrorStatus(err: unknown): number | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  if ('status' in err && typeof (err as { status: unknown }).status === 'number') {
+    return (err as { status: number }).status;
+  }
+  if ('statusCode' in err && typeof (err as { statusCode: unknown }).statusCode === 'number') {
+    return (err as { statusCode: number }).statusCode;
+  }
+  return undefined;
+}
+
 function isTransientGenerationError(err: unknown): boolean {
-  if (err instanceof z.ZodError) {
+  if (err instanceof z.ZodError || err instanceof SyntaxError) {
     return false;
   }
 
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-      ? (err as { status: number }).status
-      : undefined;
-
+  const status = getErrorStatus(err);
   if (status === 400 || status === 401 || status === 403 || status === 404) {
     return false;
   }
-  if (status === 503 || status === 429) {
+  if (status === 503 || status === 504 || status === 429) {
     return true;
   }
 
   const rawMessage = err instanceof Error ? err.message : String(err ?? '');
-  return /\b(503|429)\b|unavailable|resource_exhausted|quota|rate[_ ]?limit|too many requests|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network/i.test(
+  return /\b(503|504|429)\b|unavailable|resource_exhausted|quota|rate[_ ]?limit|too many requests|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network|abort/i.test(
     rawMessage
   );
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function formatFallbackReason(err: unknown): string {
+function formatFallbackReason(err: unknown, timeoutMs = EXTERNAL_PROVIDER_TIMEOUT_MS): string {
   if (err instanceof z.ZodError) {
     const summary = err.issues
       .slice(0, 3)
@@ -311,13 +345,12 @@ function formatFallbackReason(err: unknown): string {
     return `invalid JSON (${err.message})`;
   }
   if (err instanceof Error && err.name === 'AbortError') {
-    return `timed out after ${EXTERNAL_PROVIDER_TIMEOUT_MS}ms`;
+    return `timed out after ${timeoutMs}ms`;
   }
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-      ? (err as { status: number }).status
-      : undefined;
-  const rawMessage = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  const status = getErrorStatus(err);
+  const rawMessage = sanitizeErrorMessage(
+    err instanceof Error ? err.message : String(err ?? 'unknown error')
+  );
   if (status) {
     return `HTTP ${status}: ${rawMessage}`;
   }
@@ -333,17 +366,56 @@ function parseAndValidateAiJson(
   return validateArtifactPayload(type, parsedJson, targetCount);
 }
 
+function safeParseCachedPayload(rawJson: string): unknown | null {
+  try {
+    return JSON.parse(rawJson) as unknown;
+  } catch (err) {
+    console.error('[study-studio] Corrupted cached artifact JSON; regenerating:', err);
+    return null;
+  }
+}
+
+function extractInteractionOutputText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const obj = interaction as {
+    output_text?: unknown;
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; text?: string }>;
+    }>;
+  };
+  if (typeof obj.output_text === 'string' && obj.output_text.trim().length > 0) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj.steps)) {
+    const parts: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    return parts.join('').trim();
+  }
+  return '';
+}
+
 async function tryGenerateWithOpenAICompatible(
   url: string,
   prompt: string,
   type: ArtifactType,
   apiKey: string,
   model: string,
+  timeoutMs: number,
   targetCount?: number
 ): Promise<{ payload: unknown } | { error: unknown; reason: string }> {
   const genConfig = ARTIFACT_GENERATION_CONFIG[type];
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), EXTERNAL_PROVIDER_TIMEOUT_MS);
+  const effectiveTimeoutMs = Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(timeoutMs, EXTERNAL_PROVIDER_TIMEOUT_MS));
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   try {
     const res = await fetch(url, {
@@ -363,10 +435,13 @@ async function tryGenerateWithOpenAICompatible(
     });
 
     if (!res.ok) {
-      const httpErr = Object.assign(new Error(`Request failed with status ${res.status}`), {
-        status: res.status,
-      });
-      return { error: httpErr, reason: `HTTP ${res.status}` };
+      const rawBody = await res.text().catch(() => '');
+      const detail = sanitizeErrorMessage(rawBody);
+      const httpErr = Object.assign(
+        new Error(detail ? `HTTP ${res.status}: ${detail}` : `Request failed with status ${res.status}`),
+        { status: res.status }
+      );
+      return { error: httpErr, reason: formatFallbackReason(httpErr, effectiveTimeoutMs) };
     }
 
     const data = (await res.json()) as {
@@ -385,68 +460,74 @@ async function tryGenerateWithOpenAICompatible(
     const payload = parseAndValidateAiJson(type, rawOutput, targetCount);
     return { payload };
   } catch (err) {
-    return { error: err, reason: formatFallbackReason(err) };
+    return { error: err, reason: formatFallbackReason(err, effectiveTimeoutMs) };
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
-async function generateContentWithRetry(
-  ai: GoogleGenAI,
+async function generateWithGeminiModels(
+  apiKey: string,
   prompt: string,
   type: ArtifactType,
-  modelsToTry: string[] = getGeminiModels(),
-  difficulty: DifficultyLevel = 'medium'
-) {
-  const genConfig = ARTIFACT_GENERATION_CONFIG[type];
-  const thinkingBudget = difficulty === 'hard' ? 2048 : 1024;
+  modelsToTry: string[],
+  difficulty: DifficultyLevel,
+  deadlineAt: number,
+  perModelTimeoutCap: number
+): Promise<{ rawOutput: string; model: string }> {
   let lastError: unknown;
 
-  for (let modelIndex = 0; modelIndex < modelsToTry.length; modelIndex++) {
-    const model = modelsToTry[modelIndex];
-    const maxAttempts = GEMINI_RETRY_BACKOFF_MS.length + 1;
+  for (const model of modelsToTry) {
+    const remainingBudgetMs = deadlineAt - Date.now() - DB_RESERVE_MS;
+    if (remainingBudgetMs < MIN_ATTEMPT_BUDGET_MS) {
+      throw lastError ?? new Error('Generation request timed out before calling Gemini.');
+    }
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        return await ai.models.generateContent({
+    const attemptTimeoutMs = Math.max(
+      MIN_ATTEMPT_BUDGET_MS,
+      Math.min(perModelTimeoutCap, remainingBudgetMs)
+    );
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        timeout: attemptTimeoutMs,
+        retryOptions: { attempts: 1 },
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+
+    const thinkingLevel = getThinkingLevelForRequest(model, difficulty);
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
           model,
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            temperature: genConfig.temperature,
-            maxOutputTokens: genConfig.maxOutputTokens,
-            ...(isThinkingGeminiModel(model)
-              ? { thinkingConfig: { thinkingBudget } }
-              : {}),
-          },
-        });
-      } catch (err) {
-        lastError = err;
-        if (!isTransientGenerationError(err)) {
-          throw err;
-        }
-
-        if (attempt < GEMINI_RETRY_BACKOFF_MS.length) {
-          const delayMs = GEMINI_RETRY_BACKOFF_MS[attempt];
-          console.warn(
-            `[study-studio] Transient Gemini error on model "${model}" (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms.`,
-            err
-          );
-          await sleep(delayMs);
-          continue;
-        }
-
-        if (modelIndex < modelsToTry.length - 1) {
-          console.warn(
-            `[study-studio] Gemini model "${model}" exhausted ${maxAttempts} attempts; falling back to "${modelsToTry[modelIndex + 1]}".`,
-            err
-          );
-        }
+          input: prompt,
+          store: false,
+          response_format: { type: 'text', mime_type: 'application/json' },
+          ...(thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}),
+        }),
+        attemptTimeoutMs,
+        `Gemini model "${model}"`
+      );
+      const rawOutput = extractInteractionOutputText(interaction);
+      if (!rawOutput) {
+        const emptyErr = new Error(`AI model "${model}" returned an empty response.`);
+        lastError = emptyErr;
+        console.warn(`[study-studio] Gemini model "${model}" returned empty output.`);
+        continue;
+      }
+      return { rawOutput, model };
+    } catch (err) {
+      lastError = err;
+      const reason = formatFallbackReason(err, attemptTimeoutMs);
+      console.error(`[study-studio] Gemini model "${model}" failed (${reason}).`);
+      if (!isTransientGenerationError(err) && modelsToTry.length === 1) {
+        throw err;
       }
     }
   }
 
-  throw lastError;
+  throw lastError ?? new Error('All configured Gemini models failed.');
 }
 
 function sanitizeErrorMessage(raw: string): string {
@@ -455,17 +536,25 @@ function sanitizeErrorMessage(raw: string): string {
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
     .replace(/sk-[A-Za-z0-9\-_]{10,}/g, '[redacted]')
     .replace(/gsk_[A-Za-z0-9\-_]{10,}/g, '[redacted]')
+    .replace(/nvapi-[A-Za-z0-9\-_]{10,}/g, '[redacted]')
+    .replace(/eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/g, '[redacted]')
+    .replace(/libsql:\/\/[^\s"')]+/gi, 'libsql://[redacted]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 240);
 }
 
-function classifyGenerationError(err: unknown): { status: number; message: string } {
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-      ? (err as { status: number }).status
-      : undefined;
+function classifyGenerationError(
+  err: unknown,
+  context?: { provider?: string | null; model?: string | null }
+): { status: number; message: string } {
+  const status = getErrorStatus(err);
   const rawMessage = sanitizeErrorMessage(err instanceof Error ? err.message : String(err ?? ''));
+  const targetLabel = context?.model
+    ? `"${context.model}"`
+    : context?.provider
+      ? `(${context.provider})`
+      : `"${getDefaultGeminiModel()}"`;
 
   if (status === 401 || status === 403 || /api[_ ]?key|unauthorized|permission|invalid.*key/i.test(rawMessage)) {
     return { status: 502, message: 'AI provider API key is invalid or lacks permission.' };
@@ -473,14 +562,19 @@ function classifyGenerationError(err: unknown): { status: number; message: strin
   if (status === 429 || /quota|rate[_ ]?limit|resource_exhausted|too many requests/i.test(rawMessage)) {
     return { status: 429, message: 'AI provider quota or rate limit exceeded. Please try again later.' };
   }
-  if (status === 404 || /model.*not found|not_found|unsupported model|deprecated/i.test(rawMessage)) {
+  if (status === 404 || /model.*not found|not_found|unsupported model|no longer available|deprecated/i.test(rawMessage)) {
     return {
       status: 502,
-      message: `Configured AI model "${getGeminiModels()[0]}" was not found or is unsupported.`,
+      message: `Configured AI model ${targetLabel} was not found or is no longer available.`,
     };
   }
-  if (/timeout|timed out|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
-    return { status: 504, message: `AI request timed out or failed due to a network error: ${rawMessage}` };
+  if (/timeout|timed out|etimedout|econnreset|fetch failed|network|abort/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message: rawMessage
+        ? `AI request timed out or failed due to a network error: ${rawMessage}`
+        : 'AI request timed out. Please try again.',
+    };
   }
   if (/sqlite|drizzle|database|libsql/i.test(rawMessage)) {
     return { status: 500, message: 'Database error while saving generated study artifact.' };
@@ -1006,22 +1100,24 @@ function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
         `);
         const createSql = tableMeta[0]?.sql ?? '';
         if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'"))) {
-          await conn.db.run(sql`
-            CREATE TABLE IF NOT EXISTS study_artifacts_new (
-              id TEXT PRIMARY KEY,
-              source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
-              type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-              language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
-              payload_json TEXT NOT NULL,
-              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            )
-          `);
-          await conn.db.run(sql`
-            INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
-            SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
-          `);
-          await conn.db.run(sql`DROP TABLE study_artifacts`);
-          await conn.db.run(sql`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+          await conn.runWriteTransaction(async (tx) => {
+            await tx.run(sql`
+              CREATE TABLE IF NOT EXISTS study_artifacts_new (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
+                type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
+                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+              )
+            `);
+            await tx.run(sql`
+              INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
+              SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
+            `);
+            await tx.run(sql`DROP TABLE study_artifacts`);
+            await tx.run(sql`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+          });
         }
         await conn.db.run(sql`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_artifacts_source_type_lang
@@ -1048,7 +1144,8 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
   router.use((_req, res, next) => {
     ensureTables().then(
       () => next(),
-      () => {
+      (err) => {
+        console.error('[study-studio] Storage initialization failed:', err);
         res.status(500).json({ error: 'Study Studio storage initialization failed.' });
       }
     );
@@ -1254,6 +1351,9 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
   router.post(
     '/sources/:id/generate',
     async (req: Request, res: Response): Promise<void> => {
+      let lastAttemptedProvider: AiProviderName | null = null;
+      let lastAttemptedModel: string | null = null;
+
       try {
         const userId = req.currentUser!.id;
         const sourceId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
@@ -1279,17 +1379,19 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
             Boolean(normalizedFocus));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
 
-        const userRows = await conn.db
-          .select({
-            id: users.id,
-            role: users.role,
-            plan: users.plan,
-            dailyAiCount: users.dailyAiCount,
-            dailyAiDate: users.dailyAiDate,
-          })
-          .from(users)
-          .where(eq(users.id, userId))
-          .limit(1);
+        const userRows = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: users.id,
+              role: users.role,
+              plan: users.plan,
+              dailyAiCount: users.dailyAiCount,
+              dailyAiDate: users.dailyAiDate,
+            })
+            .from(users)
+            .where(eq(users.id, userId))
+            .limit(1)
+        );
         const dbUser = userRows[0];
         if (!dbUser) {
           res.status(401).json({ error: 'Authentication required.' });
@@ -1307,16 +1409,18 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           return;
         }
 
-        const sourceRows = await conn.db
-          .select({
-            id: studySources.id,
-            title: studySources.title,
-            moduleName: studySources.moduleName,
-            extractedText: studySources.extractedText,
-          })
-          .from(studySources)
-          .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)))
-          .limit(1);
+        const sourceRows = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: studySources.id,
+              title: studySources.title,
+              moduleName: studySources.moduleName,
+              extractedText: studySources.extractedText,
+            })
+            .from(studySources)
+            .where(and(eq(studySources.id, sourceId), eq(studySources.userId, userId)))
+            .limit(1)
+        );
 
         if (sourceRows.length === 0) {
           res.status(404).json({ error: 'Study source not found.' });
@@ -1324,37 +1428,45 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         }
         const source = sourceRows[0];
 
+        let corruptedCacheFound = false;
+
         // Return cached artifact if available and not regenerating with new settings
         if (!shouldBypassCache) {
-          const cachedRows = await conn.db
-            .select({
-              id: studyArtifacts.id,
-              payloadJson: studyArtifacts.payloadJson,
-              createdAt: studyArtifacts.createdAt,
-            })
-            .from(studyArtifacts)
-            .where(
-              and(
-                eq(studyArtifacts.sourceId, sourceId),
-                eq(studyArtifacts.type, type),
-                eq(studyArtifacts.language, language)
+          const cachedRows = await withDbRetry(() =>
+            conn.db
+              .select({
+                id: studyArtifacts.id,
+                payloadJson: studyArtifacts.payloadJson,
+                createdAt: studyArtifacts.createdAt,
+              })
+              .from(studyArtifacts)
+              .where(
+                and(
+                  eq(studyArtifacts.sourceId, sourceId),
+                  eq(studyArtifacts.type, type),
+                  eq(studyArtifacts.language, language)
+                )
               )
-            )
-            .limit(1);
+              .limit(1)
+          );
 
           if (cachedRows.length > 0) {
             const cached = cachedRows[0];
-            res.status(200).json({
-              cached: true,
-              id: cached.id,
-              sourceId,
-              type,
-              language,
-              payload: JSON.parse(cached.payloadJson) as unknown,
-              createdAt: cached.createdAt,
-              usage: initialQuota,
-            });
-            return;
+            const parsedCached = safeParseCachedPayload(cached.payloadJson);
+            if (parsedCached !== null) {
+              res.status(200).json({
+                cached: true,
+                id: cached.id,
+                sourceId,
+                type,
+                language,
+                payload: parsedCached,
+                createdAt: cached.createdAt,
+                usage: initialQuota,
+              });
+              return;
+            }
+            corruptedCacheFound = true;
           }
         }
 
@@ -1388,12 +1500,23 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         const geminiFallbackModels = getGeminiFallbackModels(defaultGeminiModel);
         const geminiModels = getGeminiModels();
         const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+        const deadlineAt = Date.now() + TOTAL_GENERATION_BUDGET_MS;
 
         console.info(
-          `[study-studio] Starting ${type} generation (GEMINI_MODEL="${defaultGeminiModel}", AI_PROVIDER_ORDER="${providerOrder.join(',')}", fallbackModels="${geminiFallbackModels.join(',')}").`
+          `[study-studio] Starting ${type} generation (primary="${defaultGeminiModel}", fallbacks="${geminiFallbackModels.join(',')}", order="${providerOrder.join(',')}").`
         );
 
         for (let i = 0; i < providerOrder.length; i++) {
+          const remainingMs = deadlineAt - Date.now() - DB_RESERVE_MS;
+          if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
+            lastError =
+              lastError ?? new Error(`Generation budget exceeded (${TOTAL_GENERATION_BUDGET_MS}ms).`);
+            console.warn(
+              `[study-studio] Stopping provider fallback loop: only ${remainingMs}ms remaining before deadline.`
+            );
+            break;
+          }
+
           const provider = providerOrder[i];
           const hasNext = i < providerOrder.length - 1;
           const fallbackSuffix = hasNext ? ` falling back to "${providerOrder[i + 1]}".` : ' no more providers left.';
@@ -1409,53 +1532,47 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
                 : geminiFallbackModels.length > 0
                   ? geminiFallbackModels
                   : geminiModels;
-            anyProviderAttempted = true;
-            try {
-              const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-              const response = await withTimeout(
-                generateContentWithRetry(ai, prompt, type, models, difficulty),
-                PROVIDER_CYCLE_TIMEOUT_MS,
-                `Gemini provider "${provider}"`
+
+            // Avoid retrying the exact same single model if gemini-primary already failed on it
+            if (
+              provider === 'gemini-fallback' &&
+              models.length === 1 &&
+              models[0] === lastAttemptedModel &&
+              lastAttemptedProvider === 'gemini-primary'
+            ) {
+              console.info(
+                `[study-studio] Skipping duplicate provider "${provider}" (same model "${models[0]}" already attempted).`
               );
-              const candidate = response.candidates?.[0];
-              const parts = candidate?.content?.parts ?? [];
-              let rawOutput = response.text?.trim() ?? '';
-              if (!rawOutput && parts.length > 0) {
-                rawOutput = parts
-                  .filter((part) => !(part as { thought?: boolean }).thought && typeof part.text === 'string')
-                  .map((part) => part.text ?? '')
-                  .join('')
-                  .trim();
-              }
-              if (!rawOutput) {
-                const partsSummary = parts.map((part) => ({
-                  thought: Boolean((part as { thought?: boolean }).thought),
-                  hasText: typeof part.text === 'string' && part.text.length > 0,
-                  textLength: typeof part.text === 'string' ? part.text.length : 0,
-                }));
-                console.warn(
-                  `[study-studio] Provider "${provider}" empty content diagnostics:`,
-                  {
-                    model: models[0],
-                    finishReason: candidate?.finishReason,
-                    promptFeedback: response.promptFeedback,
-                    usageMetadata: response.usageMetadata,
-                    parts: partsSummary,
-                  }
-                );
-                const emptyErr = new Error('AI provider returned an empty response.');
-                lastError = emptyErr;
-                console.warn(`[study-studio] Provider "${provider}" failed (empty content);${fallbackSuffix}`);
-                continue;
-              }
+              continue;
+            }
+
+            anyProviderAttempted = true;
+            lastAttemptedProvider = provider;
+            lastAttemptedModel = models[0] ?? null;
+            const perModelTimeoutCap =
+              provider === 'gemini-primary' ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
+
+            try {
+              const { rawOutput, model: usedModel } = await generateWithGeminiModels(
+                geminiApiKey,
+                prompt,
+                type,
+                models,
+                difficulty,
+                deadlineAt,
+                perModelTimeoutCap
+              );
+              lastAttemptedModel = usedModel;
               validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
               succeededProvider = provider;
-              console.info(`[study-studio] Generation succeeded with provider "${provider}" (models: ${models.join(', ')}).`);
+              console.info(
+                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}).`
+              );
               break;
             } catch (err) {
               lastError = err;
-              console.warn(
-                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err)});${fallbackSuffix}`
+              console.error(
+                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err, perModelTimeoutCap)});${fallbackSuffix}`
               );
               continue;
             }
@@ -1500,12 +1617,15 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           }
 
           anyProviderAttempted = true;
+          lastAttemptedProvider = provider;
+          lastAttemptedModel = providerConfig.model;
           const result = await tryGenerateWithOpenAICompatible(
             providerConfig.url,
             prompt,
             type,
             providerConfig.apiKey,
             providerConfig.model,
+            remainingMs,
             targetCount
           );
           if ('payload' in result) {
@@ -1517,7 +1637,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
             break;
           }
           lastError = result.error;
-          console.warn(
+          console.error(
             `[study-studio] Provider "${provider}" (model: ${providerConfig.model}) failed (${result.reason});${fallbackSuffix}`
           );
         }
@@ -1534,17 +1654,15 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
               .slice(0, 3)
               .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
               .join('; ');
-            console.warn(`[study-studio] AI output schema validation failed: ${summary}`);
+            console.error(`[study-studio] AI output schema validation failed: ${summary}`);
             res.status(502).json({
-              error:
-                process.env.NODE_ENV === 'production'
-                  ? 'AI output did not match the expected format. Please retry.'
-                  : `AI output failed schema validation (${summary}).`,
+              error: `AI output did not match the expected format (${summary}). Please retry.`,
             });
             return;
           }
           if (lastError instanceof SyntaxError) {
-            res.status(502).json({ error: 'AI provider returned invalid JSON output.' });
+            console.error('[study-studio] AI provider returned invalid JSON:', lastError);
+            res.status(502).json({ error: 'AI provider returned invalid JSON output. Please retry.' });
             return;
           }
           throw lastError ?? new Error('All configured AI providers failed.');
@@ -1554,105 +1672,185 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         const createdAt = new Date().toISOString();
         const payloadJson = JSON.stringify(validatedPayload);
 
-        // Increment daily AI counter after a successful fresh generation
-        const today = getTodayUtcDate();
-        const nextDailyCount =
-          dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1;
-        await conn.db
-          .update(users)
-          .set({
-            dailyAiCount: nextDailyCount,
-            dailyAiDate: today,
-            updatedAt: createdAt,
-          })
-          .where(eq(users.id, userId));
-        const updatedQuota = computeUserQuota({
-          role: dbUser.role,
-          plan: dbUser.plan,
-          dailyAiCount: nextDailyCount,
-          dailyAiDate: today,
-        });
+        let responseStatus = 201;
+        let responseCached = false;
+        let savedId: string = artifactId;
+        let savedPayload: unknown = validatedPayload;
+        let savedCreatedAt = createdAt;
+        let shouldIncrementQuota = true;
 
-        if (shouldBypassCache) {
-          const existingRows = await conn.db
-            .select({ id: studyArtifacts.id })
-            .from(studyArtifacts)
-            .where(
-              and(
-                eq(studyArtifacts.sourceId, sourceId),
-                eq(studyArtifacts.type, type),
-                eq(studyArtifacts.language, language)
+        // Persist artifact BEFORE incrementing daily AI quota so failed writes never deduct quota
+        if (shouldBypassCache || corruptedCacheFound) {
+          const existingRows = await withDbRetry(() =>
+            conn.db
+              .select({ id: studyArtifacts.id })
+              .from(studyArtifacts)
+              .where(
+                and(
+                  eq(studyArtifacts.sourceId, sourceId),
+                  eq(studyArtifacts.type, type),
+                  eq(studyArtifacts.language, language)
+                )
               )
-            )
-            .limit(1);
+              .limit(1)
+          );
 
           if (existingRows.length > 0) {
-            const existingId = existingRows[0].id;
-            await conn.db
-              .update(studyArtifacts)
-              .set({
+            savedId = existingRows[0].id;
+            await withDbRetry(() =>
+              conn.db
+                .update(studyArtifacts)
+                .set({
+                  payloadJson,
+                  createdAt,
+                })
+                .where(and(eq(studyArtifacts.id, savedId), eq(studyArtifacts.sourceId, sourceId)))
+            );
+            responseStatus = 200;
+            responseCached = false;
+          } else {
+            await withDbRetry(() =>
+              conn.db
+                .insert(studyArtifacts)
+                .values({
+                  id: artifactId,
+                  sourceId,
+                  type,
+                  language,
+                  payloadJson,
+                  createdAt,
+                })
+                .onConflictDoNothing()
+            );
+            const storedRows = await withDbRetry(() =>
+              conn.db
+                .select({
+                  id: studyArtifacts.id,
+                  payloadJson: studyArtifacts.payloadJson,
+                  createdAt: studyArtifacts.createdAt,
+                })
+                .from(studyArtifacts)
+                .where(
+                  and(
+                    eq(studyArtifacts.sourceId, sourceId),
+                    eq(studyArtifacts.type, type),
+                    eq(studyArtifacts.language, language)
+                  )
+                )
+                .limit(1)
+            );
+            const stored = storedRows[0];
+            if (stored) {
+              savedId = stored.id;
+              savedCreatedAt = stored.createdAt;
+              if (stored.id !== artifactId) {
+                await withDbRetry(() =>
+                  conn.db
+                    .update(studyArtifacts)
+                    .set({ payloadJson, createdAt })
+                    .where(and(eq(studyArtifacts.id, stored.id), eq(studyArtifacts.sourceId, sourceId)))
+                );
+                savedCreatedAt = createdAt;
+                responseStatus = 200;
+              }
+            }
+          }
+        } else {
+          await withDbRetry(() =>
+            conn.db
+              .insert(studyArtifacts)
+              .values({
+                id: artifactId,
+                sourceId,
+                type,
+                language,
                 payloadJson,
                 createdAt,
               })
-              .where(and(eq(studyArtifacts.id, existingId), eq(studyArtifacts.sourceId, sourceId)));
+              .onConflictDoNothing()
+          );
 
-            res.status(200).json({
-              cached: false,
-              id: existingId,
-              sourceId,
-              type,
-              language,
-              payload: validatedPayload,
-              createdAt,
-              usage: updatedQuota,
-            });
-            return;
+          // Re-read in case of concurrent generation for the same (sourceId, type, language)
+          const storedRows = await withDbRetry(() =>
+            conn.db
+              .select({
+                id: studyArtifacts.id,
+                payloadJson: studyArtifacts.payloadJson,
+                createdAt: studyArtifacts.createdAt,
+              })
+              .from(studyArtifacts)
+              .where(
+                and(
+                  eq(studyArtifacts.sourceId, sourceId),
+                  eq(studyArtifacts.type, type),
+                  eq(studyArtifacts.language, language)
+                )
+              )
+              .limit(1)
+          );
+
+          const stored = storedRows[0];
+          if (stored && stored.id !== artifactId) {
+            const parsedStored = safeParseCachedPayload(stored.payloadJson);
+            responseStatus = 200;
+            responseCached = parsedStored !== null;
+            savedId = stored.id;
+            savedPayload = parsedStored ?? validatedPayload;
+            savedCreatedAt = stored.createdAt;
+            shouldIncrementQuota = false;
           }
         }
 
-        await conn.db
-          .insert(studyArtifacts)
-          .values({
-            id: artifactId,
-            sourceId,
-            type,
-            language,
-            payloadJson,
-            createdAt,
-          })
-          .onConflictDoNothing();
+        // Increment daily AI counter atomically after saving the artifact
+        let updatedQuota = initialQuota;
+        if (shouldIncrementQuota) {
+          const today = getTodayUtcDate();
+          const updatedUsers = await withDbRetry(() =>
+            conn.db
+              .update(users)
+              .set({
+                dailyAiCount: sql<number>`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
+                dailyAiDate: today,
+                updatedAt: createdAt,
+              })
+              .where(eq(users.id, userId))
+              .returning({
+                dailyAiCount: users.dailyAiCount,
+                dailyAiDate: users.dailyAiDate,
+              })
+          );
+          const updatedRow = updatedUsers[0];
+          updatedQuota = computeUserQuota({
+            role: dbUser.role,
+            plan: dbUser.plan,
+            dailyAiCount: updatedRow
+              ? Number(updatedRow.dailyAiCount ?? 0)
+              : dbUser.dailyAiDate === today
+                ? Number(dbUser.dailyAiCount ?? 0) + 1
+                : 1,
+            dailyAiDate: updatedRow?.dailyAiDate ?? today,
+          });
+        }
 
-        // Re-read in case of concurrent generation for the same (sourceId, type, language)
-        const storedRows = await conn.db
-          .select({
-            id: studyArtifacts.id,
-            payloadJson: studyArtifacts.payloadJson,
-            createdAt: studyArtifacts.createdAt,
-          })
-          .from(studyArtifacts)
-          .where(
-            and(
-              eq(studyArtifacts.sourceId, sourceId),
-              eq(studyArtifacts.type, type),
-              eq(studyArtifacts.language, language)
-            )
-          )
-          .limit(1);
-
-        const stored = storedRows[0];
-        res.status(stored && stored.id !== artifactId ? 200 : 201).json({
-          cached: Boolean(stored && stored.id !== artifactId),
-          id: stored?.id ?? artifactId,
+        res.status(responseStatus).json({
+          cached: responseCached,
+          id: savedId,
           sourceId,
           type,
           language,
-          payload: stored ? (JSON.parse(stored.payloadJson) as unknown) : validatedPayload,
-          createdAt: stored?.createdAt ?? createdAt,
+          payload: savedPayload,
+          createdAt: savedCreatedAt,
           usage: updatedQuota,
         });
       } catch (err) {
-        console.error('[study-studio generate error]', err);
-        const classified = classifyGenerationError(err);
+        console.error(
+          `[study-studio generate error] provider=${lastAttemptedProvider ?? 'none'} model=${lastAttemptedModel ?? 'none'}:`,
+          err
+        );
+        const classified = classifyGenerationError(err, {
+          provider: lastAttemptedProvider,
+          model: lastAttemptedModel,
+        });
         res.status(classified.status).json({ error: classified.message });
       }
     }
