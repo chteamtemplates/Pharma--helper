@@ -1769,6 +1769,147 @@ function getMigrationsDir() {
   const currentDir = path3.dirname(fileURLToPath(import.meta.url));
   return path3.resolve(currentDir, "migrations");
 }
+var IDENT_PART = '(?:"([^"]+)"|`([^`]+)`|\\[([^\\]]+)\\]|([A-Za-z_][A-Za-z0-9_]*))';
+var SAFE_TABLE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var ALTER_ADD_COLUMN_RE = new RegExp(
+  `^ALTER\\s+TABLE\\s+(?:${IDENT_PART}\\s*\\.\\s*)?${IDENT_PART}\\s+ADD\\s+(?:COLUMN\\s+)?${IDENT_PART}\\b`,
+  "i"
+);
+function pickIdentifier(match, startIndex) {
+  return match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? match[startIndex + 3];
+}
+function splitSqlStatements(sql10) {
+  const statements = [];
+  let start = 0;
+  let i = 0;
+  const len = sql10.length;
+  while (i < len) {
+    const ch = sql10[i];
+    const next = sql10[i + 1];
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && sql10[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < len && !(sql10[i] === "*" && sql10[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (sql10[i] === quote) {
+          if (sql10[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i += 1;
+      while (i < len && sql10[i] !== "]") i += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      statements.push(sql10.slice(start, i + 1));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if (start < len) {
+    statements.push(sql10.slice(start));
+  }
+  return statements;
+}
+function stripLeadingComments(statement) {
+  let i = 0;
+  const len = statement.length;
+  while (i < len) {
+    const ch = statement[i];
+    const next = statement[i + 1];
+    if (ch === " " || ch === "	" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && statement[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < len && !(statement[i] === "*" && statement[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return statement.slice(i);
+}
+async function getExistingTableColumns(executeFn, cache, tableName) {
+  const key = tableName.toLowerCase();
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const result = await executeFn(`PRAGMA table_info("${tableName}")`);
+  const cols = /* @__PURE__ */ new Set();
+  for (const row of result.rows) {
+    const rawName = typeof row === "object" && row !== null && "name" in row ? row.name : row[1];
+    if (typeof rawName === "string" && rawName.length > 0) {
+      cols.add(rawName.toLowerCase());
+    }
+  }
+  cache.set(key, cols);
+  return cols;
+}
+async function filterExistingAddColumnStatements(sqlContent, executeFn, cache) {
+  if (!/\bALTER\s+TABLE\b/i.test(sqlContent)) {
+    const trimmed = stripLeadingComments(sqlContent).trim();
+    return {
+      sql: sqlContent,
+      hasStatements: trimmed.length > 0,
+      skippedCount: 0
+    };
+  }
+  const statements = splitSqlStatements(sqlContent);
+  const kept = [];
+  let hasStatements = false;
+  let skippedCount = 0;
+  for (const stmt of statements) {
+    const leading = stripLeadingComments(stmt).trim();
+    if (!leading) {
+      continue;
+    }
+    const match = leading.match(ALTER_ADD_COLUMN_RE);
+    if (match) {
+      const schemaName = pickIdentifier(match, 1);
+      const tableName = pickIdentifier(match, 5);
+      const columnName = pickIdentifier(match, 9);
+      if (tableName && columnName && (!schemaName || schemaName.toLowerCase() === "main") && SAFE_TABLE_NAME_RE.test(tableName)) {
+        const existingColumns = await getExistingTableColumns(executeFn, cache, tableName);
+        if (existingColumns.has(columnName.toLowerCase())) {
+          skippedCount += 1;
+          continue;
+        }
+      }
+    }
+    kept.push(stmt);
+    hasStatements = true;
+  }
+  return {
+    sql: kept.join(""),
+    hasStatements,
+    skippedCount
+  };
+}
 async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
   await conn.execute(`
     CREATE TABLE IF NOT EXISTS _migrations (
@@ -1816,13 +1957,27 @@ async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
       newlyApplied.push(file);
       continue;
     }
-    await conn.runWriteTransaction(async (_txDb, rawTx) => {
-      await rawTx.executeMultiple(sqlContent);
+    const tableColumnsCache = /* @__PURE__ */ new Map();
+    const filtered = await conn.runWriteTransaction(async (_txDb, rawTx) => {
+      const result = await filterExistingAddColumnStatements(
+        sqlContent,
+        (sql10) => rawTx.execute(sql10),
+        tableColumnsCache
+      );
+      if (result.hasStatements && result.sql.trim().length > 0) {
+        await rawTx.executeMultiple(result.sql);
+      }
       await rawTx.execute({
         sql: "INSERT INTO _migrations (name) VALUES (?)",
         args: [file]
       });
+      return result;
     });
+    if (filtered.skippedCount > 0) {
+      console.log(
+        `[migrations] Skipped ${filtered.skippedCount} already-existing column(s) in ${file}`
+      );
+    }
     newlyApplied.push(file);
   }
   return newlyApplied;
@@ -41866,7 +42021,6 @@ import { GoogleGenAI as GoogleGenAI3 } from "@google/genai";
 import { and as and17, desc as desc17, eq as eq26, inArray as inArray19, sql as sql9 } from "drizzle-orm";
 import express from "express";
 import multer, { MulterError } from "multer";
-import { PDFParse } from "pdf-parse";
 import { z as z22 } from "zod";
 var MAX_PDF_BYTES = 10 * 1024 * 1024;
 var MAX_TEXT_CHARS = 6e4;
@@ -41884,7 +42038,7 @@ var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
 ]);
 function getDefaultGeminiModel() {
   const configuredGeminiModel = process.env.GEMINI_MODEL?.trim();
-  return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase()) ? configuredGeminiModel : "gemini-3.5-flash-lite";
+  return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase()) ? configuredGeminiModel : "gemini-2.5-flash";
 }
 function getGeminiFallbackModels(defaultModel = getDefaultGeminiModel()) {
   return Array.from(
@@ -41930,8 +42084,8 @@ function isThinkingGeminiModel(model) {
   const lower = model.toLowerCase();
   return lower.includes("hydrogen") || lower.includes("thinking") || !lower.includes("lite") && /gemini-(2\.5|3|4)/.test(lower);
 }
-var EXTERNAL_PROVIDER_TIMEOUT_MS = 3e4;
-var PROVIDER_CYCLE_TIMEOUT_MS = 85e3;
+var EXTERNAL_PROVIDER_TIMEOUT_MS = 2e4;
+var PROVIDER_CYCLE_TIMEOUT_MS = 45e3;
 function withTimeout(promise, timeoutMs, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -42173,28 +42327,34 @@ async function generateContentWithRetry(ai, prompt, type, modelsToTry = getGemin
   }
   throw lastError;
 }
+function sanitizeErrorMessage(raw) {
+  return raw.replace(/AIza[0-9A-Za-z\-_]{10,}/g, "[redacted]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [redacted]").replace(/sk-[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/gsk_[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/\s+/g, " ").trim().slice(0, 240);
+}
 function classifyGenerationError(err) {
   const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
-  const rawMessage = err instanceof Error ? err.message : String(err ?? "");
+  const rawMessage = sanitizeErrorMessage(err instanceof Error ? err.message : String(err ?? ""));
   if (status === 401 || status === 403 || /api[_ ]?key|unauthorized|permission|invalid.*key/i.test(rawMessage)) {
-    return { status: 502, message: "Gemini API key is invalid or lacks permission." };
+    return { status: 502, message: "AI provider API key is invalid or lacks permission." };
   }
   if (status === 429 || /quota|rate[_ ]?limit|resource_exhausted|too many requests/i.test(rawMessage)) {
-    return { status: 429, message: "Gemini API quota or rate limit exceeded. Please try again later." };
+    return { status: 429, message: "AI provider quota or rate limit exceeded. Please try again later." };
   }
   if (status === 404 || /model.*not found|not_found|unsupported model|deprecated/i.test(rawMessage)) {
     return {
       status: 502,
-      message: process.env.NODE_ENV === "production" ? "Configured AI model is currently unavailable." : `Configured Gemini model "${getGeminiModels()[0]}" was not found or is unsupported.`
+      message: `Configured AI model "${getGeminiModels()[0]}" was not found or is unsupported.`
     };
   }
-  if (/timeout|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
-    return { status: 504, message: "Request to Gemini AI timed out or failed due to a network error." };
+  if (/timeout|timed out|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
+    return { status: 504, message: `AI request timed out or failed due to a network error: ${rawMessage}` };
   }
-  if (/sqlite|drizzle|database/i.test(rawMessage)) {
+  if (/sqlite|drizzle|database|libsql/i.test(rawMessage)) {
     return { status: 500, message: "Database error while saving generated study artifact." };
   }
-  return { status: 500, message: "Failed to generate study artifact." };
+  return {
+    status: status && status >= 400 && status < 600 ? status : 500,
+    message: rawMessage ? `Failed to generate study artifact: ${rawMessage}` : "Failed to generate study artifact."
+  };
 }
 var upload = multer({
   storage: multer.memoryStorage(),
@@ -42237,16 +42397,271 @@ function handleUploadMiddleware(req, res, next) {
     res.status(400).json({ error: "File upload failed." });
   });
 }
+function ensurePdfCanvasPolyfills() {
+  const g = globalThis;
+  if (typeof g.DOMMatrix === "undefined") {
+    class DOMMatrixPolyfill {
+      constructor(init) {
+        this.a = 1;
+        this.b = 0;
+        this.c = 0;
+        this.d = 1;
+        this.e = 0;
+        this.f = 0;
+        this.m11 = 1;
+        this.m12 = 0;
+        this.m21 = 0;
+        this.m22 = 1;
+        this.m41 = 0;
+        this.m42 = 0;
+        this.is2D = true;
+        if (Array.isArray(init)) {
+          if (init.length >= 6) {
+            this.a = this.m11 = init[0] ?? 1;
+            this.b = this.m12 = init[1] ?? 0;
+            this.c = this.m21 = init[2] ?? 0;
+            this.d = this.m22 = init[3] ?? 1;
+            this.e = this.m41 = init[4] ?? 0;
+            this.f = this.m42 = init[5] ?? 0;
+          }
+        } else if (init && typeof init === "object") {
+          this.a = this.m11 = init.a ?? init.m11 ?? 1;
+          this.b = this.m12 = init.b ?? init.m12 ?? 0;
+          this.c = this.m21 = init.c ?? init.m21 ?? 0;
+          this.d = this.m22 = init.d ?? init.m22 ?? 1;
+          this.e = this.m41 = init.e ?? init.m41 ?? 0;
+          this.f = this.m42 = init.f ?? init.m42 ?? 0;
+        }
+      }
+      get isIdentity() {
+        return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1 && this.e === 0 && this.f === 0;
+      }
+      static fromMatrix(other) {
+        return new DOMMatrixPolyfill(other);
+      }
+      static fromFloat32Array(arr) {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+      static fromFloat64Array(arr) {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+      multiplySelf(other) {
+        const m = new DOMMatrixPolyfill(other);
+        const a = this.a * m.a + this.c * m.b;
+        const b = this.b * m.a + this.d * m.b;
+        const c = this.a * m.c + this.c * m.d;
+        const d = this.b * m.c + this.d * m.d;
+        const e = this.a * m.e + this.c * m.f + this.e;
+        const f = this.b * m.e + this.d * m.f + this.f;
+        this.a = this.m11 = a;
+        this.b = this.m12 = b;
+        this.c = this.m21 = c;
+        this.d = this.m22 = d;
+        this.e = this.m41 = e;
+        this.f = this.m42 = f;
+        return this;
+      }
+      multiply(other) {
+        return new DOMMatrixPolyfill(this).multiplySelf(other);
+      }
+      preMultiplySelf(other) {
+        const m = new DOMMatrixPolyfill(other);
+        const r = m.multiply(this);
+        this.a = this.m11 = r.a;
+        this.b = this.m12 = r.b;
+        this.c = this.m21 = r.c;
+        this.d = this.m22 = r.d;
+        this.e = this.m41 = r.e;
+        this.f = this.m42 = r.f;
+        return this;
+      }
+      translateSelf(tx = 0, ty = 0) {
+        return this.multiplySelf({ a: 1, b: 0, c: 0, d: 1, e: tx, f: ty });
+      }
+      translate(tx = 0, ty = 0) {
+        return new DOMMatrixPolyfill(this).translateSelf(tx, ty);
+      }
+      scaleSelf(sx = 1, sy = sx) {
+        return this.multiplySelf({ a: sx, b: 0, c: 0, d: sy, e: 0, f: 0 });
+      }
+      scale(sx = 1, sy = sx) {
+        return new DOMMatrixPolyfill(this).scaleSelf(sx, sy);
+      }
+      invertSelf() {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) return this;
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = this.m11 = a;
+        this.b = this.m12 = b;
+        this.c = this.m21 = c;
+        this.d = this.m22 = d;
+        this.e = this.m41 = e;
+        this.f = this.m42 = f;
+        return this;
+      }
+      inverse() {
+        return new DOMMatrixPolyfill(this).invertSelf();
+      }
+      transformPoint(point) {
+        const x = point?.x ?? 0;
+        const y = point?.y ?? 0;
+        return {
+          x: this.a * x + this.c * y + this.e,
+          y: this.b * x + this.d * y + this.f,
+          z: point?.z ?? 0,
+          w: point?.w ?? 1
+        };
+      }
+      toFloat32Array() {
+        return new Float32Array([
+          this.a,
+          this.b,
+          0,
+          0,
+          this.c,
+          this.d,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          this.e,
+          this.f,
+          0,
+          1
+        ]);
+      }
+      toFloat64Array() {
+        return new Float64Array([
+          this.a,
+          this.b,
+          0,
+          0,
+          this.c,
+          this.d,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          this.e,
+          this.f,
+          0,
+          1
+        ]);
+      }
+    }
+    g.DOMMatrix = DOMMatrixPolyfill;
+    if (typeof g.DOMMatrixReadOnly === "undefined") {
+      g.DOMMatrixReadOnly = DOMMatrixPolyfill;
+    }
+  }
+  if (typeof g.DOMPoint === "undefined") {
+    g.DOMPoint = class DOMPoint {
+      constructor(x = 0, y = 0, z24 = 0, w = 1) {
+        this.x = 0;
+        this.y = 0;
+        this.z = 0;
+        this.w = 1;
+        this.x = x;
+        this.y = y;
+        this.z = z24;
+        this.w = w;
+      }
+    };
+  }
+  if (typeof g.DOMRect === "undefined") {
+    g.DOMRect = class DOMRect {
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = 0;
+        this.y = 0;
+        this.width = 0;
+        this.height = 0;
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+      }
+    };
+  }
+  if (typeof g.ImageData === "undefined") {
+    g.ImageData = class ImageData {
+    };
+  }
+  if (typeof g.Path2D === "undefined") {
+    g.Path2D = class Path2D {
+    };
+  }
+}
+async function ensurePdfWorkerConfigured(pdfParseMod) {
+  const g = globalThis;
+  if (typeof g.pdfjsWorker === "undefined") {
+    const workerCandidates = [
+      "pdfjs-dist/legacy/build/pdf.worker.mjs",
+      "pdfjs-dist/build/pdf.worker.mjs"
+    ];
+    for (const specifier of workerCandidates) {
+      try {
+        const workerMod = await import(specifier);
+        if (workerMod && typeof workerMod.WorkerMessageHandler !== "undefined") {
+          g.pdfjsWorker = workerMod;
+          break;
+        }
+      } catch {
+      }
+    }
+  }
+  if (typeof g.pdfjsWorker === "undefined" && typeof pdfParseMod.PDFParse?.setWorker === "function") {
+    try {
+      const workerHelper = await import("pdf-parse/worker");
+      if (typeof workerHelper.getData === "function") {
+        pdfParseMod.PDFParse.setWorker(workerHelper.getData());
+      }
+    } catch (workerErr) {
+      console.error("[pdf worker config warning]", workerErr);
+    }
+  }
+}
 async function extractTextFromPdfBuffer(buffer) {
   if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
     throw new Error("INVALID_PDF_SIGNATURE");
   }
-  const parser = new PDFParse({ data: buffer });
+  ensurePdfCanvasPolyfills();
   try {
-    const result = await parser.getText();
-    return (result.text ?? "").trim();
-  } finally {
-    await parser.destroy().catch(() => void 0);
+    const pdfParseMod = await import("pdf-parse");
+    await ensurePdfWorkerConfigured(pdfParseMod);
+    const uint8Data = new Uint8Array(buffer);
+    if (typeof pdfParseMod.PDFParse === "function") {
+      const parser = new pdfParseMod.PDFParse({
+        data: uint8Data,
+        verbosity: 0,
+        isEvalSupported: false,
+        useSystemFonts: true,
+        disableFontFace: true,
+        isOffscreenCanvasSupported: false
+      });
+      try {
+        const result = await parser.getText();
+        return (result.text ?? "").trim();
+      } finally {
+        await parser.destroy().catch(() => void 0);
+      }
+    }
+    if (typeof pdfParseMod.default === "function") {
+      const result = await pdfParseMod.default(uint8Data);
+      return (result.text ?? "").trim();
+    }
+    throw new Error("UNSUPPORTED_PDF_PARSE_MODULE");
+  } catch (err) {
+    console.error("[pdf extract error]", err);
+    throw err;
   }
 }
 function buildGenerationPrompt(type, language, sourceTitle, moduleName, sourceText, options = { difficulty: "medium" }) {
@@ -42457,6 +42872,7 @@ function createStudyStudioRouter(conn) {
           try {
             rawText = await extractTextFromPdfBuffer(req.file.buffer);
           } catch (err) {
+            console.error("[study-studio] PDF extraction failed:", err);
             if (err instanceof Error && err.message === "INVALID_PDF_SIGNATURE") {
               res.status(400).json({ error: "Uploaded file is not a valid PDF document." });
               return;
@@ -42539,7 +42955,8 @@ function createStudyStudioRouter(conn) {
             createdAt
           }
         });
-      } catch {
+      } catch (err) {
+        console.error("[study-studio] Failed to save study source:", err);
         res.status(500).json({ error: "Failed to save study source." });
       }
     }
@@ -42594,7 +43011,8 @@ function createStudyStudioRouter(conn) {
           };
         })
       });
-    } catch {
+    } catch (err) {
+      console.error("[study-studio] Failed to load study sources:", err);
       res.status(500).json({ error: "Failed to load study sources." });
     }
   });
@@ -42913,7 +43331,7 @@ function createStudyStudioRouter(conn) {
           usage: updatedQuota
         });
       } catch (err) {
-        console.error("[study-studio] Failed to generate study artifact:", err);
+        console.error("[study-studio generate error]", err);
         const classified = classifyGenerationError(err);
         res.status(classified.status).json({ error: classified.message });
       }
@@ -42935,7 +43353,8 @@ function createStudyStudioRouter(conn) {
       await conn.db.delete(studyArtifacts).where(eq26(studyArtifacts.sourceId, sourceId));
       await conn.db.delete(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId)));
       res.json({ ok: true, id: sourceId });
-    } catch {
+    } catch (err) {
+      console.error("[study-studio] Failed to delete study source:", err);
       res.status(500).json({ error: "Failed to delete study source." });
     }
   });
@@ -43141,6 +43560,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[register error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
