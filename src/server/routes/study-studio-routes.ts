@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+﻿import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -34,7 +34,7 @@ function getDefaultGeminiModel(): string {
   const configuredGeminiModel = process.env.GEMINI_MODEL?.trim();
   return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase())
     ? configuredGeminiModel
-    : 'gemini-3.5-flash-lite';
+    : 'gemini-2.5-flash';
 }
 
 function getGeminiFallbackModels(defaultModel: string = getDefaultGeminiModel()): string[] {
@@ -101,8 +101,8 @@ function isThinkingGeminiModel(model: string): boolean {
     (!lower.includes('lite') && /gemini-(2\.5|3|4)/.test(lower))
   );
 }
-const EXTERNAL_PROVIDER_TIMEOUT_MS = 30_000;
-const PROVIDER_CYCLE_TIMEOUT_MS = 85_000;
+const EXTERNAL_PROVIDER_TIMEOUT_MS = 20_000;
+const PROVIDER_CYCLE_TIMEOUT_MS = 45_000;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -449,35 +449,46 @@ async function generateContentWithRetry(
   throw lastError;
 }
 
+function sanitizeErrorMessage(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[redacted]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .replace(/sk-[A-Za-z0-9\-_]{10,}/g, '[redacted]')
+    .replace(/gsk_[A-Za-z0-9\-_]{10,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
 function classifyGenerationError(err: unknown): { status: number; message: string } {
   const status =
     typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
       ? (err as { status: number }).status
       : undefined;
-  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const rawMessage = sanitizeErrorMessage(err instanceof Error ? err.message : String(err ?? ''));
 
   if (status === 401 || status === 403 || /api[_ ]?key|unauthorized|permission|invalid.*key/i.test(rawMessage)) {
-    return { status: 502, message: 'Gemini API key is invalid or lacks permission.' };
+    return { status: 502, message: 'AI provider API key is invalid or lacks permission.' };
   }
   if (status === 429 || /quota|rate[_ ]?limit|resource_exhausted|too many requests/i.test(rawMessage)) {
-    return { status: 429, message: 'Gemini API quota or rate limit exceeded. Please try again later.' };
+    return { status: 429, message: 'AI provider quota or rate limit exceeded. Please try again later.' };
   }
   if (status === 404 || /model.*not found|not_found|unsupported model|deprecated/i.test(rawMessage)) {
     return {
       status: 502,
-      message:
-        process.env.NODE_ENV === 'production'
-          ? 'Configured AI model is currently unavailable.'
-          : `Configured Gemini model "${getGeminiModels()[0]}" was not found or is unsupported.`,
+      message: `Configured AI model "${getGeminiModels()[0]}" was not found or is unsupported.`,
     };
   }
-  if (/timeout|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
-    return { status: 504, message: 'Request to Gemini AI timed out or failed due to a network error.' };
+  if (/timeout|timed out|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
+    return { status: 504, message: `AI request timed out or failed due to a network error: ${rawMessage}` };
   }
-  if (/sqlite|drizzle|database/i.test(rawMessage)) {
+  if (/sqlite|drizzle|database|libsql/i.test(rawMessage)) {
     return { status: 500, message: 'Database error while saving generated study artifact.' };
   }
-  return { status: 500, message: 'Failed to generate study artifact.' };
+  return {
+    status: status && status >= 400 && status < 600 ? status : 500,
+    message: rawMessage ? `Failed to generate study artifact: ${rawMessage}` : 'Failed to generate study artifact.',
+  };
 }
 
 const upload = multer({
@@ -1640,7 +1651,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           usage: updatedQuota,
         });
       } catch (err) {
-        console.error('[study-studio] Failed to generate study artifact:', err);
+        console.error('[study-studio generate error]', err);
         const classified = classifyGenerationError(err);
         res.status(classified.status).json({ error: classified.message });
       }
