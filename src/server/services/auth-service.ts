@@ -517,22 +517,33 @@ export class AuthService {
     const id = `usr-${crypto.randomUUID()}`;
 
     // Always force 'student' role on public registration.
-    await this.db
-      .insert(users)
-      .values({
-        id,
-        username: normalizedUsername,
-        email: normalizedEmail,
-        passwordHash,
-        fullName: parsed.data.fullName,
-        role: 'student',
-        studyYear: parsed.data.studyYear,
-        universityId: validUniversityId,
-        preferredLocale: parsed.data.preferredLocale,
-        preferredTheme: 'light',
-        isActive: true,
-      })
-      .run();
+    try {
+      await this.db
+        .insert(users)
+        .values({
+          id,
+          username: normalizedUsername,
+          email: normalizedEmail,
+          passwordHash,
+          fullName: parsed.data.fullName,
+          role: 'student',
+          studyYear: parsed.data.studyYear,
+          universityId: validUniversityId,
+          preferredLocale: parsed.data.preferredLocale,
+          preferredTheme: 'light',
+          isActive: true,
+        })
+        .run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        if (/users\.email/i.test(msg)) {
+          throw new AuthError('Email is already registered', 409, 'EMAIL_TAKEN');
+        }
+        throw new AuthError('Username is already registered', 409, 'USERNAME_TAKEN');
+      }
+      throw err;
+    }
 
     await this.recordAudit(id, 'auth.register', 'user', id, {
       username: normalizedUsername,

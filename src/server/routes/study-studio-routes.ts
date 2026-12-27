@@ -1248,25 +1248,61 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         const id = randomUUID();
         const createdAt = new Date().toISOString();
 
-        await conn.db.insert(studySources).values({
-          id,
-          userId,
-          title,
-          moduleName,
-          sourceHash,
-          extractedText,
-          createdAt,
-        });
+        await withDbRetry(() =>
+          conn.db
+            .insert(studySources)
+            .values({
+              id,
+              userId,
+              title,
+              moduleName,
+              sourceHash,
+              extractedText,
+              createdAt,
+            })
+            .onConflictDoNothing()
+        );
+
+        const storedRows = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: studySources.id,
+              title: studySources.title,
+              moduleName: studySources.moduleName,
+              sourceHash: studySources.sourceHash,
+              createdAt: studySources.createdAt,
+              extractedText: studySources.extractedText,
+            })
+            .from(studySources)
+            .where(and(eq(studySources.userId, userId), eq(studySources.sourceHash, sourceHash)))
+            .limit(1)
+        );
+
+        const stored = storedRows[0];
+        if (stored && stored.id !== id) {
+          res.status(200).json({
+            deduplicated: true,
+            source: {
+              id: stored.id,
+              title: stored.title,
+              moduleName: stored.moduleName,
+              sourceHash: stored.sourceHash,
+              textLength: stored.extractedText.length,
+              createdAt: stored.createdAt,
+            },
+          });
+          return;
+        }
 
         res.status(201).json({
           deduplicated: false,
           source: {
-            id,
-            title,
-            moduleName,
-            sourceHash,
-            textLength: extractedText.length,
-            createdAt,
+            id: stored?.id ?? id,
+            title: stored?.title ?? title,
+            moduleName: stored?.moduleName ?? moduleName,
+            sourceHash: stored?.sourceHash ?? sourceHash,
+            textLength: stored ? stored.extractedText.length : extractedText.length,
+            createdAt: stored?.createdAt ?? createdAt,
           },
         });
       } catch (err) {

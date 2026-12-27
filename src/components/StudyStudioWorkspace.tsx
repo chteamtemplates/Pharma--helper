@@ -586,9 +586,6 @@ interface ApiErrorShape {
 }
 
 async function readErrorMessage(res: Response, copy: StudioCopy): Promise<string> {
-  if (res.status === 503) {
-    return copy.error503;
-  }
   try {
     const data = (await res.json()) as ApiErrorShape;
     if (data && typeof data.error === 'string' && data.error.trim()) {
@@ -597,7 +594,18 @@ async function readErrorMessage(res: Response, copy: StudioCopy): Promise<string
   } catch {
     // Ignore non-JSON error body
   }
+  if (res.status === 503) {
+    return copy.error503;
+  }
   return copy.genericError;
+}
+
+async function readJsonSafe<T>(res: Response, copy: StudioCopy): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new Error(copy.genericError);
+  }
 }
 
 function formatCompactDate(iso: string, locale: Locale): string {
@@ -1437,13 +1445,17 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
         res = await fetch('/api/studio/sources', {
           method: 'POST',
           credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
           body: formData,
         });
       } else {
         res = await fetch('/api/studio/sources', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
           body: JSON.stringify({
             title: titleInput.trim(),
             moduleName: moduleInput.trim() || null,
@@ -1456,12 +1468,12 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
         throw new Error(await readErrorMessage(res, copy));
       }
 
-      const data = (await res.json()) as {
+      const data = await readJsonSafe<{
         deduplicated: boolean;
         source: {
           id: string;
         };
-      };
+      }>(res, copy);
 
       setUploadNotice(data.deduplicated ? copy.deduplicatedNotice : copy.savedSuccess);
       setPdfFile(null);
@@ -1768,7 +1780,7 @@ export function StudyStudioWorkspace() {
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, copy));
       }
-      const data = (await res.json()) as { sources: StudySourceSummary[] };
+      const data = await readJsonSafe<{ sources: StudySourceSummary[] }>(res, copy);
       const list = Array.isArray(data.sources) ? data.sources : [];
       setSources(list);
       setSelectedSourceId((prev) => {
@@ -1826,6 +1838,7 @@ export function StudyStudioWorkspace() {
       const res = await fetch(`/api/studio/sources/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, copy));
@@ -1892,7 +1905,10 @@ export function StudyStudioWorkspace() {
         {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
           body: JSON.stringify(bodyPayload),
         }
       );
@@ -1909,7 +1925,7 @@ export function StudyStudioWorkspace() {
         throw new Error(await readErrorMessage(res, copy));
       }
 
-      const data = (await res.json()) as GenerateResponse<ArtifactPayload>;
+      const data = await readJsonSafe<GenerateResponse<ArtifactPayload>>(res, copy);
       if (data.usage) {
         setQuota((prev) => ({ ...data.usage!, isAdmin: prev?.isAdmin }));
       }

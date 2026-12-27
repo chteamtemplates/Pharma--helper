@@ -326,7 +326,7 @@ export function verifyCsrfOrigin(req: Request, res: Response, next: NextFunction
   }
 
   // Reject browser requests lacking Origin on state-changing routes if cookie is present
-  if (req.cookies?.[SESSION_COOKIE_NAME]) {
+  if (extractSessionTokenCandidates(req).length > 0) {
     res.status(403).json({ error: 'Missing Origin or X-Requested-With header', code: 'CSRF_REQUIRED' });
     return;
   }

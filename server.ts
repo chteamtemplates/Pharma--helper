@@ -339,6 +339,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[claim-admin error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -499,6 +500,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[login error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -593,6 +595,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[profile update error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -611,6 +614,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[account export error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -629,6 +633,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[account delete error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -3328,6 +3333,7 @@ export async function createApiApp(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error('[admin plan update error]', err);
         res.status(500).json({ error: 'Internal server error' });
       }
     })
@@ -4734,6 +4740,19 @@ export async function createApiApp(
   );
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const bodyErr = err as { type?: string; status?: number } | null;
+    if (bodyErr?.type === 'entity.parse.failed') {
+      if (!res.headersSent) {
+        res.status(400).json({ error: 'Invalid JSON request body', code: 'INVALID_JSON' });
+      }
+      return;
+    }
+    if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
+      if (!res.headersSent) {
+        res.status(413).json({ error: 'Request payload is too large', code: 'PAYLOAD_TOO_LARGE' });
+      }
+      return;
+    }
     console.error('Unhandled API route error:', err);
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal server error' });

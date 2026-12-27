@@ -139,7 +139,11 @@ async function driveFetchJson<T>(
     return {} as T;
   }
 
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new DriveApiError('Unexpected non-JSON response from Google Drive.', res.status);
+  }
 }
 
 export async function getDriveAbout(accessToken: string): Promise<DriveQuotaInfo> {
