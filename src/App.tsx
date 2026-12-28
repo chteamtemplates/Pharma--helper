@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft } from 'lucide-react';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { I18nProvider, useI18n } from './i18n/I18nContext';
 import { AuthView } from './components/AuthView';
@@ -378,7 +379,8 @@ function PharmaHelperRoot() {
               onClick={() => setShowClassicRevisionSrs(false)}
               className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-elevated)] cursor-pointer"
             >
-              <span>← Retour au Hub Révision</span>
+              <ArrowLeft className="h-3.5 w-3.5 rtl:rotate-180" />
+              <span>{t('revisionHub.backToHub')}</span>
             </button>
             <RevisionWorkspace
               defaultYear={user.studyYear}

@@ -8,6 +8,14 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
+import {
+  formatResourceFormatLabel,
+  formatYearHeaderLabel,
+  localizeModuleName,
+  localizeResourceType,
+  localizeSemester,
+} from '../lib/i18nFormat';
 import { parseGoogleDriveUrl } from '../lib/googleDriveUrl';
 import { apiFetch, ApiClientError } from '../lib/api';
 import { Button } from './ui/button';
@@ -79,7 +87,10 @@ interface RevisionAdminDrawerProps {
   onSaved: () => Promise<void> | void;
 }
 
-function getDrivePreviewStatus(rawUrl: string): {
+function getDrivePreviewStatus(
+  rawUrl: string,
+  invalidUrlFallback: string
+): {
   valid: boolean;
   driveId: string | null;
   error: string | null;
@@ -93,7 +104,7 @@ function getDrivePreviewStatus(rawUrl: string): {
     return {
       valid: false,
       driveId: null,
-      error: err instanceof Error ? err.message : 'URL invalide',
+      error: err instanceof Error ? err.message : invalidUrlFallback,
     };
   }
 }
@@ -108,6 +119,7 @@ export function RevisionAdminDrawer({
   existingResources,
   onSaved,
 }: RevisionAdminDrawerProps) {
+  const { locale, t } = useI18n();
   const [tab, setTab] = useState<'resource' | 'module'>('resource');
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -186,8 +198,15 @@ export function RevisionAdminDrawer({
     }
   }, [open, editingResource, selectedModuleId, modules, existingResources.length]);
 
-  const fileUrlCheck = useMemo(() => getDrivePreviewStatus(resFileUrl), [resFileUrl]);
-  const corrUrlCheck = useMemo(() => getDrivePreviewStatus(resCorrectionUrl), [resCorrectionUrl]);
+  const invalidUrlMsg = t('revisionAdmin.errInvalidUrl');
+  const fileUrlCheck = useMemo(
+    () => getDrivePreviewStatus(resFileUrl, invalidUrlMsg),
+    [resFileUrl, invalidUrlMsg]
+  );
+  const corrUrlCheck = useMemo(
+    () => getDrivePreviewStatus(resCorrectionUrl, invalidUrlMsg),
+    [resCorrectionUrl, invalidUrlMsg]
+  );
 
   function handleSelectModuleForEdit(modId: string) {
     setEditModId(modId);
@@ -219,15 +238,15 @@ export function RevisionAdminDrawer({
     setErrorMsg(null);
     setSuccessMsg(null);
     if (!resModuleId) {
-      setErrorMsg('Veuillez sélectionner un module.');
+      setErrorMsg(t('revisionAdmin.errSelectModule'));
       return;
     }
     if (!fileUrlCheck.valid) {
-      setErrorMsg(fileUrlCheck.error || 'Lien du fichier invalide (http:// ou https:// requis).');
+      setErrorMsg(fileUrlCheck.error || t('revisionAdmin.errInvalidFileUrl'));
       return;
     }
     if (resCorrectionUrl.trim() && !corrUrlCheck.valid) {
-      setErrorMsg(corrUrlCheck.error || 'Lien de correction invalide.');
+      setErrorMsg(corrUrlCheck.error || t('revisionAdmin.errInvalidCorrectionUrl'));
       return;
     }
 
@@ -254,25 +273,25 @@ export function RevisionAdminDrawer({
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
-        setSuccessMsg('Ressource mise à jour avec succès.');
+        setSuccessMsg(t('revisionAdmin.msgResourceUpdated'));
       } else {
         await apiFetch('/api/admin/revision/resources', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        setSuccessMsg('Ressource ajoutée avec succès.');
+        setSuccessMsg(t('revisionAdmin.msgResourceAdded'));
         resetResourceForm();
       }
       await onSaved();
     } catch (err) {
       if (err instanceof ApiClientError) {
         if (err.status === 401 || err.status === 403) {
-          setErrorMsg('Accès refusé : privilèges administrateur requis.');
+          setErrorMsg(t('revisionAdmin.errForbidden'));
         } else {
           setErrorMsg(err.message);
         }
       } else {
-        setErrorMsg("Erreur lors de l'enregistrement de la ressource.");
+        setErrorMsg(t('revisionAdmin.errSaveResource'));
       }
     } finally {
       setSaving(false);
@@ -287,12 +306,12 @@ export function RevisionAdminDrawer({
       await apiFetch(`/api/admin/revision/resources/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      setSuccessMsg('Ressource supprimée.');
+      setSuccessMsg(t('revisionAdmin.msgResourceDeleted'));
       if (editResId === id) resetResourceForm();
       await onSaved();
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Erreur lors de la suppression.'
+        err instanceof ApiClientError ? err.message : t('revisionAdmin.errDeleteResource')
       );
     } finally {
       setSaving(false);
@@ -304,7 +323,7 @@ export function RevisionAdminDrawer({
     setErrorMsg(null);
     setSuccessMsg(null);
     if (!editModId) {
-      setErrorMsg('Veuillez sélectionner un module.');
+      setErrorMsg(t('revisionAdmin.errSelectModule'));
       return;
     }
 
@@ -319,13 +338,15 @@ export function RevisionAdminDrawer({
           hoursTd: modHoursTd.trim() ? Number(modHoursTd) : null,
         }),
       });
-      setSuccessMsg('Paramètres du module mis à jour.');
+      setSuccessMsg(t('revisionAdmin.msgModuleUpdated'));
       await onSaved();
     } catch (err) {
       if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
-        setErrorMsg('Accès refusé : privilèges administrateur requis.');
+        setErrorMsg(t('revisionAdmin.errForbidden'));
       } else {
-        setErrorMsg(err instanceof ApiClientError ? err.message : 'Erreur lors de la mise à jour.');
+        setErrorMsg(
+          err instanceof ApiClientError ? err.message : t('revisionAdmin.errUpdateModule')
+        );
       }
     } finally {
       setSaving(false);
@@ -360,32 +381,28 @@ export function RevisionAdminDrawer({
         };
       }>('/api/admin/revision/sync', { method: 'POST' });
       const rec = res.reclassification;
-      const parts = [
-        `${res.insertedTotal} ajoutée${res.insertedTotal > 1 ? 's' : ''}`,
-      ];
+      const parts = [t('revisionAdmin.syncAdded', { count: res.insertedTotal })];
       if (rec) {
         parts.push(
-          `${rec.reclassifiedCount} reclassée${rec.reclassifiedCount > 1 ? 's' : ''}`,
-          `${rec.deduplicatedCount} doublon${rec.deduplicatedCount > 1 ? 's' : ''} fusionné${rec.deduplicatedCount > 1 ? 's' : ''}`,
-          `total ${rec.totalAfter}`
+          t('revisionAdmin.syncReclassified', { count: rec.reclassifiedCount }),
+          t('revisionAdmin.syncMerged', { count: rec.deduplicatedCount }),
+          t('revisionAdmin.syncTotal', { count: rec.totalAfter })
         );
         setLastReclassSummary(rec);
       } else {
-        parts.push(
-          `${res.skippedDuplicates} doublon${res.skippedDuplicates > 1 ? 's' : ''} ignoré${res.skippedDuplicates > 1 ? 's' : ''}`
-        );
+        parts.push(t('revisionAdmin.syncDuplicatesSkipped', { count: res.skippedDuplicates }));
       }
       if (res.skippedUnmatched > 0) {
-        parts.push(`${res.skippedUnmatched} non associé${res.skippedUnmatched > 1 ? 's' : ''}`);
+        parts.push(t('revisionAdmin.syncUnmatched', { count: res.skippedUnmatched }));
       }
-      setSuccessMsg(`Réorganisation terminée : ${parts.join(', ')}.`);
+      setSuccessMsg(t('revisionAdmin.msgSyncDone', { summary: parts.join(', ') }));
       await onSaved();
     } catch (err) {
       if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
-        setErrorMsg('Accès refusé : privilèges administrateur requis.');
+        setErrorMsg(t('revisionAdmin.errForbidden'));
       } else {
         setErrorMsg(
-          err instanceof ApiClientError ? err.message : 'Erreur lors de la synchronisation.'
+          err instanceof ApiClientError ? err.message : t('revisionAdmin.errSync')
         );
       }
     } finally {
@@ -396,14 +413,16 @@ export function RevisionAdminDrawer({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        title="Admin : Gérer les ressources"
-        description={`Année ${activeYear} — Ajout rapide Google Drive & métadonnées des modules`}
+        title={t('revisionAdmin.dialogTitle')}
+        description={t('revisionAdmin.dialogDescription', {
+          year: formatYearHeaderLabel(activeYear, locale),
+        })}
         className="max-w-2xl"
       >
         <div className="mb-3 space-y-2 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-[var(--ph-text-muted)]">
-              Synchroniser, reclassifier (Exam / TP / TD / Cours) et fusionner les doublons existants.
+              {t('revisionAdmin.syncDescription')}
             </span>
             <Button
               type="button"
@@ -413,19 +432,25 @@ export function RevisionAdminDrawer({
               onClick={() => void handleSyncExisting()}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Réorganisation…' : 'Réorganiser & reclassifier tout'}</span>
+              <span>
+                {syncing ? t('revisionAdmin.syncRunningBtn') : t('revisionAdmin.syncBtn')}
+              </span>
             </Button>
           </div>
           {lastReclassSummary && lastReclassSummary.movedItems.length > 0 ? (
             <details className="text-[11px] text-[var(--ph-text-muted)]">
               <summary className="cursor-pointer font-medium text-[var(--ph-text)]">
-                Voir les éléments déplacés ({lastReclassSummary.movedItems.length})
+                {t('revisionAdmin.movedItemsSummary', {
+                  count: lastReclassSummary.movedItems.length,
+                })}
               </summary>
               <ul className="mt-1.5 max-h-32 overflow-y-auto space-y-0.5 ps-3 list-disc">
                 {lastReclassSummary.movedItems.slice(0, 50).map((item, idx) => (
                   <li key={`${item.moduleCode}-${idx}`}>
-                    <span className="font-medium text-[var(--ph-text)]">{item.moduleCode}</span> :{' '}
-                    {item.title} ({item.fromType} → {item.toType})
+                    <span className="font-medium text-[var(--ph-text)]">{item.moduleCode}</span>:{' '}
+                    <span dir="auto">{item.title}</span> (
+                    {localizeResourceType(item.fromType, locale)} →{' '}
+                    {localizeResourceType(item.toType, locale)})
                   </li>
                 ))}
               </ul>
@@ -436,9 +461,9 @@ export function RevisionAdminDrawer({
         <Tabs value={tab} onValueChange={(v) => setTab(v as 'resource' | 'module')}>
           <TabsList className="w-full justify-start mb-4">
             <TabsTrigger value="resource">
-              {editResId ? 'Modifier la ressource' : 'Ajouter une ressource'}
+              {editResId ? t('revisionAdmin.tabEditResource') : t('revisionAdmin.tabAddResource')}
             </TabsTrigger>
-            <TabsTrigger value="module">Métadonnées du module</TabsTrigger>
+            <TabsTrigger value="module">{t('revisionAdmin.tabModuleMeta')}</TabsTrigger>
           </TabsList>
 
           {errorMsg ? (
@@ -466,7 +491,7 @@ export function RevisionAdminDrawer({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="adm-res-mod" className="block text-xs font-medium mb-1">
-                    Module
+                    {t('revisionAdmin.moduleLabel')}
                   </label>
                   <SelectField
                     id="adm-res-mod"
@@ -474,17 +499,18 @@ export function RevisionAdminDrawer({
                     onChange={(e) => setResModuleId(e.target.value)}
                     required
                   >
-                    <option value="">— Choisir un module —</option>
+                    <option value="">{t('revisionAdmin.selectModulePlaceholder')}</option>
                     {modules.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.name} ({m.semester})
+                        {localizeModuleName(m.name, m.nameAr, locale)} (
+                        {localizeSemester(m.semester, locale)})
                       </option>
                     ))}
                   </SelectField>
                 </div>
                 <div>
                   <label htmlFor="adm-res-type" className="block text-xs font-medium mb-1">
-                    Type de ressource
+                    {t('revisionAdmin.resourceTypeLabel')}
                   </label>
                   <SelectField
                     id="adm-res-type"
@@ -493,18 +519,18 @@ export function RevisionAdminDrawer({
                       setResType(e.target.value as 'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank')
                     }
                   >
-                    <option value="cours">Cours</option>
-                    <option value="td">TD</option>
-                    <option value="tp">TP</option>
-                    <option value="exam">Examen / Annale</option>
-                    <option value="qcm_bank">Banque QCM</option>
+                    <option value="cours">{t('revisionAdmin.typeCours')}</option>
+                    <option value="td">{t('revisionAdmin.typeTd')}</option>
+                    <option value="tp">{t('revisionAdmin.typeTp')}</option>
+                    <option value="exam">{t('revisionAdmin.typeExam')}</option>
+                    <option value="qcm_bank">{t('revisionAdmin.typeQcmBank')}</option>
                   </SelectField>
                 </div>
               </div>
 
               <div>
                 <label htmlFor="adm-res-title" className="block text-xs font-medium mb-1">
-                  Titre
+                  {t('revisionAdmin.titleLabel')}
                 </label>
                 <Input
                   id="adm-res-title"
@@ -513,21 +539,22 @@ export function RevisionAdminDrawer({
                   maxLength={240}
                   value={resTitle}
                   onChange={(e) => setResTitle(e.target.value)}
-                  placeholder="Ex. Chapitre 1 — Cinétique chimique"
+                  placeholder={t('revisionAdmin.titlePlaceholder')}
                 />
               </div>
 
               <div>
                 <label htmlFor="adm-res-url" className="block text-xs font-medium mb-1">
-                  Lien Google Drive (ou URL https://)
+                  {t('revisionAdmin.fileUrlLabel')}
                 </label>
                 <Input
                   id="adm-res-url"
+                  dir="ltr"
                   required
                   type="url"
                   value={resFileUrl}
                   onChange={(e) => setResFileUrl(e.target.value)}
-                  placeholder="https://drive.google.com/file/d/.../view"
+                  placeholder={t('revisionAdmin.fileUrlPlaceholder')}
                 />
                 {resFileUrl.trim() ? (
                   <p
@@ -542,8 +569,10 @@ export function RevisionAdminDrawer({
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span>
                           {fileUrlCheck.driveId
-                            ? `Lien Drive normalisé automatiquement (ID: ${fileUrlCheck.driveId.slice(0, 12)}…)`
-                            : 'Lien externe validé (sans aperçu iframe Drive)'}
+                            ? t('revisionAdmin.driveNormalizedNotice', {
+                                id: fileUrlCheck.driveId.slice(0, 12),
+                              })
+                            : t('revisionAdmin.externalUrlValidNotice')}
                         </span>
                       </>
                     ) : (
@@ -558,14 +587,15 @@ export function RevisionAdminDrawer({
 
               <div>
                 <label htmlFor="adm-res-corr" className="block text-xs font-medium mb-1">
-                  Lien du corrigé (optionnel)
+                  {t('revisionAdmin.correctionUrlLabel')}
                 </label>
                 <Input
                   id="adm-res-corr"
+                  dir="ltr"
                   type="url"
                   value={resCorrectionUrl}
                   onChange={(e) => setResCorrectionUrl(e.target.value)}
-                  placeholder="https://drive.google.com/file/d/.../view"
+                  placeholder={t('revisionAdmin.correctionUrlPlaceholder')}
                 />
                 {resCorrectionUrl.trim() && !corrUrlCheck.valid ? (
                   <p className="mt-1 text-[11px] text-[var(--ph-danger)]">{corrUrlCheck.error}</p>
@@ -575,7 +605,7 @@ export function RevisionAdminDrawer({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label htmlFor="adm-res-order" className="block text-xs font-medium mb-1">
-                    Ordre
+                    {t('revisionAdmin.orderLabel')}
                   </label>
                   <Input
                     id="adm-res-order"
@@ -588,7 +618,7 @@ export function RevisionAdminDrawer({
                 </div>
                 <div>
                   <label htmlFor="adm-res-format" className="block text-xs font-medium mb-1">
-                    Format
+                    {t('revisionAdmin.formatLabel')}
                   </label>
                   <SelectField
                     id="adm-res-format"
@@ -601,12 +631,12 @@ export function RevisionAdminDrawer({
                     <option value="pptx">PPTX</option>
                     <option value="docx">DOCX</option>
                     <option value="html">HTML</option>
-                    <option value="other">Autre</option>
+                    <option value="other">{t('revisionAdmin.formatOther')}</option>
                   </SelectField>
                 </div>
                 <div>
                   <label htmlFor="adm-res-size" className="block text-xs font-medium mb-1">
-                    Taille (Mo)
+                    {t('revisionAdmin.sizeMbLabel')}
                   </label>
                   <Input
                     id="adm-res-size"
@@ -620,7 +650,7 @@ export function RevisionAdminDrawer({
                 </div>
                 <div>
                   <label htmlFor="adm-res-year" className="block text-xs font-medium mb-1">
-                    Année exam.
+                    {t('revisionAdmin.examYearLabel')}
                   </label>
                   <Input
                     id="adm-res-year"
@@ -637,7 +667,7 @@ export function RevisionAdminDrawer({
               {resType === 'exam' ? (
                 <div>
                   <label htmlFor="adm-res-session" className="block text-xs font-medium mb-1">
-                    Session d&apos;examen
+                    {t('revisionAdmin.sessionLabel')}
                   </label>
                   <SelectField
                     id="adm-res-session"
@@ -646,9 +676,9 @@ export function RevisionAdminDrawer({
                       setResSessionType(e.target.value as '' | 'normale' | 'rattrapage')
                     }
                   >
-                    <option value="">Non précisée</option>
-                    <option value="normale">Normale</option>
-                    <option value="rattrapage">Rattrapage</option>
+                    <option value="">{t('revisionAdmin.sessionUnspecified')}</option>
+                    <option value="normale">{t('revisionAdmin.sessionNormale')}</option>
+                    <option value="rattrapage">{t('revisionAdmin.sessionRattrapage')}</option>
                   </SelectField>
                 </div>
               ) : null}
@@ -661,7 +691,7 @@ export function RevisionAdminDrawer({
                     onChange={(e) => setResIsPublished(e.target.checked)}
                     className="accent-[var(--ph-primary)]"
                   />
-                  <span>Publié (visible étudiants)</span>
+                  <span>{t('revisionAdmin.publishedCheckbox')}</span>
                 </label>
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
@@ -670,7 +700,7 @@ export function RevisionAdminDrawer({
                     onChange={(e) => setResIsScanned(e.target.checked)}
                     className="accent-[var(--ph-primary)]"
                   />
-                  <span>Document scanné</span>
+                  <span>{t('revisionAdmin.scannedCheckbox')}</span>
                 </label>
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
@@ -679,7 +709,7 @@ export function RevisionAdminDrawer({
                     onChange={(e) => setResIsExternal(e.target.checked)}
                     className="accent-[var(--ph-primary)]"
                   />
-                  <span>Partage externe</span>
+                  <span>{t('revisionAdmin.externalCheckbox')}</span>
                 </label>
               </div>
 
@@ -694,20 +724,24 @@ export function RevisionAdminDrawer({
                       onClick={() => void handleDeleteResource(editResId)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      <span>Supprimer</span>
+                      <span>{t('revisionAdmin.deleteBtn')}</span>
                     </Button>
                   ) : null}
                 </div>
                 <div className="flex items-center gap-2">
                   {editResId ? (
                     <Button type="button" variant="ghost" size="sm" onClick={resetResourceForm}>
-                      Nouveau
+                      {t('revisionAdmin.newBtn')}
                     </Button>
                   ) : null}
                   <Button type="submit" disabled={saving}>
                     <Plus className="h-4 w-4" />
                     <span>
-                      {saving ? 'Enregistrement…' : editResId ? 'Enregistrer' : 'Ajouter'}
+                      {saving
+                        ? t('revisionAdmin.savingBtn')
+                        : editResId
+                          ? t('revisionAdmin.saveBtn')
+                          : t('revisionAdmin.addBtn')}
                     </span>
                   </Button>
                 </div>
@@ -717,19 +751,24 @@ export function RevisionAdminDrawer({
             {existingResources.length > 0 ? (
               <div className="mt-5 pt-4 border-t border-[var(--ph-border)] space-y-2">
                 <p className="text-xs font-semibold text-[var(--ph-text-subtle)] uppercase tracking-wide">
-                  Ressources du module ({existingResources.length})
+                  {t('revisionAdmin.moduleResourcesHeading', {
+                    count: existingResources.length,
+                  })}
                 </p>
-                <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                <div className="max-h-48 overflow-y-auto space-y-1.5 pe-1">
                   {existingResources.map((r) => (
                     <div
                       key={r.id}
                       className="flex items-center justify-between gap-2 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="truncate font-medium text-[var(--ph-text)]">{r.title}</p>
+                        <p dir="auto" className="truncate font-medium text-[var(--ph-text)]">
+                          {r.title}
+                        </p>
                         <p className="text-[11px] text-[var(--ph-text-muted)]">
-                          {r.type.toUpperCase()} · #{r.chapterOrder} · {r.fileFormat.toUpperCase()}
-                          {!r.isPublished ? ' · Brouillon' : ''}
+                          {localizeResourceType(r.type, locale)} · #{r.chapterOrder} ·{' '}
+                          {formatResourceFormatLabel(r.fileFormat, locale)}
+                          {!r.isPublished ? ` · ${t('revisionAdmin.draftTag')}` : ''}
                         </p>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -738,7 +777,8 @@ export function RevisionAdminDrawer({
                           target="_blank"
                           rel="noopener noreferrer"
                           className="p-1.5 rounded hover:bg-[var(--ph-surface)] text-[var(--ph-text-muted)]"
-                          title="Ouvrir sur Drive"
+                          title={t('revisionAdmin.openOnDriveTitle')}
+                          aria-label={t('revisionAdmin.openOnDriveTitle')}
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                         </a>
@@ -761,7 +801,8 @@ export function RevisionAdminDrawer({
                             setResIsPublished(r.isPublished);
                           }}
                           className="p-1.5 rounded hover:bg-[var(--ph-surface)] text-[var(--ph-text-muted)] cursor-pointer"
-                          title="Modifier"
+                          title={t('revisionAdmin.editTitle')}
+                          aria-label={t('revisionAdmin.editTitle')}
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </button>
@@ -777,7 +818,7 @@ export function RevisionAdminDrawer({
             <form onSubmit={handleSaveModule} className="space-y-4">
               <div>
                 <label htmlFor="adm-mod-select" className="block text-xs font-medium mb-1">
-                  Module à modifier
+                  {t('revisionAdmin.moduleToEditLabel')}
                 </label>
                 <SelectField
                   id="adm-mod-select"
@@ -787,7 +828,7 @@ export function RevisionAdminDrawer({
                 >
                   {modules.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} ({m.code})
+                      {localizeModuleName(m.name, m.nameAr, locale)} ({m.code})
                     </option>
                   ))}
                 </SelectField>
@@ -796,7 +837,7 @@ export function RevisionAdminDrawer({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="adm-mod-sem" className="block text-xs font-medium mb-1">
-                    Semestre
+                    {t('revisionAdmin.semesterLabel')}
                   </label>
                   <SelectField
                     id="adm-mod-sem"
@@ -805,14 +846,14 @@ export function RevisionAdminDrawer({
                       setModSemester(e.target.value as 'S1' | 'S2' | 'annual')
                     }
                   >
-                    <option value="S1">S1</option>
-                    <option value="S2">S2</option>
-                    <option value="annual">Annuel</option>
+                    <option value="S1">{localizeSemester('S1', locale)}</option>
+                    <option value="S2">{localizeSemester('S2', locale)}</option>
+                    <option value="annual">{t('revisionAdmin.semesterAnnual')}</option>
                   </SelectField>
                 </div>
                 <div>
                   <label htmlFor="adm-mod-coef" className="block text-xs font-medium mb-1">
-                    Coefficient
+                    {t('revisionAdmin.coefficientLabel')}
                   </label>
                   <Input
                     id="adm-mod-coef"
@@ -827,7 +868,7 @@ export function RevisionAdminDrawer({
                 </div>
                 <div>
                   <label htmlFor="adm-mod-hc" className="block text-xs font-medium mb-1">
-                    Heures Cours
+                    {t('revisionAdmin.hoursCoursLabel')}
                   </label>
                   <Input
                     id="adm-mod-hc"
@@ -841,7 +882,7 @@ export function RevisionAdminDrawer({
                 </div>
                 <div>
                   <label htmlFor="adm-mod-htd" className="block text-xs font-medium mb-1">
-                    Heures TD
+                    {t('revisionAdmin.hoursTdLabel')}
                   </label>
                   <Input
                     id="adm-mod-htd"
@@ -857,10 +898,10 @@ export function RevisionAdminDrawer({
 
               <div className="flex justify-end gap-2 pt-2 border-t border-[var(--ph-border)]">
                 <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                  Fermer
+                  {t('revisionAdmin.closeBtn')}
                 </Button>
                 <Button type="submit" disabled={saving}>
-                  {saving ? 'Enregistrement…' : 'Enregistrer le module'}
+                  {saving ? t('revisionAdmin.savingBtn') : t('revisionAdmin.saveModuleBtn')}
                 </Button>
               </div>
             </form>

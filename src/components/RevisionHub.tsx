@@ -22,8 +22,28 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react';
-import { useI18n } from '../i18n/I18nContext';
+import { useI18n, type Locale } from '../i18n/I18nContext';
 import { apiFetch, ApiClientError, type ApiUser } from '../lib/api';
+import {
+  formatAccuracyBadge,
+  formatErrorCount,
+  formatExamCount,
+  formatHoursLabel,
+  formatLectureCount,
+  formatLinkedExamQcmButton,
+  formatModuleQcmButton,
+  formatResourceFormatLabel,
+  formatShortErrorCount,
+  formatSizeMb,
+  formatTdTpCount,
+  formatViewedProgress,
+  formatYearHeaderLabel,
+  formatYearOrdinal,
+  localizeModuleName,
+  localizeResourceType,
+  localizeSemester,
+  localizeSessionType,
+} from '../lib/i18nFormat';
 import { type AppRoute } from './AppShell';
 import { Button } from './ui/button';
 import { Dialog, DialogContent } from './ui/dialog';
@@ -104,29 +124,35 @@ interface RevisionHubProps {
 
 const YEARS = [1, 2, 3, 4, 5, 6] as const;
 
-function yearLabel(year: number): string {
-  return year === 1 ? '1re' : `${year}e`;
-}
-
-function ResourceFormatBadge({ resource }: { resource: RevisionResourceItem }) {
+function ResourceFormatBadge({
+  resource,
+  locale,
+  scanLabel,
+  draftLabel,
+}: {
+  resource: RevisionResourceItem;
+  locale: Locale;
+  scanLabel: string;
+  draftLabel: string;
+}) {
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium">
       <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)] uppercase">
-        {resource.fileFormat}
+        {formatResourceFormatLabel(resource.fileFormat, locale)}
       </span>
       {resource.fileSizeMb !== null ? (
         <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
-          {resource.fileSizeMb.toFixed(resource.fileSizeMb >= 10 ? 0 : 1)} Mo
+          {formatSizeMb(resource.fileSizeMb, locale)}
         </span>
       ) : null}
       {resource.isScanned ? (
         <span className="rounded px-1.5 py-0.5 border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
-          Scan
+          {scanLabel}
         </span>
       ) : null}
       {!resource.isPublished ? (
         <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] text-[var(--ph-text-subtle)]">
-          Brouillon
+          {draftLabel}
         </span>
       ) : null}
     </div>
@@ -154,7 +180,7 @@ export function RevisionHub({
   onOpenExamTarget,
   onOpenClassicSrs,
 }: RevisionHubProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isAdmin =
     user.role === 'admin' ||
     (Array.isArray(user.permissions) && user.permissions.includes('admin:console'));
@@ -215,13 +241,13 @@ export function RevisionHub({
       setModules(res.modules);
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Impossible de charger les modules.'
+        err instanceof ApiClientError ? err.message : t('revisionHub.loadModulesError')
       );
       setModules([]);
     } finally {
       setLoadingModules(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadModules(year);
@@ -306,13 +332,13 @@ export function RevisionHub({
       }
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Impossible de charger ce module.'
+        err instanceof ApiClientError ? err.message : t('revisionHub.loadModuleError')
       );
       setDetail(null);
     } finally {
       setLoadingDetail(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     if (selectedSlug) {
@@ -340,13 +366,13 @@ export function RevisionHub({
       setRevealedIds(new Set());
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Impossible de charger les questions.'
+        err instanceof ApiClientError ? err.message : t('revisionHub.loadQuestionsError')
       );
       setQuestions([]);
     } finally {
       setLoadingQuestions(false);
     }
-  }, [detail?.module.id, qMode, qResourceId]);
+  }, [detail?.module.id, qMode, qResourceId, t]);
 
   useEffect(() => {
     if (selectedSlug && detailTab === 'errors' && detail?.module.id) {
@@ -361,14 +387,16 @@ export function RevisionHub({
         return false;
       }
       if (!q) return true;
+      const localized = localizeModuleName(m.name, m.nameAr, locale).toLowerCase();
       return (
         m.name.toLowerCase().includes(q) ||
         m.nameAr.toLowerCase().includes(q) ||
+        localized.includes(q) ||
         m.code.toLowerCase().includes(q) ||
         m.slug.toLowerCase().includes(q)
       );
     });
-  }, [modules, semesterFilter, searchQuery]);
+  }, [modules, semesterFilter, searchQuery, locale]);
 
   const allModuleResources = useMemo(() => {
     if (!detail) return [];
@@ -442,7 +470,7 @@ export function RevisionHub({
       void loadModules(year);
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Erreur lors de la sauvegarde.'
+        err instanceof ApiClientError ? err.message : t('revisionHub.saveProgressError')
       );
       if (selectedSlug) void loadModuleDetail(selectedSlug);
     }
@@ -466,7 +494,7 @@ export function RevisionHub({
       void loadModules(year);
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError ? err.message : 'Erreur lors de la mise en favori.'
+        err instanceof ApiClientError ? err.message : t('revisionHub.bookmarkError')
       );
     }
   }
@@ -496,19 +524,24 @@ export function RevisionHub({
             <div className="flex items-center gap-2 flex-wrap">
               {resource.chapterOrder > 0 && resource.type === 'cours' ? (
                 <span className="text-[11px] font-semibold text-[var(--ph-primary-text)] bg-[var(--ph-primary-soft)] px-1.5 py-0.5 rounded">
-                  Ch. {resource.chapterOrder}
+                  {t('revisionHub.chapterShort', { order: resource.chapterOrder })}
                 </span>
               ) : null}
               {resource.sessionType ? (
                 <span className="text-[11px] font-medium px-1.5 py-0.5 rounded border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
-                  {resource.sessionType === 'rattrapage' ? 'Rattrapage' : 'Normale'}
+                  {localizeSessionType(resource.sessionType, locale)}
                 </span>
               ) : null}
-              <h4 className="text-sm font-semibold text-[var(--ph-text)] leading-snug">
+              <h4 dir="auto" className="text-sm font-semibold text-[var(--ph-text)] leading-snug">
                 {resource.title}
               </h4>
             </div>
-            <ResourceFormatBadge resource={resource} />
+            <ResourceFormatBadge
+              resource={resource}
+              locale={locale}
+              scanLabel={t('revisionHub.scanBadge')}
+              draftLabel={t('revisionHub.draftBadge')}
+            />
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -520,7 +553,8 @@ export function RevisionHub({
                   setAdminOpen(true);
                 }}
                 className="p-2 rounded-lg border border-[var(--ph-border)] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] cursor-pointer"
-                title="Modifier"
+                title={t('revisionHub.editBtnTitle')}
+                aria-label={t('revisionHub.editBtnTitle')}
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
@@ -537,12 +571,12 @@ export function RevisionHub({
               {isDone ? (
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>Vu</span>
+                  <span>{t('revisionHub.statusDone')}</span>
                 </>
               ) : (
                 <>
                   <Circle className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Marquer vu</span>
+                  <span className="hidden sm:inline">{t('revisionHub.markDone')}</span>
                 </>
               )}
             </button>
@@ -558,7 +592,7 @@ export function RevisionHub({
               onClick={() => openResourceModal(resource)}
             >
               <Eye className="h-3.5 w-3.5" />
-              <span>Aperçu</span>
+              <span>{t('revisionHub.previewBtn')}</span>
             </Button>
           ) : null}
 
@@ -569,7 +603,7 @@ export function RevisionHub({
             className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-subtle)] transition-colors"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            <span>Ouvrir sur Drive</span>
+            <span>{t('revisionHub.openOnDrive')}</span>
           </a>
 
           {resource.downloadUrl ? (
@@ -580,7 +614,7 @@ export function RevisionHub({
               className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] transition-colors"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>Télécharger</span>
+              <span>{t('revisionHub.downloadBtn')}</span>
             </a>
           ) : null}
 
@@ -592,7 +626,7 @@ export function RevisionHub({
               className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary)]/40 bg-[var(--ph-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 transition-opacity"
             >
               <FileCheck2 className="h-3.5 w-3.5" />
-              <span>Voir le corrigé</span>
+              <span>{t('revisionHub.viewCorrection')}</span>
             </a>
           ) : null}
 
@@ -614,19 +648,19 @@ export function RevisionHub({
               {resource.type === 'exam' ? (
                 <>
                   <Clock className="h-3.5 w-3.5" />
-                  <span>Mode Examen ({resource.linkedQuestionCount})</span>
+                  <span>{formatLinkedExamQcmButton(resource.linkedQuestionCount, locale)}</span>
                 </>
               ) : (
                 <>
                   <Layers className="h-3.5 w-3.5" />
-                  <span>QCM du cours ({resource.linkedQuestionCount})</span>
+                  <span>{formatModuleQcmButton(resource.linkedQuestionCount, locale)}</span>
                 </>
               )}
             </Button>
           ) : resource.type === 'cours' ? (
             <Button type="button" size="sm" variant="ghost" disabled>
               <Layers className="h-3.5 w-3.5" />
-              <span>0 QCM lié</span>
+              <span>{t('revisionHub.noLinkedMcq')}</span>
             </Button>
           ) : null}
 
@@ -638,7 +672,7 @@ export function RevisionHub({
               onClick={() => handleOpenInStudio(resource.id)}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>Ouvrir dans le Studio</span>
+              <span>{t('revisionHub.openInStudio')}</span>
             </Button>
           ) : null}
         </div>
@@ -657,12 +691,10 @@ export function RevisionHub({
             </div>
             <div>
               <h1 className="text-xl font-bold tracking-tight text-[var(--ph-text)]">
-                {locale === 'ar' ? 'مركز المراجعة' : 'Révision'}
+                {t('revisionHub.title')}
               </h1>
               <p className="text-xs text-[var(--ph-text-muted)]">
-                {locale === 'ar'
-                  ? 'الدروس والأعمال الموجهة والامتحانات وبنك الأخطاء'
-                  : 'Cours, TD/TP, annales et banque d’erreurs par module'}
+                {t('revisionHub.subtitle')}
               </p>
             </div>
           </div>
@@ -670,7 +702,7 @@ export function RevisionHub({
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={onOpenClassicSrs}>
               <RefreshCw className="h-3.5 w-3.5" />
-              <span>Flashcards &amp; SRS</span>
+              <span>{t('revisionHub.flashcardsSrs')}</span>
             </Button>
             {isAdmin ? (
               <Button
@@ -683,7 +715,7 @@ export function RevisionHub({
                 }}
               >
                 <Settings2 className="h-3.5 w-3.5" />
-                <span>Admin : Gérer les ressources</span>
+                <span>{t('revisionHub.adminManageResources')}</span>
               </Button>
             ) : null}
           </div>
@@ -707,7 +739,7 @@ export function RevisionHub({
                       : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
                   }`}
                 >
-                  {yearLabel(y)}
+                  {formatYearOrdinal(y, locale)}
                 </button>
               ))}
             </div>
@@ -726,7 +758,7 @@ export function RevisionHub({
                         : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
                     }`}
                   >
-                    {sem === 'all' ? 'Tous' : sem}
+                    {localizeSemester(sem, locale)}
                   </button>
                 ))}
               </div>
@@ -743,10 +775,14 @@ export function RevisionHub({
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Rechercher un module ou cours…"
+              placeholder={t('revisionHub.searchPlaceholder')}
+              aria-label={t('revisionHub.searchAriaLabel')}
               className="ps-9 pe-14"
             />
-            <span className="hidden sm:inline-flex items-center absolute end-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--ph-text-subtle)] border border-[var(--ph-border)] rounded px-1.5 py-0.5 pointer-events-none">
+            <span
+              dir="ltr"
+              className="hidden sm:inline-flex items-center absolute end-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--ph-text-subtle)] border border-[var(--ph-border)] rounded px-1.5 py-0.5 pointer-events-none"
+            >
               Ctrl+K
             </span>
 
@@ -769,11 +805,13 @@ export function RevisionHub({
                     }}
                     className="w-full text-start rounded-lg px-2.5 py-2 hover:bg-[var(--ph-surface)] transition-colors cursor-pointer"
                   >
-                    <p className="text-xs font-medium text-[var(--ph-text)] truncate">
+                    <p dir="auto" className="text-xs font-medium text-[var(--ph-text)] truncate">
                       {hit.title}
                     </p>
                     <p className="text-[11px] text-[var(--ph-text-muted)]">
-                      {hit.moduleName} · {hit.type.toUpperCase()} · {hit.fileFormat.toUpperCase()}
+                      {localizeModuleName(hit.moduleName, null, locale)} ·{' '}
+                      {localizeResourceType(hit.type, locale)} ·{' '}
+                      {formatResourceFormatLabel(hit.fileFormat, locale)}
                     </p>
                   </button>
                 ))}
@@ -802,14 +840,18 @@ export function RevisionHub({
               size="sm"
               onClick={() => closeModule({ preferHistoryBack: true })}
             >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Tous les modules ({yearLabel(year)} année)</span>
+              <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
+              <span>
+                {t('revisionHub.allModulesForYear', {
+                  year: formatYearHeaderLabel(year, locale),
+                })}
+              </span>
             </Button>
           </div>
 
           {loadingDetail ? (
             <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-10 text-center text-sm text-[var(--ph-text-muted)]">
-              Chargement du module…
+              {t('revisionHub.loadingModule')}
             </div>
           ) : detail ? (
             <>
@@ -817,32 +859,34 @@ export function RevisionHub({
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold px-2 py-0.5 rounded bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                      {detail.module.semester}
+                      {localizeSemester(detail.module.semester, locale)}
                     </span>
                     {detail.module.coefficient !== null ? (
                       <span className="text-xs text-[var(--ph-text-muted)]">
-                        coef. {detail.module.coefficient}
+                        {t('revisionHub.coefLabel', { coef: detail.module.coefficient })}
                       </span>
                     ) : null}
                     {detail.module.hoursCours !== null ? (
                       <span className="text-xs text-[var(--ph-text-muted)]">
-                        · {detail.module.hoursCours}h cours
+                        · {formatHoursLabel('cours', detail.module.hoursCours, locale)}
                       </span>
                     ) : null}
                     {detail.module.hoursTd !== null ? (
                       <span className="text-xs text-[var(--ph-text-muted)]">
-                        · {detail.module.hoursTd}h TD
+                        · {formatHoursLabel('td', detail.module.hoursTd, locale)}
                       </span>
                     ) : null}
                   </div>
                   <h2 className="text-xl font-bold text-[var(--ph-text)]">
-                    {locale === 'ar' ? detail.module.nameAr : detail.module.name}
+                    {localizeModuleName(detail.module.name, detail.module.nameAr, locale)}
                   </h2>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
                   <div className="text-end">
-                    <p className="text-xs text-[var(--ph-text-muted)]">Progression</p>
+                    <p className="text-xs text-[var(--ph-text-muted)]">
+                      {t('revisionHub.progressionLabel')}
+                    </p>
                     <p className="text-sm font-bold text-[var(--ph-text)]">
                       {detail.stats.completedCount} / {detail.stats.totalPublishedResources}
                     </p>
@@ -861,7 +905,7 @@ export function RevisionHub({
                     }
                   >
                     <BookOpen className="h-3.5 w-3.5" />
-                    <span>Pratiquer</span>
+                    <span>{t('revisionHub.practiceBtn')}</span>
                   </Button>
                   {isAdmin ? (
                     <Button
@@ -874,7 +918,7 @@ export function RevisionHub({
                       }}
                     >
                       <Settings2 className="h-3.5 w-3.5" />
-                      <span>Admin : Gérer les ressources</span>
+                      <span>{t('revisionHub.adminManageResources')}</span>
                     </Button>
                   ) : null}
                 </div>
@@ -889,21 +933,23 @@ export function RevisionHub({
               >
                 <TabsList className="w-full justify-start overflow-x-auto">
                   <TabsTrigger value="cours">
-                    Cours ({detail.resources.cours.length})
+                    {t('revisionHub.tabCours', { count: detail.resources.cours.length })}
                   </TabsTrigger>
                   <TabsTrigger value="tdtp">
-                    TD / TP ({detail.resources.td.length + detail.resources.tp.length})
+                    {t('revisionHub.tabTdTp', {
+                      count: detail.resources.td.length + detail.resources.tp.length,
+                    })}
                   </TabsTrigger>
                   <TabsTrigger value="exam">
-                    Examens / Annales ({detail.resources.exam.length})
+                    {t('revisionHub.tabExam', { count: detail.resources.exam.length })}
                   </TabsTrigger>
-                  <TabsTrigger value="errors">Erreurs &amp; Favoris</TabsTrigger>
+                  <TabsTrigger value="errors">{t('revisionHub.tabErrors')}</TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="cours" className="space-y-3 mt-4">
                   {detail.resources.cours.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
-                      Aucun cours publié pour ce module pour le moment.
+                      {t('revisionHub.emptyCours')}
                     </div>
                   ) : (
                     detail.resources.cours.map(renderResourceCard)
@@ -913,14 +959,14 @@ export function RevisionHub({
                 <TabsContent value="tdtp" className="space-y-5 mt-4">
                   {detail.resources.td.length === 0 && detail.resources.tp.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
-                      Aucun TD ou TP publié pour ce module.
+                      {t('revisionHub.emptyTdTp')}
                     </div>
                   ) : (
                     <>
                       {detail.resources.td.length > 0 ? (
                         <section className="space-y-2.5">
                           <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
-                            Travaux dirigés (TD)
+                            {t('revisionHub.tdSectionHeading')}
                           </h3>
                           {detail.resources.td.map(renderResourceCard)}
                         </section>
@@ -928,7 +974,7 @@ export function RevisionHub({
                       {detail.resources.tp.length > 0 ? (
                         <section className="space-y-2.5">
                           <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
-                            Travaux pratiques (TP)
+                            {t('revisionHub.tpSectionHeading')}
                           </h3>
                           {detail.resources.tp.map(renderResourceCard)}
                         </section>
@@ -940,13 +986,15 @@ export function RevisionHub({
                 <TabsContent value="exam" className="space-y-5 mt-4">
                   {examsByYear.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
-                      Aucun examen ou annale publié pour ce module.
+                      {t('revisionHub.emptyExam')}
                     </div>
                   ) : (
                     examsByYear.map(([yr, items]) => (
                       <section key={String(yr)} className="space-y-2.5">
                         <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
-                          {yr === 'other' ? 'Annales diverses' : `Session ${yr}`}
+                          {yr === 'other'
+                            ? t('revisionHub.examOtherHeading')
+                            : t('revisionHub.examSessionHeading', { year: yr })}
                         </h3>
                         {items.map(renderResourceCard)}
                       </section>
@@ -969,7 +1017,7 @@ export function RevisionHub({
                             : 'text-[var(--ph-text-muted)]'
                         }`}
                       >
-                        Mes erreurs
+                        {t('revisionHub.filterMyErrors')}
                       </button>
                       <button
                         type="button"
@@ -983,7 +1031,7 @@ export function RevisionHub({
                             : 'text-[var(--ph-text-muted)]'
                         }`}
                       >
-                        Favoris
+                        {t('revisionHub.filterBookmarks')}
                       </button>
                       {qResourceId ? (
                         <button
@@ -995,7 +1043,7 @@ export function RevisionHub({
                               : 'text-[var(--ph-text-muted)]'
                           }`}
                         >
-                          QCM du cours
+                          {t('revisionHub.filterCourseMcqs')}
                         </button>
                       ) : null}
                     </div>
@@ -1003,15 +1051,15 @@ export function RevisionHub({
 
                   {loadingQuestions ? (
                     <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
-                      Chargement des questions…
+                      {t('revisionHub.loadingQuestions')}
                     </div>
                   ) : questions.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
                       {qMode === 'errors'
-                        ? 'Aucune erreur enregistrée sur ce module pour le moment.'
+                        ? t('revisionHub.emptyErrors')
                         : qMode === 'bookmarks'
-                          ? 'Aucun favori enregistré sur ce module.'
-                          : 'Aucune question liée trouvée.'}
+                          ? t('revisionHub.emptyBookmarks')
+                          : t('revisionHub.emptyLinkedQuestions')}
                     </div>
                   ) : (
                     <div className="space-y-3">
@@ -1030,16 +1078,16 @@ export function RevisionHub({
                                   </span>
                                   {q.userState.wrongCount > 0 ? (
                                     <span className="rounded px-1.5 py-0.5 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)] font-medium">
-                                      {q.userState.wrongCount} erreur{q.userState.wrongCount > 1 ? 's' : ''}
+                                      {formatShortErrorCount(q.userState.wrongCount, locale)}
                                     </span>
                                   ) : null}
                                   {!q.hasOfficialCorrige ? (
                                     <span className="rounded px-1.5 py-0.5 border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
-                                      Sans corrigé officiel (IA)
+                                      {t('revisionHub.noOfficialKeyAi')}
                                     </span>
                                   ) : null}
                                 </div>
-                                <div className="text-sm font-medium text-[var(--ph-text)]">
+                                <div dir="auto" className="text-sm font-medium text-[var(--ph-text)]">
                                   <RichMathText content={q.stem} />
                                 </div>
                               </div>
@@ -1051,7 +1099,16 @@ export function RevisionHub({
                                     ? 'border-[var(--ph-primary)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]'
                                     : 'border-[var(--ph-border)] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
                                 }`}
-                                title={q.userState.isBookmarked ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                                title={
+                                  q.userState.isBookmarked
+                                    ? t('revisionHub.removeBookmarkTitle')
+                                    : t('revisionHub.addBookmarkTitle')
+                                }
+                                aria-label={
+                                  q.userState.isBookmarked
+                                    ? t('revisionHub.removeBookmarkTitle')
+                                    : t('revisionHub.addBookmarkTitle')
+                                }
                               >
                                 <Bookmark
                                   className={`h-4 w-4 ${q.userState.isBookmarked ? 'fill-current' : ''}`}
@@ -1070,7 +1127,7 @@ export function RevisionHub({
                                   }`}
                                 >
                                   <span className="font-semibold shrink-0">{opt.label}.</span>
-                                  <div className="flex-1 min-w-0">
+                                  <div dir="auto" className="flex-1 min-w-0">
                                     <RichMathText content={opt.optionText} />
                                   </div>
                                   {revealed ? (
@@ -1098,12 +1155,17 @@ export function RevisionHub({
                                   })
                                 }
                               >
-                                {revealed ? 'Masquer la correction' : 'Voir la correction'}
+                                {revealed
+                                  ? t('revisionHub.hideCorrection')
+                                  : t('revisionHub.showCorrection')}
                               </Button>
                             </div>
 
                             {revealed && q.explanation ? (
-                              <div className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 text-xs text-[var(--ph-text-muted)]">
+                              <div
+                                dir="auto"
+                                className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 text-xs text-[var(--ph-text-muted)]"
+                              >
                                 <RichMathText content={q.explanation} />
                               </div>
                             ) : null}
@@ -1133,10 +1195,10 @@ export function RevisionHub({
             <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-10 text-center space-y-2">
               <FolderOpen className="h-8 w-8 mx-auto text-[var(--ph-text-subtle)]" />
               <p className="text-sm font-medium text-[var(--ph-text)]">
-                Aucun module trouvé pour cette sélection.
+                {t('revisionHub.emptyModulesTitle')}
               </p>
               <p className="text-xs text-[var(--ph-text-muted)]">
-                Essayez une autre année, un autre semestre ou effacez la recherche.
+                {t('revisionHub.emptyModulesSubtitle')}
               </p>
             </div>
           ) : (
@@ -1160,27 +1222,31 @@ export function RevisionHub({
                     <div className="space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                          {mod.semester}
+                          {localizeSemester(mod.semester, locale)}
                         </span>
                         {stats.wrongCount > 0 ? (
                           <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]">
                             <AlertTriangle className="h-3 w-3" />
-                            <span>
-                              {stats.wrongCount} erreur{stats.wrongCount > 1 ? 's' : ''} à revoir
-                            </span>
+                            <span>{formatErrorCount(stats.wrongCount, locale)}</span>
                           </span>
                         ) : null}
                       </div>
 
                       <div>
                         <h3 className="text-base font-semibold text-[var(--ph-text)] group-hover:text-[var(--ph-primary-text)] transition-colors line-clamp-2">
-                          {locale === 'ar' ? mod.nameAr : mod.name}
+                          {localizeModuleName(mod.name, mod.nameAr, locale)}
                         </h3>
                         <p className="mt-1 text-xs text-[var(--ph-text-muted)]">
                           {[
-                            mod.coefficient !== null ? `coef. ${mod.coefficient}` : null,
-                            mod.hoursCours !== null ? `${mod.hoursCours}h cours` : null,
-                            mod.hoursTd !== null ? `${mod.hoursTd}h TD` : null,
+                            mod.coefficient !== null
+                              ? t('revisionHub.coefLabel', { coef: mod.coefficient })
+                              : null,
+                            mod.hoursCours !== null
+                              ? formatHoursLabel('cours', mod.hoursCours, locale)
+                              : null,
+                            mod.hoursTd !== null
+                              ? formatHoursLabel('td', mod.hoursTd, locale)
+                              : null,
                           ]
                             .filter(Boolean)
                             .join(' · ') || mod.code}
@@ -1192,21 +1258,23 @@ export function RevisionHub({
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ph-text-muted)]">
                         <span className="inline-flex items-center gap-1">
                           <FileText className="h-3 w-3" />
-                          {stats.totalCours} cours
+                          {formatLectureCount(stats.totalCours, locale)}
                         </span>
-                        <span>· {stats.totalTd + stats.totalTp} TD/TP</span>
-                        <span>· {stats.totalExam} examens</span>
+                        <span>· {formatTdTpCount(stats.totalTd + stats.totalTp, locale)}</span>
+                        <span>· {formatExamCount(stats.totalExam, locale)}</span>
                       </div>
 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-[var(--ph-text-muted)]">
-                            {stats.completedCount} / {stats.totalPublishedResources} vus
+                            {formatViewedProgress(
+                              stats.completedCount,
+                              stats.totalPublishedResources,
+                              locale
+                            )}
                           </span>
                           <span className="font-medium text-[var(--ph-text)]">
-                            {stats.accuracyPct !== null
-                              ? `${stats.accuracyPct}% réussite`
-                              : 'Pas encore tenté'}
+                            {formatAccuracyBadge(stats.accuracyPct, locale)}
                           </span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-[var(--ph-surface-subtle)] overflow-hidden">
@@ -1235,7 +1303,7 @@ export function RevisionHub({
         }}
       >
         <DialogContent
-          title={previewResource?.title ?? 'Aperçu du document'}
+          title={previewResource?.title ?? t('revisionHub.previewModalFallbackTitle')}
           className="max-w-5xl"
         >
           {previewResource ? (
@@ -1249,7 +1317,7 @@ export function RevisionHub({
                     className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--ph-primary-hover)]"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Ouvrir sur Drive</span>
+                    <span>{t('revisionHub.openOnDrive')}</span>
                   </a>
                   {previewResource.downloadUrl ? (
                     <a
@@ -1259,12 +1327,12 @@ export function RevisionHub({
                       className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-elevated)]"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>Télécharger</span>
+                      <span>{t('revisionHub.downloadBtn')}</span>
                     </a>
                   ) : null}
                 </div>
                 <span className="text-[11px] text-[var(--ph-text-subtle)]">
-                  Si l&apos;aperçu ne charge pas sur mobile, ouvrez directement sur Drive.
+                  {t('revisionHub.previewMobileHint')}
                 </span>
               </div>
 
@@ -1278,7 +1346,7 @@ export function RevisionHub({
                 />
               ) : (
                 <div className="rounded-lg border border-[var(--ph-border)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
-                  Aucun aperçu intégré disponible pour ce lien. Utilisez &laquo; Ouvrir sur Drive &raquo;.
+                  {t('revisionHub.previewUnavailable')}
                 </div>
               )}
             </div>

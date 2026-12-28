@@ -5,10 +5,12 @@ import enMessages from './messages/en.json';
 
 export type Locale = 'fr' | 'ar' | 'en';
 
-const CATALOGS: Record<Locale, Record<string, unknown>> = {
-  fr: frMessages as unknown as Record<string, unknown>,
-  ar: arMessages as unknown as Record<string, unknown>,
-  en: enMessages as unknown as Record<string, unknown>,
+export type MessagesSchema = typeof frMessages;
+
+const CATALOGS: Record<Locale, MessagesSchema> = {
+  fr: frMessages,
+  ar: arMessages,
+  en: enMessages,
 };
 
 interface I18nContextValue {
@@ -58,16 +60,12 @@ export function I18nProvider({
 
   const value = useMemo<I18nContextValue>(() => {
     const messages = CATALOGS[locale];
-    const fallback = CATALOGS.fr;
     return {
       locale,
       dir,
       setLocale: setLocaleState,
       t: (key: string, params?: Record<string, string | number>) => {
-        let text =
-          resolvePathOptional(messages, key) ??
-          (locale === 'en' ? resolvePathOptional(fallback, key) : null) ??
-          key;
+        let text = resolvePathOptional(messages, key) ?? key;
         if (params) {
           for (const [paramKey, paramVal] of Object.entries(params)) {
             text = text.replaceAll(`{${paramKey}}`, String(paramVal));
