@@ -8,7 +8,11 @@ import { createDatabase } from './client';
 import { getMigrationsDir, runMigrations } from './migrate';
 import { questions, userQuestionState } from './schema';
 import { recordQuestionOutcomeTx } from '../services/retention-service';
-import { RevisionHubService } from '../services/revision-hub-service';
+import {
+  RevisionHubService,
+  backfillMissingModuleSlugs,
+  slugifyModuleName,
+} from '../services/revision-hub-service';
 
 function copyMigrationsBefore(targetName: string): { dir: string; cleanup: () => void } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ph-rev-mig-'));
@@ -182,6 +186,37 @@ test('0025_revision_hub migration preserves existing rows and powers Error Bank 
     assert.equal(bm2.isBookmarked, false);
     const bmAfter = await hub.listQuestions('u-rev-1', { mode: 'bookmarks' });
     assert.equal(bmAfter.count, 0);
+
+    // Slug auto-backfill (including colliding module names)
+    assert.equal(slugifyModuleName('Chimie Analytique — S1!'), 'chimie-analytique-s1');
+    await conn.execute(
+      `INSERT INTO modules (id, code, study_year, semester, semester_status, title_fr, title_ar, coefficient, sort_order, is_active, slug)
+       VALUES ('mod-chimie-dup', 'CHIM2B', 2, 2, 's2', 'Chimie Analytique', 'الكيمياء التحليلية', 2, 2, 1, NULL)`
+    );
+    await backfillMissingModuleSlugs(conn);
+    const mod1After = await conn.queryGet<{ slug: string | null }>(
+      `SELECT slug FROM modules WHERE id = 'mod-chimie'`
+    );
+    const mod2After = await conn.queryGet<{ slug: string | null }>(
+      `SELECT slug FROM modules WHERE id = 'mod-chimie-dup'`
+    );
+    assert.equal(mod1After?.slug, 'chimie-analytique');
+    assert.equal(mod2After?.slug, 'chimie-analytique-2');
+
+    // Detail lookup works with both backfilled slug and raw module id fallback
+    const detailBySlug = await hub.getModuleDetailBySlug('u-rev-1', 'chimie-analytique');
+    const detailById = await hub.getModuleDetailBySlug('u-rev-1', 'mod-chimie');
+    assert.equal(detailBySlug.module.id, 'mod-chimie');
+    assert.equal(detailById.module.slug, 'chimie-analytique');
+
+    // listModulesWithStats always returns non-empty slug
+    const listAfterBackfill = await hub.listModulesWithStats('u-rev-1', 2);
+    assert.ok(listAfterBackfill.modules.every((m) => m.slug && m.slug.length > 0));
+
+    // searchResources matches title and returns backfilled moduleSlug
+    const searchHits = await hub.searchResources('acides', 2);
+    assert.equal(searchHits.results.length, 1);
+    assert.equal(searchHits.results[0].moduleSlug, 'chimie-analytique');
   } finally {
     conn.close();
     pre.cleanup();

@@ -47,6 +47,24 @@ export function createRevisionHubRouter(conn: DatabaseConnection): Router {
   );
 
   router.get(
+    '/revision/search',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const rawYear = req.query.year;
+      const yearParsed = rawYear !== undefined ? yearQuerySchema.safeParse(rawYear) : null;
+      const yearLevel = yearParsed?.success ? yearParsed.data : undefined;
+      try {
+        const includeUnpublished = req.currentUser!.role === 'admin';
+        const result = await service.searchResources(q, yearLevel, includeUnpublished);
+        res.json(result);
+      } catch (err) {
+        handleError(res, err, 'search-resources');
+      }
+    })
+  );
+
+  router.get(
     '/revision/modules/:slug',
     requireAuth,
     asyncHandler(async (req, res) => {

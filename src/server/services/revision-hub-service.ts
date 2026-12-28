@@ -87,11 +87,75 @@ export const revisionQuestionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 
+export function slugifyModuleName(raw: string): string {
+  const normalized = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return normalized.length >= 2 ? normalized : 'module';
+}
+
+/**
+ * Safely backfills NULL or empty `modules.slug` values using normalized module names
+ * and numeric suffixes (-2, -3, ...) to preserve `uq_modules_slug`.
+ */
+export async function backfillMissingModuleSlugs(conn: DatabaseConnection): Promise<number> {
+  const allModulesForSlug = await conn.queryAll<{
+    id: string;
+    slug: string | null;
+    title_fr: string | null;
+    official_name: string | null;
+    code: string | null;
+  }>(
+    'SELECT "id", "slug", "title_fr", "official_name", "code" FROM "modules" ORDER BY "sort_order" ASC, "id" ASC'
+  );
+
+  const usedSlugs = new Set<string>();
+  const missingSlugRows: typeof allModulesForSlug = [];
+  for (const row of allModulesForSlug) {
+    const existingSlug = row.slug?.trim().toLowerCase();
+    if (existingSlug) {
+      usedSlugs.add(existingSlug);
+    } else {
+      missingSlugRows.push(row);
+    }
+  }
+
+  let updated = 0;
+  for (const row of missingSlugRows) {
+    const base = slugifyModuleName(row.title_fr || row.official_name || row.code || row.id);
+    let candidate = base;
+    let suffix = 2;
+    while (usedSlugs.has(candidate)) {
+      candidate = `${base.slice(0, 56)}-${suffix}`;
+      suffix += 1;
+    }
+    try {
+      await conn.execute(
+        'UPDATE "modules" SET "slug" = ? WHERE "id" = ? AND ("slug" IS NULL OR trim("slug") = \'\')',
+        [candidate, row.id]
+      );
+      usedSlugs.add(candidate);
+      updated += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (!/unique constraint/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  return updated;
+}
+
 const schemaReadyByConn = new WeakMap<DatabaseConnection, Promise<void>>();
 
 /**
  * Ensures Phase 1 Révision Hub schema exists on both local SQLite and remote Turso
- * (including Vercel serverless cold starts where migration CLI may not have run yet).
+ * (including Vercel serverless cold starts where migration CLI may not have run yet),
+ * and safely backfills any NULL/empty `modules.slug` values without collisions.
  */
 export function ensureRevisionHubSchema(conn: DatabaseConnection): Promise<void> {
   const existing = schemaReadyByConn.get(conn);
@@ -120,6 +184,8 @@ export function ensureRevisionHubSchema(conn: DatabaseConnection): Promise<void>
     await conn.execute(
       'CREATE UNIQUE INDEX IF NOT EXISTS "uq_modules_slug" ON "modules" ("slug") WHERE "slug" IS NOT NULL'
     );
+
+    await backfillMissingModuleSlugs(conn);
 
     await conn.execute(`
       CREATE TABLE IF NOT EXISTS "revision_resources" (
@@ -230,9 +296,13 @@ function semesterToColumns(sem: 'S1' | 'S2' | 'annual'): {
 }
 
 function formatModuleDto(row: typeof modules.$inferSelect) {
+  const fallbackSlug =
+    row.slug?.trim() ||
+    slugifyModuleName(row.titleFr || row.officialName || row.code || row.id) ||
+    row.id;
   return {
     id: row.id,
-    slug: row.slug ?? row.code.toLowerCase(),
+    slug: fallbackSlug,
     code: row.code,
     name: row.titleFr || row.officialName || row.code,
     nameAr: row.titleAr || row.titleFr || row.code,
@@ -424,11 +494,13 @@ export class RevisionHubService {
     await ensureRevisionHubSchema(this.conn);
 
     const normalized = slugOrCode.trim();
+    const lowered = normalized.toLowerCase();
     const mod = await this.conn.db
       .select()
       .from(modules)
       .where(
         or(
+          eq(modules.slug, lowered),
           eq(modules.slug, normalized),
           eq(modules.code, normalized.toUpperCase()),
           eq(modules.code, normalized),
@@ -552,6 +624,59 @@ export class RevisionHubService {
         totalPublishedResources: resourceRows.filter((r) => r.isPublished).length,
         completedCount,
       },
+    };
+  }
+
+  async searchResources(query: string, yearLevel?: number, includeUnpublished = false) {
+    await ensureRevisionHubSchema(this.conn);
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      return { results: [] };
+    }
+    const pattern = `%${trimmed.replace(/[%_]/g, '')}%`;
+    const conditions = [
+      eq(modules.isActive, true),
+      sql`lower(${revisionResources.title}) like lower(${pattern})`,
+    ];
+    if (yearLevel !== undefined) {
+      conditions.push(eq(modules.studyYear, yearLevel));
+    }
+    if (!includeUnpublished) {
+      conditions.push(eq(revisionResources.isPublished, true));
+    }
+
+    const rows = await this.conn.db
+      .select({
+        id: revisionResources.id,
+        title: revisionResources.title,
+        type: revisionResources.type,
+        fileFormat: revisionResources.fileFormat,
+        examYear: revisionResources.examYear,
+        moduleId: modules.id,
+        moduleSlug: modules.slug,
+        moduleCode: modules.code,
+        moduleName: modules.titleFr,
+        yearLevel: modules.studyYear,
+      })
+      .from(revisionResources)
+      .innerJoin(modules, eq(revisionResources.moduleId, modules.id))
+      .where(and(...conditions))
+      .orderBy(asc(revisionResources.chapterOrder), asc(revisionResources.title))
+      .limit(12)
+      .all();
+
+    return {
+      results: rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        fileFormat: r.fileFormat,
+        examYear: r.examYear ?? null,
+        moduleId: r.moduleId,
+        moduleSlug: r.moduleSlug?.trim() || slugifyModuleName(r.moduleName || r.moduleCode || r.moduleId),
+        moduleName: r.moduleName || r.moduleCode,
+        yearLevel: r.yearLevel,
+      })),
     };
   }
 

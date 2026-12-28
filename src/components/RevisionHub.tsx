@@ -1,0 +1,1231 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bookmark,
+  BookOpen,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCheck2,
+  FileText,
+  FolderOpen,
+  GraduationCap,
+  Layers,
+  Pencil,
+  RefreshCw,
+  Search,
+  Settings2,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
+import { apiFetch, ApiClientError, type ApiUser } from '../lib/api';
+import { type AppRoute } from './AppShell';
+import { Button } from './ui/button';
+import { Dialog, DialogContent } from './ui/dialog';
+import { Input } from './ui/input';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import { RichMathText } from './RichMathText';
+import {
+  RevisionAdminDrawer,
+  type RevisionModuleSummary,
+  type RevisionResourceItem,
+} from './RevisionAdminDrawer';
+
+interface ModuleDetailResponse {
+  module: Omit<RevisionModuleSummary, 'stats'>;
+  resources: {
+    cours: RevisionResourceItem[];
+    td: RevisionResourceItem[];
+    tp: RevisionResourceItem[];
+    exam: RevisionResourceItem[];
+    qcm_bank: RevisionResourceItem[];
+  };
+  stats: {
+    totalPublishedResources: number;
+    completedCount: number;
+  };
+}
+
+interface RevisionQuestionItem {
+  id: string;
+  moduleId: string;
+  resourceId: string | null;
+  questionType: 'QCS' | 'QCM' | 'QROC';
+  stem: string;
+  explanation: string;
+  hasOfficialCorrige: boolean;
+  difficulty: number;
+  options: Array<{
+    label: string;
+    optionText: string;
+    isCorrect: boolean;
+  }>;
+  userState: {
+    wrongCount: number;
+    correctCount: number;
+    isBookmarked: boolean;
+    lastAttemptAt: string | null;
+  };
+}
+
+interface SearchResourceHit {
+  id: string;
+  title: string;
+  type: 'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank';
+  fileFormat: string;
+  examYear: number | null;
+  moduleId: string;
+  moduleSlug: string;
+  moduleName: string;
+  yearLevel: number;
+}
+
+interface RevisionHubProps {
+  user: ApiUser;
+  defaultYear: number;
+  onNavigate: (route: AppRoute) => void;
+  onOpenPracticeTarget: (target: {
+    studyYear: number;
+    moduleId: string;
+    chapterId: string | null;
+    filter: 'all' | 'incorrect';
+  }) => void;
+  onOpenExamTarget: (target: {
+    studyYear: number;
+    moduleId: string;
+  }) => void;
+  onOpenClassicSrs: () => void;
+}
+
+const YEARS = [1, 2, 3, 4, 5, 6] as const;
+
+function yearLabel(year: number): string {
+  return year === 1 ? '1re' : `${year}e`;
+}
+
+function ResourceFormatBadge({ resource }: { resource: RevisionResourceItem }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium">
+      <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)] uppercase">
+        {resource.fileFormat}
+      </span>
+      {resource.fileSizeMb !== null ? (
+        <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
+          {resource.fileSizeMb.toFixed(resource.fileSizeMb >= 10 ? 0 : 1)} Mo
+        </span>
+      ) : null}
+      {resource.isScanned ? (
+        <span className="rounded px-1.5 py-0.5 border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+          Scan
+        </span>
+      ) : null}
+      {!resource.isPublished ? (
+        <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] text-[var(--ph-text-subtle)]">
+          Brouillon
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+export function RevisionHub({
+  user,
+  defaultYear,
+  onNavigate,
+  onOpenPracticeTarget,
+  onOpenExamTarget,
+  onOpenClassicSrs,
+}: RevisionHubProps) {
+  const { locale } = useI18n();
+  const isAdmin = user.permissions.includes('admin:console');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [year, setYear] = useState<number>(
+    defaultYear >= 1 && defaultYear <= 6 ? defaultYear : 2
+  );
+  const [semesterFilter, setSemesterFilter] = useState<'all' | 'S1' | 'S2'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<SearchResourceHit[]>([]);
+  const [searchFocused, setSearchFocused] = useState(false);
+
+  const [modules, setModules] = useState<RevisionModuleSummary[]>([]);
+  const [loadingModules, setLoadingModules] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Selected module view
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ModuleDetailResponse | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailTab, setDetailTab] = useState<'cours' | 'tdtp' | 'exam' | 'errors'>('cours');
+
+  // Erreurs & Favoris inside module
+  const [qMode, setQMode] = useState<'errors' | 'bookmarks' | 'all'>('errors');
+  const [qResourceId, setQResourceId] = useState<string | null>(null);
+  const [questions, setQuestions] = useState<RevisionQuestionItem[]>([]);
+  const [loadingQuestions, setLoadingQuestions] = useState(false);
+  const [revealedIds, setRevealedIds] = useState<Set<string>>(new Set());
+
+  // Drive preview modal
+  const [previewResource, setPreviewResource] = useState<RevisionResourceItem | null>(null);
+
+  // Admin drawer
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [editingResource, setEditingResource] = useState<RevisionResourceItem | null>(null);
+
+  // Ctrl+K / Cmd+K focuses the Révision Hub search bar directly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
+
+  const loadModules = useCallback(async (targetYear: number) => {
+    setLoadingModules(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ year: number; modules: RevisionModuleSummary[] }>(
+        `/api/revision/modules?year=${targetYear}`
+      );
+      setModules(res.modules);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : 'Impossible de charger les modules.'
+      );
+      setModules([]);
+    } finally {
+      setLoadingModules(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadModules(year);
+  }, [year, loadModules]);
+
+  // Quick search across resources
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSearchHits([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      apiFetch<{ results: SearchResourceHit[] }>(
+        `/api/revision/search?year=${year}&q=${encodeURIComponent(q)}`
+      )
+        .then((res) => setSearchHits(res.results))
+        .catch(() => setSearchHits([]));
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [searchQuery, year]);
+
+  const loadModuleDetail = useCallback(async (slug: string) => {
+    setLoadingDetail(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<ModuleDetailResponse>(
+        `/api/revision/modules/${encodeURIComponent(slug)}`
+      );
+      setDetail(res);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : 'Impossible de charger ce module.'
+      );
+      setDetail(null);
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedSlug) {
+      void loadModuleDetail(selectedSlug);
+    } else {
+      setDetail(null);
+    }
+  }, [selectedSlug, loadModuleDetail]);
+
+  const loadQuestions = useCallback(async () => {
+    if (!detail?.module.id) return;
+    setLoadingQuestions(true);
+    try {
+      const params = new URLSearchParams({
+        moduleId: detail.module.id,
+        mode: qMode,
+      });
+      if (qResourceId) {
+        params.set('resourceId', qResourceId);
+      }
+      const res = await apiFetch<{ questions: RevisionQuestionItem[] }>(
+        `/api/revision/questions?${params.toString()}`
+      );
+      setQuestions(res.questions);
+      setRevealedIds(new Set());
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : 'Impossible de charger les questions.'
+      );
+      setQuestions([]);
+    } finally {
+      setLoadingQuestions(false);
+    }
+  }, [detail?.module.id, qMode, qResourceId]);
+
+  useEffect(() => {
+    if (selectedSlug && detailTab === 'errors' && detail?.module.id) {
+      void loadQuestions();
+    }
+  }, [selectedSlug, detailTab, detail?.module.id, loadQuestions]);
+
+  const filteredModules = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return modules.filter((m) => {
+      if (semesterFilter !== 'all' && m.semester !== semesterFilter && m.semester !== 'annual') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.nameAr.toLowerCase().includes(q) ||
+        m.code.toLowerCase().includes(q) ||
+        m.slug.toLowerCase().includes(q)
+      );
+    });
+  }, [modules, semesterFilter, searchQuery]);
+
+  const allModuleResources = useMemo(() => {
+    if (!detail) return [];
+    return [
+      ...detail.resources.cours,
+      ...detail.resources.td,
+      ...detail.resources.tp,
+      ...detail.resources.exam,
+      ...detail.resources.qcm_bank,
+    ];
+  }, [detail]);
+
+  const examsByYear = useMemo(() => {
+    if (!detail) return [];
+    const map = new Map<number | 'other', RevisionResourceItem[]>();
+    for (const item of detail.resources.exam) {
+      const key = item.examYear ?? 'other';
+      const arr = map.get(key) ?? [];
+      arr.push(item);
+      map.set(key, arr);
+    }
+    return Array.from(map.entries()).sort(([a], [b]) => {
+      if (a === 'other') return 1;
+      if (b === 'other') return -1;
+      return b - a;
+    });
+  }, [detail]);
+
+  async function toggleResourceProgress(resource: RevisionResourceItem) {
+    const nextStatus: 'todo' | 'done' = resource.progress.status === 'done' ? 'todo' : 'done';
+    // Optimistic update
+    setDetail((prev) => {
+      if (!prev) return prev;
+      const updateList = (list: RevisionResourceItem[]) =>
+        list.map((r) =>
+          r.id === resource.id
+            ? {
+                ...r,
+                progress: {
+                  ...r.progress,
+                  status: nextStatus,
+                  completedAt: nextStatus === 'done' ? new Date().toISOString() : null,
+                },
+              }
+            : r
+        );
+      return {
+        ...prev,
+        resources: {
+          cours: updateList(prev.resources.cours),
+          td: updateList(prev.resources.td),
+          tp: updateList(prev.resources.tp),
+          exam: updateList(prev.resources.exam),
+          qcm_bank: updateList(prev.resources.qcm_bank),
+        },
+        stats: {
+          ...prev.stats,
+          completedCount: Math.max(
+            0,
+            prev.stats.completedCount + (nextStatus === 'done' ? 1 : -1)
+          ),
+        },
+      };
+    });
+
+    try {
+      await apiFetch('/api/revision/progress', {
+        method: 'POST',
+        body: JSON.stringify({ resourceId: resource.id, status: nextStatus }),
+      });
+      void loadModules(year);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : 'Erreur lors de la sauvegarde.'
+      );
+      if (selectedSlug) void loadModuleDetail(selectedSlug);
+    }
+  }
+
+  async function handleToggleBookmark(questionId: string) {
+    try {
+      const res = await apiFetch<{ questionId: string; isBookmarked: boolean }>(
+        `/api/revision/questions/${encodeURIComponent(questionId)}/bookmark`,
+        { method: 'POST' }
+      );
+      setQuestions((prev) =>
+        prev
+          .map((q) =>
+            q.id === questionId
+              ? { ...q, userState: { ...q.userState, isBookmarked: res.isBookmarked } }
+              : q
+          )
+          .filter((q) => (qMode === 'bookmarks' ? q.userState.isBookmarked : true))
+      );
+      void loadModules(year);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : 'Erreur lors de la mise en favori.'
+      );
+    }
+  }
+
+  function handleOpenInStudio(resourceId: string) {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('resourceId', resourceId);
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+    onNavigate('studio');
+  }
+
+  function openResourceModal(resource: RevisionResourceItem) {
+    setPreviewResource(resource);
+  }
+
+  function renderResourceCard(resource: RevisionResourceItem) {
+    const isDone = resource.progress.status === 'done';
+    return (
+      <div
+        key={resource.id}
+        className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-4 transition-colors hover:border-[var(--ph-border-strong)] space-y-3"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              {resource.chapterOrder > 0 && resource.type === 'cours' ? (
+                <span className="text-[11px] font-semibold text-[var(--ph-primary-text)] bg-[var(--ph-primary-soft)] px-1.5 py-0.5 rounded">
+                  Ch. {resource.chapterOrder}
+                </span>
+              ) : null}
+              {resource.sessionType ? (
+                <span className="text-[11px] font-medium px-1.5 py-0.5 rounded border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
+                  {resource.sessionType === 'rattrapage' ? 'Rattrapage' : 'Normale'}
+                </span>
+              ) : null}
+              <h4 className="text-sm font-semibold text-[var(--ph-text)] leading-snug">
+                {resource.title}
+              </h4>
+            </div>
+            <ResourceFormatBadge resource={resource} />
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isAdmin ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingResource(resource);
+                  setAdminOpen(true);
+                }}
+                className="p-2 rounded-lg border border-[var(--ph-border)] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] cursor-pointer"
+                title="Modifier"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void toggleResourceProgress(resource)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                isDone
+                  ? 'border-[var(--ph-success)]/50 bg-[var(--ph-success)]/10 text-[var(--ph-success)]'
+                  : 'border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+              }`}
+            >
+              {isDone ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>Vu</span>
+                </>
+              ) : (
+                <>
+                  <Circle className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Marquer vu</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {resource.previewUrl ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              onClick={() => openResourceModal(resource)}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <span>Aperçu</span>
+            </Button>
+          ) : null}
+
+          <a
+            href={resource.fileUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-subtle)] transition-colors"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span>Ouvrir sur Drive</span>
+          </a>
+
+          {resource.downloadUrl ? (
+            <a
+              href={resource.downloadUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Télécharger</span>
+            </a>
+          ) : null}
+
+          {resource.correctionUrl ? (
+            <a
+              href={resource.correctionUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary)]/40 bg-[var(--ph-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 transition-opacity"
+            >
+              <FileCheck2 className="h-3.5 w-3.5" />
+              <span>Voir le corrigé</span>
+            </a>
+          ) : null}
+
+          {resource.linkedQuestionCount > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                if (resource.type === 'exam') {
+                  onOpenExamTarget({ studyYear: year, moduleId: resource.moduleId });
+                } else {
+                  setQResourceId(resource.id);
+                  setQMode('all');
+                  setDetailTab('errors');
+                }
+              }}
+            >
+              {resource.type === 'exam' ? (
+                <>
+                  <Clock className="h-3.5 w-3.5" />
+                  <span>Mode Examen ({resource.linkedQuestionCount})</span>
+                </>
+              ) : (
+                <>
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>QCM du cours ({resource.linkedQuestionCount})</span>
+                </>
+              )}
+            </Button>
+          ) : resource.type === 'cours' ? (
+            <Button type="button" size="sm" variant="ghost" disabled>
+              <Layers className="h-3.5 w-3.5" />
+              <span>0 QCM lié</span>
+            </Button>
+          ) : null}
+
+          {resource.type === 'cours' ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => handleOpenInStudio(resource.id)}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Ouvrir dans le Studio</span>
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Top Bar */}
+      <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-xl bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)] flex items-center justify-center shrink-0">
+              <GraduationCap className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold tracking-tight text-[var(--ph-text)]">
+                {locale === 'ar' ? 'مركز المراجعة' : 'Révision'}
+              </h1>
+              <p className="text-xs text-[var(--ph-text-muted)]">
+                {locale === 'ar'
+                  ? 'الدروس والأعمال الموجهة والامتحانات وبنك الأخطاء'
+                  : 'Cours, TD/TP, annales et banque d’erreurs par module'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onOpenClassicSrs}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Flashcards &amp; SRS</span>
+            </Button>
+            {isAdmin ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setEditingResource(null);
+                  setAdminOpen(true);
+                }}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>Admin : Gérer les ressources</span>
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Year pills */}
+            <div className="inline-flex flex-wrap rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-0.5">
+              {YEARS.map((y) => (
+                <button
+                  key={y}
+                  type="button"
+                  onClick={() => {
+                    setYear(y);
+                    setSelectedSlug(null);
+                  }}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    year === y
+                      ? 'bg-[var(--ph-primary)] text-white'
+                      : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                  }`}
+                >
+                  {yearLabel(y)}
+                </button>
+              ))}
+            </div>
+
+            {/* Semester filter */}
+            {!selectedSlug ? (
+              <div className="inline-flex rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-0.5">
+                {(['all', 'S1', 'S2'] as const).map((sem) => (
+                  <button
+                    key={sem}
+                    type="button"
+                    onClick={() => setSemesterFilter(sem)}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                      semesterFilter === sem
+                        ? 'bg-[var(--ph-surface)] text-[var(--ph-text)] shadow-xs border border-[var(--ph-border)]'
+                        : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                    }`}
+                  >
+                    {sem === 'all' ? 'Tous' : sem}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Search with Ctrl+K */}
+          <div className="relative w-full lg:w-80">
+            <Search className="h-4 w-4 text-[var(--ph-text-subtle)] absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Rechercher un module ou cours…"
+              className="ps-9 pe-14"
+            />
+            <span className="hidden sm:inline-flex items-center absolute end-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[var(--ph-text-subtle)] border border-[var(--ph-border)] rounded px-1.5 py-0.5 pointer-events-none">
+              Ctrl+K
+            </span>
+
+            {searchFocused && searchHits.length > 0 ? (
+              <div className="absolute inset-x-0 mt-1.5 z-30 rounded-xl border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] shadow-xl p-1.5 max-h-64 overflow-y-auto space-y-0.5">
+                {searchHits.map((hit) => (
+                  <button
+                    key={hit.id}
+                    type="button"
+                    onMouseDown={() => {
+                      setSelectedSlug(hit.moduleSlug);
+                      setDetailTab(
+                        hit.type === 'exam'
+                          ? 'exam'
+                          : hit.type === 'td' || hit.type === 'tp'
+                            ? 'tdtp'
+                            : 'cours'
+                      );
+                      setSearchQuery('');
+                    }}
+                    className="w-full text-start rounded-lg px-2.5 py-2 hover:bg-[var(--ph-surface)] transition-colors cursor-pointer"
+                  >
+                    <p className="text-xs font-medium text-[var(--ph-text)] truncate">
+                      {hit.title}
+                    </p>
+                    <p className="text-[11px] text-[var(--ph-text-muted)]">
+                      {hit.moduleName} · {hit.type.toUpperCase()} · {hit.fileFormat.toUpperCase()}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {errorMsg ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--ph-danger)] bg-[var(--ph-danger-soft)] px-4 py-3 text-sm text-[var(--ph-danger)]"
+        >
+          {errorMsg}
+        </div>
+      ) : null}
+
+      {/* Module Detail View */}
+      {selectedSlug ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setSelectedSlug(null);
+                setQResourceId(null);
+              }}
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span>Tous les modules ({yearLabel(year)} année)</span>
+            </Button>
+          </div>
+
+          {loadingDetail ? (
+            <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-10 text-center text-sm text-[var(--ph-text-muted)]">
+              Chargement du module…
+            </div>
+          ) : detail ? (
+            <>
+              <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-semibold px-2 py-0.5 rounded bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                      {detail.module.semester}
+                    </span>
+                    {detail.module.coefficient !== null ? (
+                      <span className="text-xs text-[var(--ph-text-muted)]">
+                        coef. {detail.module.coefficient}
+                      </span>
+                    ) : null}
+                    {detail.module.hoursCours !== null ? (
+                      <span className="text-xs text-[var(--ph-text-muted)]">
+                        · {detail.module.hoursCours}h cours
+                      </span>
+                    ) : null}
+                    {detail.module.hoursTd !== null ? (
+                      <span className="text-xs text-[var(--ph-text-muted)]">
+                        · {detail.module.hoursTd}h TD
+                      </span>
+                    ) : null}
+                  </div>
+                  <h2 className="text-xl font-bold text-[var(--ph-text)]">
+                    {locale === 'ar' ? detail.module.nameAr : detail.module.name}
+                  </h2>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="text-end">
+                    <p className="text-xs text-[var(--ph-text-muted)]">Progression</p>
+                    <p className="text-sm font-bold text-[var(--ph-text)]">
+                      {detail.stats.completedCount} / {detail.stats.totalPublishedResources}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      onOpenPracticeTarget({
+                        studyYear: detail.module.yearLevel,
+                        moduleId: detail.module.id,
+                        chapterId: null,
+                        filter: 'all',
+                      })
+                    }
+                  >
+                    <BookOpen className="h-3.5 w-3.5" />
+                    <span>Pratiquer</span>
+                  </Button>
+                </div>
+              </div>
+
+              <Tabs
+                value={detailTab}
+                onValueChange={(v) => {
+                  setDetailTab(v as 'cours' | 'tdtp' | 'exam' | 'errors');
+                  if (v !== 'errors') setQResourceId(null);
+                }}
+              >
+                <TabsList className="w-full justify-start overflow-x-auto">
+                  <TabsTrigger value="cours">
+                    Cours ({detail.resources.cours.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="tdtp">
+                    TD / TP ({detail.resources.td.length + detail.resources.tp.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="exam">
+                    Examens / Annales ({detail.resources.exam.length})
+                  </TabsTrigger>
+                  <TabsTrigger value="errors">Erreurs &amp; Favoris</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="cours" className="space-y-3 mt-4">
+                  {detail.resources.cours.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                      Aucun cours publié pour ce module pour le moment.
+                    </div>
+                  ) : (
+                    detail.resources.cours.map(renderResourceCard)
+                  )}
+                </TabsContent>
+
+                <TabsContent value="tdtp" className="space-y-5 mt-4">
+                  {detail.resources.td.length === 0 && detail.resources.tp.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                      Aucun TD ou TP publié pour ce module.
+                    </div>
+                  ) : (
+                    <>
+                      {detail.resources.td.length > 0 ? (
+                        <section className="space-y-2.5">
+                          <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
+                            Travaux dirigés (TD)
+                          </h3>
+                          {detail.resources.td.map(renderResourceCard)}
+                        </section>
+                      ) : null}
+                      {detail.resources.tp.length > 0 ? (
+                        <section className="space-y-2.5">
+                          <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
+                            Travaux pratiques (TP)
+                          </h3>
+                          {detail.resources.tp.map(renderResourceCard)}
+                        </section>
+                      ) : null}
+                    </>
+                  )}
+                </TabsContent>
+
+                <TabsContent value="exam" className="space-y-5 mt-4">
+                  {examsByYear.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                      Aucun examen ou annale publié pour ce module.
+                    </div>
+                  ) : (
+                    examsByYear.map(([yr, items]) => (
+                      <section key={String(yr)} className="space-y-2.5">
+                        <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
+                          {yr === 'other' ? 'Annales diverses' : `Session ${yr}`}
+                        </h3>
+                        {items.map(renderResourceCard)}
+                      </section>
+                    ))
+                  )}
+                </TabsContent>
+
+                <TabsContent value="errors" className="space-y-4 mt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQResourceId(null);
+                          setQMode('errors');
+                        }}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                          qMode === 'errors' && !qResourceId
+                            ? 'bg-[var(--ph-primary)] text-white'
+                            : 'text-[var(--ph-text-muted)]'
+                        }`}
+                      >
+                        Mes erreurs
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQResourceId(null);
+                          setQMode('bookmarks');
+                        }}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                          qMode === 'bookmarks' && !qResourceId
+                            ? 'bg-[var(--ph-primary)] text-white'
+                            : 'text-[var(--ph-text-muted)]'
+                        }`}
+                      >
+                        Favoris
+                      </button>
+                      {qResourceId ? (
+                        <button
+                          type="button"
+                          onClick={() => setQMode('all')}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                            qMode === 'all'
+                              ? 'bg-[var(--ph-primary)] text-white'
+                              : 'text-[var(--ph-text-muted)]'
+                          }`}
+                        >
+                          QCM du cours
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {loadingQuestions ? (
+                    <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                      Chargement des questions…
+                    </div>
+                  ) : questions.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                      {qMode === 'errors'
+                        ? 'Aucune erreur enregistrée sur ce module pour le moment.'
+                        : qMode === 'bookmarks'
+                          ? 'Aucun favori enregistré sur ce module.'
+                          : 'Aucune question liée trouvée.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {questions.map((q) => {
+                        const revealed = revealedIds.has(q.id);
+                        return (
+                          <div
+                            key={q.id}
+                            className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-4 space-y-3"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="space-y-1.5 min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] font-semibold text-[var(--ph-text-muted)]">
+                                    {q.questionType}
+                                  </span>
+                                  {q.userState.wrongCount > 0 ? (
+                                    <span className="rounded px-1.5 py-0.5 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)] font-medium">
+                                      {q.userState.wrongCount} erreur{q.userState.wrongCount > 1 ? 's' : ''}
+                                    </span>
+                                  ) : null}
+                                  {!q.hasOfficialCorrige ? (
+                                    <span className="rounded px-1.5 py-0.5 border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                                      Sans corrigé officiel (IA)
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="text-sm font-medium text-[var(--ph-text)]">
+                                  <RichMathText content={q.stem} />
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleBookmark(q.id)}
+                                className={`p-2 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                                  q.userState.isBookmarked
+                                    ? 'border-[var(--ph-primary)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]'
+                                    : 'border-[var(--ph-border)] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                                }`}
+                                title={q.userState.isBookmarked ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                              >
+                                <Bookmark
+                                  className={`h-4 w-4 ${q.userState.isBookmarked ? 'fill-current' : ''}`}
+                                />
+                              </button>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              {q.options.map((opt) => (
+                                <div
+                                  key={opt.label}
+                                  className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                                    revealed && opt.isCorrect
+                                      ? 'border-[var(--ph-success)]/50 bg-[var(--ph-success)]/10 text-[var(--ph-text)]'
+                                      : 'border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]'
+                                  }`}
+                                >
+                                  <span className="font-semibold shrink-0">{opt.label}.</span>
+                                  <div className="flex-1 min-w-0">
+                                    <RichMathText content={opt.optionText} />
+                                  </div>
+                                  {revealed ? (
+                                    opt.isCorrect ? (
+                                      <CheckCircle2 className="h-4 w-4 text-[var(--ph-success)] shrink-0" />
+                                    ) : (
+                                      <XCircle className="h-4 w-4 text-[var(--ph-text-subtle)] shrink-0" />
+                                    )
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() =>
+                                  setRevealedIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(q.id)) next.delete(q.id);
+                                    else next.add(q.id);
+                                    return next;
+                                  })
+                                }
+                              >
+                                {revealed ? 'Masquer la correction' : 'Voir la correction'}
+                              </Button>
+                            </div>
+
+                            {revealed && q.explanation ? (
+                              <div className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 text-xs text-[var(--ph-text-muted)]">
+                                <RichMathText content={q.explanation} />
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </TabsContent>
+              </Tabs>
+            </>
+          ) : null}
+        </div>
+      ) : (
+        /* Modules Grid */
+        <div>
+          {loadingModules ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {[1, 2, 3, 4, 5, 6].map((i) => (
+                <div
+                  key={i}
+                  className="h-44 rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : filteredModules.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--ph-border)] bg-[var(--ph-surface)] p-10 text-center space-y-2">
+              <FolderOpen className="h-8 w-8 mx-auto text-[var(--ph-text-subtle)]" />
+              <p className="text-sm font-medium text-[var(--ph-text)]">
+                Aucun module trouvé pour cette sélection.
+              </p>
+              <p className="text-xs text-[var(--ph-text-muted)]">
+                Essayez une autre année, un autre semestre ou effacez la recherche.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {filteredModules.map((mod) => {
+                const { stats } = mod;
+                const progressPct =
+                  stats.totalPublishedResources > 0
+                    ? Math.round((stats.completedCount / stats.totalPublishedResources) * 100)
+                    : 0;
+                return (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    onClick={() => {
+                      setDetailTab('cours');
+                      setSelectedSlug(mod.slug);
+                    }}
+                    className="group text-start rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-5 transition-all hover:border-[var(--ph-primary)] hover:bg-[var(--ph-surface-elevated)] flex flex-col justify-between gap-4 cursor-pointer"
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                          {mod.semester}
+                        </span>
+                        {stats.wrongCount > 0 ? (
+                          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]">
+                            <AlertTriangle className="h-3 w-3" />
+                            <span>
+                              {stats.wrongCount} erreur{stats.wrongCount > 1 ? 's' : ''} à revoir
+                            </span>
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div>
+                        <h3 className="text-base font-semibold text-[var(--ph-text)] group-hover:text-[var(--ph-primary-text)] transition-colors line-clamp-2">
+                          {locale === 'ar' ? mod.nameAr : mod.name}
+                        </h3>
+                        <p className="mt-1 text-xs text-[var(--ph-text-muted)]">
+                          {[
+                            mod.coefficient !== null ? `coef. ${mod.coefficient}` : null,
+                            mod.hoursCours !== null ? `${mod.hoursCours}h cours` : null,
+                            mod.hoursTd !== null ? `${mod.hoursTd}h TD` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || mod.code}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ph-text-muted)]">
+                        <span className="inline-flex items-center gap-1">
+                          <FileText className="h-3 w-3" />
+                          {stats.totalCours} cours
+                        </span>
+                        <span>· {stats.totalTd + stats.totalTp} TD/TP</span>
+                        <span>· {stats.totalExam} examens</span>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[var(--ph-text-muted)]">
+                            {stats.completedCount} / {stats.totalPublishedResources} vus
+                          </span>
+                          <span className="font-medium text-[var(--ph-text)]">
+                            {stats.accuracyPct !== null
+                              ? `${stats.accuracyPct}% réussite`
+                              : 'Pas encore tenté'}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[var(--ph-surface-subtle)] overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[var(--ph-primary)] transition-all"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Embedded Drive Preview Modal */}
+      <Dialog
+        open={Boolean(previewResource)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPreviewResource(null);
+          }
+        }}
+      >
+        <DialogContent
+          title={previewResource?.title ?? 'Aperçu du document'}
+          className="max-w-5xl"
+        >
+          {previewResource ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--ph-border)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={previewResource.fileUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--ph-primary-hover)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Ouvrir sur Drive</span>
+                  </a>
+                  {previewResource.downloadUrl ? (
+                    <a
+                      href={previewResource.downloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-elevated)]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Télécharger</span>
+                    </a>
+                  ) : null}
+                </div>
+                <span className="text-[11px] text-[var(--ph-text-subtle)]">
+                  Si l&apos;aperçu ne charge pas sur mobile, ouvrez directement sur Drive.
+                </span>
+              </div>
+
+              {previewResource.previewUrl ? (
+                <iframe
+                  title={previewResource.title}
+                  src={previewResource.previewUrl}
+                  className="w-full h-[68vh] rounded-lg border border-[var(--ph-border)] bg-white"
+                  sandbox="allow-scripts allow-same-origin allow-popups"
+                  allow="autoplay"
+                />
+              ) : (
+                <div className="rounded-lg border border-[var(--ph-border)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                  Aucun aperçu intégré disponible pour ce lien. Utilisez &laquo; Ouvrir sur Drive &raquo;.
+                </div>
+              )}
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      {/* Admin-only Quick Add / Edit Drawer */}
+      {isAdmin ? (
+        <RevisionAdminDrawer
+          open={adminOpen}
+          onOpenChange={setAdminOpen}
+          modules={modules}
+          activeYear={year}
+          selectedModuleId={detail?.module.id ?? null}
+          editingResource={editingResource}
+          existingResources={allModuleResources}
+          onSaved={async () => {
+            await loadModules(year);
+            if (selectedSlug) {
+              await loadModuleDetail(selectedSlug);
+            }
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}

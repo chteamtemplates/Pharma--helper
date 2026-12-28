@@ -44362,6 +44362,49 @@ var revisionQuestionsQuerySchema = z24.object({
   mode: revisionQuestionModeSchema.default("all"),
   limit: z24.coerce.number().int().min(1).max(200).default(50)
 });
+function slugifyModuleName(raw) {
+  const normalized = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  return normalized.length >= 2 ? normalized : "module";
+}
+async function backfillMissingModuleSlugs(conn) {
+  const allModulesForSlug = await conn.queryAll(
+    'SELECT "id", "slug", "title_fr", "official_name", "code" FROM "modules" ORDER BY "sort_order" ASC, "id" ASC'
+  );
+  const usedSlugs = /* @__PURE__ */ new Set();
+  const missingSlugRows = [];
+  for (const row of allModulesForSlug) {
+    const existingSlug = row.slug?.trim().toLowerCase();
+    if (existingSlug) {
+      usedSlugs.add(existingSlug);
+    } else {
+      missingSlugRows.push(row);
+    }
+  }
+  let updated = 0;
+  for (const row of missingSlugRows) {
+    const base = slugifyModuleName(row.title_fr || row.official_name || row.code || row.id);
+    let candidate = base;
+    let suffix = 2;
+    while (usedSlugs.has(candidate)) {
+      candidate = `${base.slice(0, 56)}-${suffix}`;
+      suffix += 1;
+    }
+    try {
+      await conn.execute(
+        `UPDATE "modules" SET "slug" = ? WHERE "id" = ? AND ("slug" IS NULL OR trim("slug") = '')`,
+        [candidate, row.id]
+      );
+      usedSlugs.add(candidate);
+      updated += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (!/unique constraint/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  return updated;
+}
 var schemaReadyByConn2 = /* @__PURE__ */ new WeakMap();
 function ensureRevisionHubSchema(conn) {
   const existing = schemaReadyByConn2.get(conn);
@@ -44388,6 +44431,7 @@ function ensureRevisionHubSchema(conn) {
     await conn.execute(
       'CREATE UNIQUE INDEX IF NOT EXISTS "uq_modules_slug" ON "modules" ("slug") WHERE "slug" IS NOT NULL'
     );
+    await backfillMissingModuleSlugs(conn);
     await conn.execute(`
       CREATE TABLE IF NOT EXISTS "revision_resources" (
         "id" text PRIMARY KEY NOT NULL,
@@ -44487,9 +44531,10 @@ function semesterToColumns(sem) {
   return { semester: 1, semesterStatus: "s1" };
 }
 function formatModuleDto(row) {
+  const fallbackSlug = row.slug?.trim() || slugifyModuleName(row.titleFr || row.officialName || row.code || row.id) || row.id;
   return {
     id: row.id,
-    slug: row.slug ?? row.code.toLowerCase(),
+    slug: fallbackSlug,
     code: row.code,
     name: row.titleFr || row.officialName || row.code,
     nameAr: row.titleAr || row.titleFr || row.code,
@@ -44626,8 +44671,10 @@ var RevisionHubService = class {
   async getModuleDetailBySlug(userId, slugOrCode, includeUnpublished = false) {
     await ensureRevisionHubSchema(this.conn);
     const normalized = slugOrCode.trim();
+    const lowered = normalized.toLowerCase();
     const mod = await this.conn.db.select().from(modules).where(
       or6(
+        eq27(modules.slug, lowered),
         eq27(modules.slug, normalized),
         eq27(modules.code, normalized.toUpperCase()),
         eq27(modules.code, normalized),
@@ -44717,6 +44764,49 @@ var RevisionHubService = class {
         totalPublishedResources: resourceRows.filter((r) => r.isPublished).length,
         completedCount
       }
+    };
+  }
+  async searchResources(query, yearLevel, includeUnpublished = false) {
+    await ensureRevisionHubSchema(this.conn);
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      return { results: [] };
+    }
+    const pattern = `%${trimmed.replace(/[%_]/g, "")}%`;
+    const conditions = [
+      eq27(modules.isActive, true),
+      sql10`lower(${revisionResources.title}) like lower(${pattern})`
+    ];
+    if (yearLevel !== void 0) {
+      conditions.push(eq27(modules.studyYear, yearLevel));
+    }
+    if (!includeUnpublished) {
+      conditions.push(eq27(revisionResources.isPublished, true));
+    }
+    const rows = await this.conn.db.select({
+      id: revisionResources.id,
+      title: revisionResources.title,
+      type: revisionResources.type,
+      fileFormat: revisionResources.fileFormat,
+      examYear: revisionResources.examYear,
+      moduleId: modules.id,
+      moduleSlug: modules.slug,
+      moduleCode: modules.code,
+      moduleName: modules.titleFr,
+      yearLevel: modules.studyYear
+    }).from(revisionResources).innerJoin(modules, eq27(revisionResources.moduleId, modules.id)).where(and18(...conditions)).orderBy(asc12(revisionResources.chapterOrder), asc12(revisionResources.title)).limit(12).all();
+    return {
+      results: rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        fileFormat: r.fileFormat,
+        examYear: r.examYear ?? null,
+        moduleId: r.moduleId,
+        moduleSlug: r.moduleSlug?.trim() || slugifyModuleName(r.moduleName || r.moduleCode || r.moduleId),
+        moduleName: r.moduleName || r.moduleCode,
+        yearLevel: r.yearLevel
+      }))
     };
   }
   async upsertProgress(userId, input) {
@@ -45112,6 +45202,23 @@ function createRevisionHubRouter(conn) {
         res.json(result);
       } catch (err) {
         handleError(res, err, "list-modules");
+      }
+    })
+  );
+  router.get(
+    "/revision/search",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const q = typeof req.query.q === "string" ? req.query.q : "";
+      const rawYear = req.query.year;
+      const yearParsed = rawYear !== void 0 ? yearQuerySchema.safeParse(rawYear) : null;
+      const yearLevel = yearParsed?.success ? yearParsed.data : void 0;
+      try {
+        const includeUnpublished = req.currentUser.role === "admin";
+        const result = await service.searchResources(q, yearLevel, includeUnpublished);
+        res.json(result);
+      } catch (err) {
+        handleError(res, err, "search-resources");
       }
     })
   );

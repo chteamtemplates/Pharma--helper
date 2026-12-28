@@ -8,6 +8,7 @@ import { CurriculumBrowser } from './components/CurriculumBrowser';
 import { PracticeWorkspace } from './components/PracticeWorkspace';
 import { ExamSimulatorWorkspace } from './components/ExamSimulatorWorkspace';
 import { RevisionWorkspace } from './components/RevisionWorkspace';
+import { RevisionHub } from './components/RevisionHub';
 import { StudyStudioWorkspace } from './components/StudyStudioWorkspace';
 import { AnalyticsWorkspace } from './components/AnalyticsWorkspace';
 import { ProfileSettings } from './components/ProfileSettings';
@@ -77,11 +78,15 @@ function PharmaHelperRoot() {
     tab: 'drive' | 'curriculum';
     nonce: number;
   } | null>(null);
+  const [showClassicRevisionSrs, setShowClassicRevisionSrs] = useState(false);
 
   const navigate = useCallback(
     (nextRoute: AppRoute, opts?: { libraryTab?: 'drive' | 'curriculum' }) => {
       if (nextRoute === 'library' && opts?.libraryTab) {
         setLibraryTabRequest({ tab: opts.libraryTab, nonce: Date.now() });
+      }
+      if (nextRoute !== 'revise') {
+        setShowClassicRevisionSrs(false);
       }
       setActiveRoute(nextRoute);
       if (typeof window !== 'undefined') {
@@ -365,11 +370,31 @@ function PharmaHelperRoot() {
       ) : null}
 
       {activeRoute === 'revise' ? (
-        <RevisionWorkspace
-          defaultYear={user.studyYear}
-          modules={modules}
-          onNavigate={navigate}
-        />
+        showClassicRevisionSrs ? (
+          <div className="space-y-4">
+            <button
+              type="button"
+              onClick={() => setShowClassicRevisionSrs(false)}
+              className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-elevated)] cursor-pointer"
+            >
+              <span>← Retour au Hub Révision</span>
+            </button>
+            <RevisionWorkspace
+              defaultYear={user.studyYear}
+              modules={modules}
+              onNavigate={navigate}
+            />
+          </div>
+        ) : (
+          <RevisionHub
+            user={user}
+            defaultYear={user.studyYear}
+            onNavigate={navigate}
+            onOpenPracticeTarget={handlePracticeTargetFromAnalytics}
+            onOpenExamTarget={(target) => handleExamTarget({ ...target, chapterId: null })}
+            onOpenClassicSrs={() => setShowClassicRevisionSrs(true)}
+          />
+        )
       ) : null}
 
       {activeRoute === 'studio' ? <StudyStudioWorkspace /> : null}
