@@ -5,13 +5,13 @@ var __export = (target, all) => {
 };
 
 // server.ts
-import crypto27 from "node:crypto";
+import crypto28 from "node:crypto";
 import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 import express2 from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
-import { z as z24 } from "zod";
+import { z as z26 } from "zod";
 
 // src/server/db/client.ts
 import fs from "node:fs";
@@ -65,6 +65,7 @@ __export(schema_exports, {
   questions: () => questions,
   reports: () => reports,
   reviewLogs: () => reviewLogs,
+  revisionResources: () => revisionResources,
   revisionSessionItems: () => revisionSessionItems,
   revisionSessions: () => revisionSessions,
   sessions: () => sessions,
@@ -75,6 +76,8 @@ __export(schema_exports, {
   tags: () => tags,
   topicMastery: () => topicMastery,
   universities: () => universities,
+  userQuestionState: () => userQuestionState,
+  userResourceProgress: () => userResourceProgress,
   users: () => users,
   workflowJobCheckpoints: () => workflowJobCheckpoints,
   workflowJobs: () => workflowJobs
@@ -82,6 +85,7 @@ __export(schema_exports, {
 import { sql } from "drizzle-orm";
 import {
   integer,
+  primaryKey,
   real,
   sqliteTable,
   text,
@@ -179,6 +183,7 @@ var modules = sqliteTable(
   {
     id: text("id").primaryKey(),
     code: text("code").notNull().unique(),
+    slug: text("slug"),
     officialName: text("official_name").notNull().default(""),
     officialCode: text("official_code"),
     studyYear: integer("study_year").notNull(),
@@ -196,6 +201,8 @@ var modules = sqliteTable(
     descriptionAr: text("description_ar").notNull().default(""),
     coefficient: real("coefficient").notNull().default(1),
     documentedCoefficient: real("documented_coefficient"),
+    hoursCours: integer("hours_cours"),
+    hoursTd: integer("hours_td"),
     sortOrder: integer("sort_order").notNull().default(0),
     sourceReference: text("source_reference").notNull().default(""),
     sourceUrl: text("source_url"),
@@ -401,6 +408,9 @@ var questions = sqliteTable(
     id: text("id").primaryKey(),
     moduleId: text("module_id").notNull().references(() => modules.id, { onDelete: "cascade" }),
     chapterId: text("chapter_id").references(() => chapters.id, { onDelete: "set null" }),
+    resourceId: text("resource_id").references(() => revisionResources.id, {
+      onDelete: "set null"
+    }),
     questionType: text("question_type", { enum: ["QCS", "QCM", "QROC"] }).notNull(),
     scoringMode: text("scoring_mode", { enum: ["strict", "partial"] }).notNull().default("strict"),
     language: text("language", { enum: ["fr", "ar"] }).notNull().default("fr"),
@@ -441,6 +451,7 @@ var questions = sqliteTable(
   (table) => [
     index("idx_questions_module_status").on(table.moduleId, table.status),
     index("idx_questions_chapter_status").on(table.chapterId, table.status),
+    index("idx_questions_resource_id").on(table.resourceId),
     index("idx_questions_status_type").on(table.status, table.questionType),
     index("idx_questions_status_corrige").on(table.status, table.hasOfficialCorrige),
     index("idx_questions_source_page_image").on(table.sourcePageImageId),
@@ -1417,6 +1428,68 @@ var contactMessages = sqliteTable(
     index("idx_contact_messages_email").on(table.email)
   ]
 );
+var revisionResources = sqliteTable(
+  "revision_resources",
+  {
+    id: text("id").primaryKey(),
+    moduleId: text("module_id").notNull().references(() => modules.id, { onDelete: "cascade" }),
+    type: text("type", { enum: ["cours", "td", "tp", "exam", "qcm_bank"] }).notNull(),
+    title: text("title").notNull(),
+    chapterOrder: integer("chapter_order").notNull().default(0),
+    examYear: integer("exam_year"),
+    sessionType: text("session_type", { enum: ["normale", "rattrapage"] }),
+    fileUrl: text("file_url").notNull(),
+    previewUrl: text("preview_url"),
+    downloadUrl: text("download_url"),
+    correctionUrl: text("correction_url"),
+    fileFormat: text("file_format", { enum: ["pdf", "pptx", "docx", "html", "other"] }).notNull().default("pdf"),
+    fileSizeMb: real("file_size_mb"),
+    isScanned: integer("is_scanned", { mode: "boolean" }).notNull().default(false),
+    isExternalShared: integer("is_external_shared", { mode: "boolean" }).notNull().default(false),
+    summaryMd: text("summary_md"),
+    isPublished: integer("is_published", { mode: "boolean" }).notNull().default(true),
+    createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+    updatedAt: text("updated_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+  },
+  (table) => [
+    index("idx_revision_resources_module_type_order").on(
+      table.moduleId,
+      table.type,
+      table.chapterOrder
+    ),
+    index("idx_revision_resources_module_published").on(table.moduleId, table.isPublished)
+  ]
+);
+var userResourceProgress = sqliteTable(
+  "user_resource_progress",
+  {
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    resourceId: text("resource_id").notNull().references(() => revisionResources.id, { onDelete: "cascade" }),
+    status: text("status", { enum: ["todo", "done"] }).notNull().default("todo"),
+    lastOpenedAt: text("last_opened_at"),
+    completedAt: text("completed_at")
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.resourceId] }),
+    index("idx_user_resource_progress_resource").on(table.resourceId)
+  ]
+);
+var userQuestionState = sqliteTable(
+  "user_question_state",
+  {
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    questionId: text("question_id").notNull().references(() => questions.id, { onDelete: "cascade" }),
+    wrongCount: integer("wrong_count").notNull().default(0),
+    correctCount: integer("correct_count").notNull().default(0),
+    isBookmarked: integer("is_bookmarked", { mode: "boolean" }).notNull().default(false),
+    lastAttemptAt: text("last_attempt_at")
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.questionId] }),
+    index("idx_user_question_state_user_wrong").on(table.userId, table.wrongCount),
+    index("idx_user_question_state_user_bookmarked").on(table.userId, table.isBookmarked)
+  ]
+);
 
 // src/server/db/turso-adapter.ts
 import path from "node:path";
@@ -1798,22 +1871,22 @@ var ALTER_ADD_COLUMN_RE = new RegExp(
 function pickIdentifier(match, startIndex) {
   return match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? match[startIndex + 3];
 }
-function splitSqlStatements(sql10) {
+function splitSqlStatements(sql11) {
   const statements = [];
   let start = 0;
   let i = 0;
-  const len = sql10.length;
+  const len = sql11.length;
   while (i < len) {
-    const ch = sql10[i];
-    const next = sql10[i + 1];
+    const ch = sql11[i];
+    const next = sql11[i + 1];
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < len && sql10[i] !== "\n") i += 1;
+      while (i < len && sql11[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < len && !(sql10[i] === "*" && sql10[i + 1] === "/")) i += 1;
+      while (i < len && !(sql11[i] === "*" && sql11[i + 1] === "/")) i += 1;
       i += 2;
       continue;
     }
@@ -1821,8 +1894,8 @@ function splitSqlStatements(sql10) {
       const quote = ch;
       i += 1;
       while (i < len) {
-        if (sql10[i] === quote) {
-          if (sql10[i + 1] === quote) {
+        if (sql11[i] === quote) {
+          if (sql11[i + 1] === quote) {
             i += 2;
             continue;
           }
@@ -1835,18 +1908,18 @@ function splitSqlStatements(sql10) {
     }
     if (ch === "[") {
       i += 1;
-      while (i < len && sql10[i] !== "]") i += 1;
+      while (i < len && sql11[i] !== "]") i += 1;
       i += 1;
       continue;
     }
     if (ch === ";") {
-      statements.push(sql10.slice(start, i + 1));
+      statements.push(sql11.slice(start, i + 1));
       start = i + 1;
     }
     i += 1;
   }
   if (start < len) {
-    statements.push(sql10.slice(start));
+    statements.push(sql11.slice(start));
   }
   return statements;
 }
@@ -1981,7 +2054,7 @@ async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
     const filtered = await conn.runWriteTransaction(async (_txDb, rawTx) => {
       const result = await filterExistingAddColumnStatements(
         sqlContent,
-        (sql10) => rawTx.execute(sql10),
+        (sql11) => rawTx.execute(sql11),
         tableColumnsCache
       );
       if (result.hasStatements && result.sql.trim().length > 0) {
@@ -30948,6 +31021,21 @@ var createGoalSchema = z12.object({
 });
 async function recordQuestionOutcomeTx(tx, params) {
   const { userId, questionId, chapterId, isCorrect, earnedScore, nowIso } = params;
+  await tx.insert(userQuestionState).values({
+    userId,
+    questionId,
+    wrongCount: isCorrect ? 0 : 1,
+    correctCount: isCorrect ? 1 : 0,
+    isBookmarked: false,
+    lastAttemptAt: nowIso
+  }).onConflictDoUpdate({
+    target: [userQuestionState.userId, userQuestionState.questionId],
+    set: {
+      wrongCount: sql4`${userQuestionState.wrongCount} + ${isCorrect ? 0 : 1}`,
+      correctCount: sql4`${userQuestionState.correctCount} + ${isCorrect ? 1 : 0}`,
+      lastAttemptAt: nowIso
+    }
+  }).run();
   const existingMistake = await tx.select().from(mistakeEntries).where(and9(eq14(mistakeEntries.userId, userId), eq14(mistakeEntries.questionId, questionId))).get();
   if (!isCorrect) {
     if (existingMistake) {
@@ -42761,14 +42849,14 @@ function ensurePdfCanvasPolyfills() {
   }
   if (typeof g.DOMPoint === "undefined") {
     g.DOMPoint = class DOMPoint {
-      constructor(x = 0, y = 0, z25 = 0, w = 1) {
+      constructor(x = 0, y = 0, z27 = 0, w = 1) {
         this.x = 0;
         this.y = 0;
         this.z = 0;
         this.w = 1;
         this.x = x;
         this.y = y;
-        this.z = z25;
+        this.z = z27;
         this.w = w;
       }
     };
@@ -44152,6 +44240,1009 @@ function ensureAuthAndContactSchema(conn) {
   return initPromise;
 }
 
+// src/server/routes/revision-hub-routes.ts
+import { Router } from "express";
+import { z as z25 } from "zod";
+
+// src/server/services/revision-hub-service.ts
+import crypto27 from "node:crypto";
+import { and as and18, asc as asc12, desc as desc18, eq as eq27, inArray as inArray20, or as or6, sql as sql10 } from "drizzle-orm";
+import { z as z24 } from "zod";
+
+// src/lib/googleDriveUrl.ts
+var DRIVE_FILE_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
+var GOOGLE_DRIVE_HOSTS = /* @__PURE__ */ new Set([
+  "drive.google.com",
+  "drive.usercontent.google.com"
+]);
+function extractDriveFileIdFromUrl(parsed) {
+  const hostname = parsed.hostname.toLowerCase();
+  if (!GOOGLE_DRIVE_HOSTS.has(hostname)) {
+    return null;
+  }
+  const filePathMatch = parsed.pathname.match(/\/file\/d\/([^/?#]+)/i);
+  if (filePathMatch?.[1]) {
+    const candidate = filePathMatch[1].trim();
+    return DRIVE_FILE_ID_RE.test(candidate) ? candidate : null;
+  }
+  if (/^\/(open|uc|download)\/?$/i.test(parsed.pathname)) {
+    const idParam = parsed.searchParams.get("id")?.trim();
+    if (idParam && DRIVE_FILE_ID_RE.test(idParam)) {
+      return idParam;
+    }
+  }
+  return null;
+}
+function parseGoogleDriveUrl(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new Error("URL is required");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid URL format");
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new Error("Only http:// and https:// URLs are allowed");
+  }
+  const driveFileId = extractDriveFileIdFromUrl(parsed);
+  if (driveFileId) {
+    return {
+      driveFileId,
+      viewUrl: `https://drive.google.com/file/d/${driveFileId}/view`,
+      previewUrl: `https://drive.google.com/file/d/${driveFileId}/preview`,
+      downloadUrl: `https://drive.google.com/uc?export=download&id=${driveFileId}`
+    };
+  }
+  return {
+    driveFileId: null,
+    viewUrl: parsed.toString(),
+    previewUrl: null,
+    downloadUrl: null
+  };
+}
+
+// src/server/services/revision-hub-service.ts
+var RevisionHubError = class extends Error {
+  constructor(message, statusCode = 400, code = "REVISION_HUB_ERROR") {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+};
+var revisionResourceTypeSchema = z24.enum(["cours", "td", "tp", "exam", "qcm_bank"]);
+var revisionSessionTypeSchema = z24.enum(["normale", "rattrapage"]);
+var revisionFileFormatSchema = z24.enum(["pdf", "pptx", "docx", "html", "other"]);
+var revisionSemesterSchema = z24.enum(["S1", "S2", "annual"]);
+var revisionProgressStatusSchema = z24.enum(["todo", "done"]);
+var revisionQuestionModeSchema = z24.enum(["all", "errors", "bookmarks"]);
+var progressUpsertSchema = z24.object({
+  resourceId: z24.string().trim().min(1).max(160),
+  status: revisionProgressStatusSchema
+});
+var adminCreateModuleSchema = z24.object({
+  slug: z24.string().trim().min(2).max(80).regex(/^[a-z0-9-]+$/, "Slug may only contain lowercase letters, numbers, and hyphens"),
+  name: z24.string().trim().min(2).max(160),
+  nameAr: z24.string().trim().max(160).optional(),
+  code: z24.string().trim().min(2).max(40).optional(),
+  yearLevel: z24.coerce.number().int().min(1).max(6),
+  semester: revisionSemesterSchema.default("S1"),
+  coefficient: z24.coerce.number().min(0).max(50).nullable().optional(),
+  hoursCours: z24.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  hoursTd: z24.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  sortOrder: z24.coerce.number().int().min(0).max(1e4).default(0)
+});
+var adminUpdateModuleSchema = adminCreateModuleSchema.partial().refine(
+  (data) => Object.keys(data).length > 0,
+  "At least one field must be provided"
+);
+var adminCreateResourceSchema = z24.object({
+  moduleId: z24.string().trim().min(1).max(160),
+  type: revisionResourceTypeSchema,
+  title: z24.string().trim().min(2).max(240),
+  chapterOrder: z24.coerce.number().int().min(0).max(1e4).default(0),
+  examYear: z24.coerce.number().int().min(1980).max(2100).nullable().optional(),
+  sessionType: revisionSessionTypeSchema.nullable().optional(),
+  fileUrl: z24.string().trim().min(1).max(2048),
+  correctionUrl: z24.string().trim().max(2048).nullable().optional().or(z24.literal("")),
+  fileFormat: revisionFileFormatSchema.default("pdf"),
+  fileSizeMb: z24.coerce.number().min(0).max(5e3).nullable().optional(),
+  isScanned: z24.boolean().default(false),
+  isExternalShared: z24.boolean().default(false),
+  summaryMd: z24.string().max(1e5).nullable().optional(),
+  isPublished: z24.boolean().default(true)
+});
+var adminUpdateResourceSchema = adminCreateResourceSchema.omit({ moduleId: true }).partial().extend({ moduleId: z24.string().trim().min(1).max(160).optional() }).refine((data) => Object.keys(data).length > 0, "At least one field must be provided");
+var revisionQuestionsQuerySchema = z24.object({
+  moduleId: z24.string().trim().min(1).max(160).optional(),
+  resourceId: z24.string().trim().min(1).max(160).optional(),
+  mode: revisionQuestionModeSchema.default("all"),
+  limit: z24.coerce.number().int().min(1).max(200).default(50)
+});
+var schemaReadyByConn2 = /* @__PURE__ */ new WeakMap();
+function ensureRevisionHubSchema(conn) {
+  const existing = schemaReadyByConn2.get(conn);
+  if (existing) {
+    return existing;
+  }
+  const initPromise = (async () => {
+    const moduleCols = await conn.queryAll('PRAGMA table_info("modules")');
+    const existingModuleColNames = new Set(moduleCols.map((c) => String(c.name ?? "").toLowerCase()));
+    for (const [colName, ddl] of [
+      ["slug", 'ALTER TABLE "modules" ADD COLUMN "slug" text'],
+      ["hours_cours", 'ALTER TABLE "modules" ADD COLUMN "hours_cours" integer'],
+      ["hours_td", 'ALTER TABLE "modules" ADD COLUMN "hours_td" integer']
+    ]) {
+      if (!existingModuleColNames.has(colName)) {
+        try {
+          await conn.execute(ddl);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          if (!/duplicate column name/i.test(msg)) throw err;
+        }
+      }
+    }
+    await conn.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "uq_modules_slug" ON "modules" ("slug") WHERE "slug" IS NOT NULL'
+    );
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "revision_resources" (
+        "id" text PRIMARY KEY NOT NULL,
+        "module_id" text NOT NULL,
+        "type" text NOT NULL CHECK ("type" IN ('cours', 'td', 'tp', 'exam', 'qcm_bank')),
+        "title" text NOT NULL,
+        "chapter_order" integer NOT NULL DEFAULT 0,
+        "exam_year" integer,
+        "session_type" text CHECK ("session_type" IS NULL OR "session_type" IN ('normale', 'rattrapage')),
+        "file_url" text NOT NULL,
+        "preview_url" text,
+        "download_url" text,
+        "correction_url" text,
+        "file_format" text NOT NULL DEFAULT 'pdf' CHECK ("file_format" IN ('pdf', 'pptx', 'docx', 'html', 'other')),
+        "file_size_mb" real,
+        "is_scanned" integer NOT NULL DEFAULT 0,
+        "is_external_shared" integer NOT NULL DEFAULT 0,
+        "summary_md" text,
+        "is_published" integer NOT NULL DEFAULT 1,
+        "created_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        FOREIGN KEY ("module_id") REFERENCES "modules"("id") ON UPDATE no action ON DELETE cascade
+      )
+    `);
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_revision_resources_module_type_order" ON "revision_resources" ("module_id", "type", "chapter_order")'
+    );
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_revision_resources_module_published" ON "revision_resources" ("module_id", "is_published")'
+    );
+    const questionCols = await conn.queryAll('PRAGMA table_info("questions")');
+    const hasResourceId = questionCols.some(
+      (c) => String(c.name ?? "").toLowerCase() === "resource_id"
+    );
+    if (!hasResourceId) {
+      try {
+        await conn.execute(
+          'ALTER TABLE "questions" ADD COLUMN "resource_id" text REFERENCES "revision_resources"("id") ON DELETE set null'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (!/duplicate column name/i.test(msg)) throw err;
+      }
+    }
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_questions_resource_id" ON "questions" ("resource_id")'
+    );
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "user_resource_progress" (
+        "user_id" text NOT NULL,
+        "resource_id" text NOT NULL,
+        "status" text NOT NULL DEFAULT 'todo' CHECK ("status" IN ('todo', 'done')),
+        "last_opened_at" text,
+        "completed_at" text,
+        PRIMARY KEY ("user_id", "resource_id"),
+        FOREIGN KEY ("user_id") REFERENCES "users"("id") ON UPDATE no action ON DELETE cascade,
+        FOREIGN KEY ("resource_id") REFERENCES "revision_resources"("id") ON UPDATE no action ON DELETE cascade
+      )
+    `);
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_user_resource_progress_resource" ON "user_resource_progress" ("resource_id")'
+    );
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "user_question_state" (
+        "user_id" text NOT NULL,
+        "question_id" text NOT NULL,
+        "wrong_count" integer NOT NULL DEFAULT 0,
+        "correct_count" integer NOT NULL DEFAULT 0,
+        "is_bookmarked" integer NOT NULL DEFAULT 0,
+        "last_attempt_at" text,
+        PRIMARY KEY ("user_id", "question_id"),
+        FOREIGN KEY ("user_id") REFERENCES "users"("id") ON UPDATE no action ON DELETE cascade,
+        FOREIGN KEY ("question_id") REFERENCES "questions"("id") ON UPDATE no action ON DELETE cascade
+      )
+    `);
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_user_question_state_user_wrong" ON "user_question_state" ("user_id", "wrong_count")'
+    );
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_user_question_state_user_bookmarked" ON "user_question_state" ("user_id", "is_bookmarked")'
+    );
+  })().catch((err) => {
+    schemaReadyByConn2.delete(conn);
+    throw err;
+  });
+  schemaReadyByConn2.set(conn, initPromise);
+  return initPromise;
+}
+function mapSemesterStatus(row) {
+  if (row.semesterStatus === "annual") return "annual";
+  if (row.semesterStatus === "s2" || row.semester === 2) return "S2";
+  return "S1";
+}
+function semesterToColumns(sem) {
+  if (sem === "annual") return { semester: 1, semesterStatus: "annual" };
+  if (sem === "S2") return { semester: 2, semesterStatus: "s2" };
+  return { semester: 1, semesterStatus: "s1" };
+}
+function formatModuleDto(row) {
+  return {
+    id: row.id,
+    slug: row.slug ?? row.code.toLowerCase(),
+    code: row.code,
+    name: row.titleFr || row.officialName || row.code,
+    nameAr: row.titleAr || row.titleFr || row.code,
+    yearLevel: row.studyYear,
+    semester: mapSemesterStatus(row),
+    coefficient: row.coefficient ?? null,
+    hoursCours: row.hoursCours ?? null,
+    hoursTd: row.hoursTd ?? null,
+    sortOrder: row.sortOrder,
+    createdAt: row.createdAt
+  };
+}
+function safeParseDrive(url, fieldName) {
+  try {
+    return parseGoogleDriveUrl(url);
+  } catch (err) {
+    throw new RevisionHubError(
+      `Invalid ${fieldName}: ${err instanceof Error ? err.message : "invalid URL"}`,
+      400,
+      "INVALID_URL"
+    );
+  }
+}
+var RevisionHubService = class {
+  constructor(conn) {
+    this.conn = conn;
+  }
+  async listModulesWithStats(userId, yearLevel) {
+    await ensureRevisionHubSchema(this.conn);
+    const moduleRows = await this.conn.db.select().from(modules).where(and18(eq27(modules.studyYear, yearLevel), eq27(modules.isActive, true))).orderBy(asc12(modules.sortOrder), asc12(modules.titleFr)).all();
+    if (moduleRows.length === 0) {
+      return { year: yearLevel, modules: [] };
+    }
+    const moduleIds = moduleRows.map((m) => m.id);
+    const resourceCounts = await this.conn.db.select({
+      moduleId: revisionResources.moduleId,
+      type: revisionResources.type,
+      count: sql10`count(*)`
+    }).from(revisionResources).where(
+      and18(inArray20(revisionResources.moduleId, moduleIds), eq27(revisionResources.isPublished, true))
+    ).groupBy(revisionResources.moduleId, revisionResources.type).all();
+    const completedCounts = await this.conn.db.select({
+      moduleId: revisionResources.moduleId,
+      count: sql10`count(*)`
+    }).from(userResourceProgress).innerJoin(revisionResources, eq27(userResourceProgress.resourceId, revisionResources.id)).where(
+      and18(
+        eq27(userResourceProgress.userId, userId),
+        eq27(userResourceProgress.status, "done"),
+        eq27(revisionResources.isPublished, true),
+        inArray20(revisionResources.moduleId, moduleIds)
+      )
+    ).groupBy(revisionResources.moduleId).all();
+    const questionCounts = await this.conn.db.select({
+      moduleId: questions.moduleId,
+      count: sql10`count(*)`
+    }).from(questions).where(and18(inArray20(questions.moduleId, moduleIds), eq27(questions.status, "published"))).groupBy(questions.moduleId).all();
+    const userQuestionAgg = await this.conn.db.select({
+      moduleId: questions.moduleId,
+      totalCorrect: sql10`coalesce(sum(${userQuestionState.correctCount}), 0)`,
+      totalWrong: sql10`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
+      wrongQuestionsCount: sql10`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
+      bookmarkedCount: sql10`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
+    }).from(userQuestionState).innerJoin(questions, eq27(userQuestionState.questionId, questions.id)).where(
+      and18(eq27(userQuestionState.userId, userId), inArray20(questions.moduleId, moduleIds))
+    ).groupBy(questions.moduleId).all();
+    const resourceCountMap = /* @__PURE__ */ new Map();
+    for (const row of resourceCounts) {
+      const entry = resourceCountMap.get(row.moduleId) ?? {
+        cours: 0,
+        td: 0,
+        tp: 0,
+        exam: 0,
+        qcm_bank: 0
+      };
+      entry[row.type] = Number(row.count);
+      resourceCountMap.set(row.moduleId, entry);
+    }
+    const completedMap = /* @__PURE__ */ new Map();
+    for (const row of completedCounts) {
+      completedMap.set(row.moduleId, Number(row.count));
+    }
+    const questionCountMap = /* @__PURE__ */ new Map();
+    for (const row of questionCounts) {
+      questionCountMap.set(row.moduleId, Number(row.count));
+    }
+    const userStateMap = /* @__PURE__ */ new Map();
+    for (const row of userQuestionAgg) {
+      userStateMap.set(row.moduleId, {
+        totalCorrect: Number(row.totalCorrect ?? 0),
+        totalWrong: Number(row.totalWrong ?? 0),
+        wrongQuestionsCount: Number(row.wrongQuestionsCount ?? 0),
+        bookmarkedCount: Number(row.bookmarkedCount ?? 0)
+      });
+    }
+    return {
+      year: yearLevel,
+      modules: moduleRows.map((m) => {
+        const rc = resourceCountMap.get(m.id) ?? {
+          cours: 0,
+          td: 0,
+          tp: 0,
+          exam: 0,
+          qcm_bank: 0
+        };
+        const totalPublishedResources = rc.cours + rc.td + rc.tp + rc.exam + rc.qcm_bank;
+        const completedCount = completedMap.get(m.id) ?? 0;
+        const qs = userStateMap.get(m.id) ?? {
+          totalCorrect: 0,
+          totalWrong: 0,
+          wrongQuestionsCount: 0,
+          bookmarkedCount: 0
+        };
+        const totalAttempts = qs.totalCorrect + qs.totalWrong;
+        const accuracyPct = totalAttempts > 0 ? Math.round(qs.totalCorrect / totalAttempts * 100) : null;
+        return {
+          ...formatModuleDto(m),
+          stats: {
+            totalCours: rc.cours,
+            totalTd: rc.td,
+            totalTp: rc.tp,
+            totalExam: rc.exam,
+            totalQcmBank: rc.qcm_bank,
+            totalPublishedResources,
+            completedCount,
+            totalQuestions: questionCountMap.get(m.id) ?? 0,
+            accuracyPct,
+            wrongCount: qs.wrongQuestionsCount,
+            bookmarkedCount: qs.bookmarkedCount
+          }
+        };
+      })
+    };
+  }
+  async getModuleDetailBySlug(userId, slugOrCode, includeUnpublished = false) {
+    await ensureRevisionHubSchema(this.conn);
+    const normalized = slugOrCode.trim();
+    const mod = await this.conn.db.select().from(modules).where(
+      or6(
+        eq27(modules.slug, normalized),
+        eq27(modules.code, normalized.toUpperCase()),
+        eq27(modules.code, normalized),
+        eq27(modules.id, normalized)
+      )
+    ).get();
+    if (!mod) {
+      throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
+    }
+    const resourceFilter = includeUnpublished ? eq27(revisionResources.moduleId, mod.id) : and18(eq27(revisionResources.moduleId, mod.id), eq27(revisionResources.isPublished, true));
+    const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc12(revisionResources.chapterOrder), desc18(revisionResources.examYear), asc12(revisionResources.title)).all();
+    const resourceIds = resourceRows.map((r) => r.id);
+    const progressMap = /* @__PURE__ */ new Map();
+    const linkedQuestionCountMap = /* @__PURE__ */ new Map();
+    if (resourceIds.length > 0) {
+      const progressRows = await this.conn.db.select().from(userResourceProgress).where(
+        and18(
+          eq27(userResourceProgress.userId, userId),
+          inArray20(userResourceProgress.resourceId, resourceIds)
+        )
+      ).all();
+      for (const row of progressRows) {
+        progressMap.set(row.resourceId, {
+          status: row.status === "done" ? "done" : "todo",
+          lastOpenedAt: row.lastOpenedAt ?? null,
+          completedAt: row.completedAt ?? null
+        });
+      }
+      const qCounts = await this.conn.db.select({
+        resourceId: questions.resourceId,
+        count: sql10`count(*)`
+      }).from(questions).where(
+        and18(
+          inArray20(questions.resourceId, resourceIds),
+          eq27(questions.status, "published")
+        )
+      ).groupBy(questions.resourceId).all();
+      for (const row of qCounts) {
+        if (row.resourceId) {
+          linkedQuestionCountMap.set(row.resourceId, Number(row.count));
+        }
+      }
+    }
+    const grouped = {
+      cours: [],
+      td: [],
+      tp: [],
+      exam: [],
+      qcm_bank: []
+    };
+    let completedCount = 0;
+    for (const r of resourceRows) {
+      const prog = progressMap.get(r.id) ?? {
+        status: "todo",
+        lastOpenedAt: null,
+        completedAt: null
+      };
+      if (prog.status === "done") completedCount += 1;
+      grouped[r.type].push({
+        id: r.id,
+        moduleId: r.moduleId,
+        type: r.type,
+        title: r.title,
+        chapterOrder: r.chapterOrder,
+        examYear: r.examYear ?? null,
+        sessionType: r.sessionType ?? null,
+        fileUrl: r.fileUrl,
+        previewUrl: r.previewUrl ?? null,
+        downloadUrl: r.downloadUrl ?? null,
+        correctionUrl: r.correctionUrl ?? null,
+        fileFormat: r.fileFormat,
+        fileSizeMb: r.fileSizeMb ?? null,
+        isScanned: Boolean(r.isScanned),
+        isExternalShared: Boolean(r.isExternalShared),
+        summaryMd: r.summaryMd ?? null,
+        isPublished: Boolean(r.isPublished),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        progress: prog,
+        linkedQuestionCount: linkedQuestionCountMap.get(r.id) ?? 0
+      });
+    }
+    return {
+      module: formatModuleDto(mod),
+      resources: grouped,
+      stats: {
+        totalPublishedResources: resourceRows.filter((r) => r.isPublished).length,
+        completedCount
+      }
+    };
+  }
+  async upsertProgress(userId, input) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = progressUpsertSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid progress payload",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq27(revisionResources.id, parsed.data.resourceId)).get();
+    if (!resource) {
+      throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const completedAt = parsed.data.status === "done" ? nowIso : null;
+    await this.conn.db.insert(userResourceProgress).values({
+      userId,
+      resourceId: parsed.data.resourceId,
+      status: parsed.data.status,
+      lastOpenedAt: nowIso,
+      completedAt
+    }).onConflictDoUpdate({
+      target: [userResourceProgress.userId, userResourceProgress.resourceId],
+      set: {
+        status: parsed.data.status,
+        lastOpenedAt: nowIso,
+        completedAt
+      }
+    }).run();
+    return {
+      resourceId: parsed.data.resourceId,
+      status: parsed.data.status,
+      lastOpenedAt: nowIso,
+      completedAt
+    };
+  }
+  async listQuestions(userId, rawQuery) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = revisionQuestionsQuerySchema.safeParse(rawQuery);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid query parameters",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const { moduleId, resourceId, mode, limit } = parsed.data;
+    const baseConditions = [eq27(questions.status, "published")];
+    if (moduleId) baseConditions.push(eq27(questions.moduleId, moduleId));
+    if (resourceId) baseConditions.push(eq27(questions.resourceId, resourceId));
+    let rows;
+    if (mode === "errors") {
+      rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
+        userQuestionState,
+        and18(
+          eq27(userQuestionState.questionId, questions.id),
+          eq27(userQuestionState.userId, userId)
+        )
+      ).where(and18(...baseConditions, sql10`${userQuestionState.wrongCount} > 0`)).orderBy(desc18(userQuestionState.wrongCount), desc18(userQuestionState.lastAttemptAt)).limit(limit).all();
+    } else if (mode === "bookmarks") {
+      rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
+        userQuestionState,
+        and18(
+          eq27(userQuestionState.questionId, questions.id),
+          eq27(userQuestionState.userId, userId)
+        )
+      ).where(and18(...baseConditions, eq27(userQuestionState.isBookmarked, true))).orderBy(desc18(userQuestionState.lastAttemptAt), desc18(questions.updatedAt)).limit(limit).all();
+    } else {
+      rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).leftJoin(
+        userQuestionState,
+        and18(
+          eq27(userQuestionState.questionId, questions.id),
+          eq27(userQuestionState.userId, userId)
+        )
+      ).where(and18(...baseConditions)).orderBy(asc12(questions.createdAt)).limit(limit).all();
+    }
+    const qIds = rows.map((r) => r.question.id);
+    const optionsByQuestion = /* @__PURE__ */ new Map();
+    if (qIds.length > 0) {
+      const optionRows = await this.conn.db.select().from(questionOptions).where(inArray20(questionOptions.questionId, qIds)).orderBy(asc12(questionOptions.sortOrder), asc12(questionOptions.label)).all();
+      for (const opt of optionRows) {
+        const list = optionsByQuestion.get(opt.questionId) ?? [];
+        list.push(opt);
+        optionsByQuestion.set(opt.questionId, list);
+      }
+    }
+    return {
+      mode,
+      count: rows.length,
+      questions: rows.map(({ question, state }) => ({
+        id: question.id,
+        moduleId: question.moduleId,
+        chapterId: question.chapterId ?? null,
+        resourceId: question.resourceId ?? null,
+        questionType: question.questionType,
+        scoringMode: question.scoringMode,
+        language: question.language,
+        stem: question.stem,
+        explanation: question.explanation,
+        hasOfficialCorrige: Boolean(question.hasOfficialCorrige),
+        difficulty: question.difficulty,
+        imageUrl: question.imageUrl ?? null,
+        options: (optionsByQuestion.get(question.id) ?? []).map((o) => ({
+          label: o.label,
+          optionText: o.optionText,
+          isCorrect: Boolean(o.isCorrect)
+        })),
+        userState: {
+          wrongCount: state?.wrongCount ?? 0,
+          correctCount: state?.correctCount ?? 0,
+          isBookmarked: Boolean(state?.isBookmarked),
+          lastAttemptAt: state?.lastAttemptAt ?? null
+        }
+      }))
+    };
+  }
+  async toggleBookmark(userId, questionId) {
+    await ensureRevisionHubSchema(this.conn);
+    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq27(questions.id, questionId)).get();
+    if (!question) {
+      throw new RevisionHubError("Question not found", 404, "QUESTION_NOT_FOUND");
+    }
+    const existing = await this.conn.db.select().from(userQuestionState).where(
+      and18(eq27(userQuestionState.userId, userId), eq27(userQuestionState.questionId, questionId))
+    ).get();
+    const nextBookmarked = !Boolean(existing?.isBookmarked);
+    await this.conn.db.insert(userQuestionState).values({
+      userId,
+      questionId,
+      wrongCount: 0,
+      correctCount: 0,
+      isBookmarked: nextBookmarked,
+      lastAttemptAt: null
+    }).onConflictDoUpdate({
+      target: [userQuestionState.userId, userQuestionState.questionId],
+      set: { isBookmarked: nextBookmarked }
+    }).run();
+    return {
+      questionId,
+      isBookmarked: nextBookmarked
+    };
+  }
+  // --------------------------------------------------------------------------
+  // Admin-only CRUD
+  // --------------------------------------------------------------------------
+  async adminCreateModule(input) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = adminCreateModuleSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid module data",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const data = parsed.data;
+    const code = (data.code ?? data.slug).toUpperCase();
+    const id = `mod-${crypto27.randomUUID()}`;
+    const semCols = semesterToColumns(data.semester);
+    try {
+      await this.conn.db.insert(modules).values({
+        id,
+        code,
+        slug: data.slug,
+        officialName: data.name,
+        studyYear: data.yearLevel,
+        semester: semCols.semester,
+        semesterStatus: semCols.semesterStatus,
+        titleFr: data.name,
+        titleAr: data.nameAr ?? data.name,
+        coefficient: data.coefficient ?? 1,
+        hoursCours: data.hoursCours ?? null,
+        hoursTd: data.hoursTd ?? null,
+        sortOrder: data.sortOrder,
+        isActive: true
+      }).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        throw new RevisionHubError(
+          "A module with this slug or code already exists",
+          409,
+          "MODULE_CONFLICT"
+        );
+      }
+      throw err;
+    }
+    const created = await this.conn.db.select().from(modules).where(eq27(modules.id, id)).get();
+    return formatModuleDto(created);
+  }
+  async adminUpdateModule(moduleId, input) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = adminUpdateModuleSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid module update",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const existing = await this.conn.db.select().from(modules).where(eq27(modules.id, moduleId)).get();
+    if (!existing) {
+      throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
+    }
+    const data = parsed.data;
+    const updates = {
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (data.slug !== void 0) updates.slug = data.slug;
+    if (data.code !== void 0) updates.code = data.code.toUpperCase();
+    if (data.name !== void 0) {
+      updates.titleFr = data.name;
+      updates.officialName = data.name;
+    }
+    if (data.nameAr !== void 0) updates.titleAr = data.nameAr;
+    if (data.yearLevel !== void 0) updates.studyYear = data.yearLevel;
+    if (data.semester !== void 0) {
+      const semCols = semesterToColumns(data.semester);
+      updates.semester = semCols.semester;
+      updates.semesterStatus = semCols.semesterStatus;
+    }
+    if (data.coefficient !== void 0 && data.coefficient !== null) {
+      updates.coefficient = data.coefficient;
+    }
+    if (data.hoursCours !== void 0) updates.hoursCours = data.hoursCours;
+    if (data.hoursTd !== void 0) updates.hoursTd = data.hoursTd;
+    if (data.sortOrder !== void 0) updates.sortOrder = data.sortOrder;
+    try {
+      await this.conn.db.update(modules).set(updates).where(eq27(modules.id, moduleId)).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        throw new RevisionHubError(
+          "A module with this slug or code already exists",
+          409,
+          "MODULE_CONFLICT"
+        );
+      }
+      throw err;
+    }
+    const updated = await this.conn.db.select().from(modules).where(eq27(modules.id, moduleId)).get();
+    return formatModuleDto(updated);
+  }
+  async adminDeleteModule(moduleId) {
+    await ensureRevisionHubSchema(this.conn);
+    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, moduleId)).get();
+    if (!existing) {
+      throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
+    }
+    await this.conn.db.delete(modules).where(eq27(modules.id, moduleId)).run();
+    return { deleted: true, id: moduleId };
+  }
+  async adminCreateResource(input) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = adminCreateResourceSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid resource data",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const data = parsed.data;
+    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, data.moduleId)).get();
+    if (!mod) {
+      throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
+    }
+    const parsedFile = safeParseDrive(data.fileUrl, "fileUrl");
+    const parsedCorrection = data.correctionUrl && data.correctionUrl.trim().length > 0 ? safeParseDrive(data.correctionUrl, "correctionUrl") : null;
+    const id = `rres-${crypto27.randomUUID()}`;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await this.conn.db.insert(revisionResources).values({
+      id,
+      moduleId: data.moduleId,
+      type: data.type,
+      title: data.title,
+      chapterOrder: data.chapterOrder,
+      examYear: data.examYear ?? null,
+      sessionType: data.sessionType ?? null,
+      fileUrl: parsedFile.viewUrl,
+      previewUrl: parsedFile.previewUrl,
+      downloadUrl: parsedFile.downloadUrl,
+      correctionUrl: parsedCorrection ? parsedCorrection.viewUrl : null,
+      fileFormat: data.fileFormat,
+      fileSizeMb: data.fileSizeMb ?? null,
+      isScanned: data.isScanned,
+      isExternalShared: data.isExternalShared,
+      summaryMd: data.summaryMd ?? null,
+      isPublished: data.isPublished,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    }).run();
+    const created = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, id)).get();
+    return created;
+  }
+  async adminUpdateResource(resourceId, input) {
+    await ensureRevisionHubSchema(this.conn);
+    const parsed = adminUpdateResourceSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RevisionHubError(
+        parsed.error.issues[0]?.message ?? "Invalid resource update",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const existing = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    if (!existing) {
+      throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    const data = parsed.data;
+    if (data.moduleId !== void 0) {
+      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, data.moduleId)).get();
+      if (!mod) {
+        throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
+      }
+    }
+    const updates = {
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (data.moduleId !== void 0) updates.moduleId = data.moduleId;
+    if (data.type !== void 0) updates.type = data.type;
+    if (data.title !== void 0) updates.title = data.title;
+    if (data.chapterOrder !== void 0) updates.chapterOrder = data.chapterOrder;
+    if (data.examYear !== void 0) updates.examYear = data.examYear;
+    if (data.sessionType !== void 0) updates.sessionType = data.sessionType;
+    if (data.fileUrl !== void 0) {
+      const parsedFile = safeParseDrive(data.fileUrl, "fileUrl");
+      updates.fileUrl = parsedFile.viewUrl;
+      updates.previewUrl = parsedFile.previewUrl;
+      updates.downloadUrl = parsedFile.downloadUrl;
+    }
+    if (data.correctionUrl !== void 0) {
+      if (data.correctionUrl && data.correctionUrl.trim().length > 0) {
+        const parsedCorrection = safeParseDrive(data.correctionUrl, "correctionUrl");
+        updates.correctionUrl = parsedCorrection.viewUrl;
+      } else {
+        updates.correctionUrl = null;
+      }
+    }
+    if (data.fileFormat !== void 0) updates.fileFormat = data.fileFormat;
+    if (data.fileSizeMb !== void 0) updates.fileSizeMb = data.fileSizeMb;
+    if (data.isScanned !== void 0) updates.isScanned = data.isScanned;
+    if (data.isExternalShared !== void 0) updates.isExternalShared = data.isExternalShared;
+    if (data.summaryMd !== void 0) updates.summaryMd = data.summaryMd;
+    if (data.isPublished !== void 0) updates.isPublished = data.isPublished;
+    await this.conn.db.update(revisionResources).set(updates).where(eq27(revisionResources.id, resourceId)).run();
+    const updated = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    return updated;
+  }
+  async adminDeleteResource(resourceId) {
+    await ensureRevisionHubSchema(this.conn);
+    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    if (!existing) {
+      throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    await this.conn.db.delete(revisionResources).where(eq27(revisionResources.id, resourceId)).run();
+    return { deleted: true, id: resourceId };
+  }
+};
+
+// src/server/routes/revision-hub-routes.ts
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+function handleError(res, err, label) {
+  if (err instanceof RevisionHubError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  console.error(`[revision-hub ${label}]`, err instanceof Error ? err.message : String(err));
+  res.status(500).json({ error: "Internal server error" });
+}
+var yearQuerySchema = z25.coerce.number().int().min(1).max(6).default(2);
+function createRevisionHubRouter(conn) {
+  const router = Router();
+  const service = new RevisionHubService(conn);
+  router.get(
+    "/revision/modules",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const parsedYear = yearQuerySchema.safeParse(req.query.year ?? 2);
+      if (!parsedYear.success) {
+        res.status(400).json({ error: "year must be between 1 and 6", code: "VALIDATION_ERROR" });
+        return;
+      }
+      try {
+        const result = await service.listModulesWithStats(req.currentUser.id, parsedYear.data);
+        res.json(result);
+      } catch (err) {
+        handleError(res, err, "list-modules");
+      }
+    })
+  );
+  router.get(
+    "/revision/modules/:slug",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const includeUnpublished = req.currentUser.role === "admin";
+        const detail = await service.getModuleDetailBySlug(
+          req.currentUser.id,
+          String(req.params.slug),
+          includeUnpublished
+        );
+        res.json(detail);
+      } catch (err) {
+        handleError(res, err, "module-detail");
+      }
+    })
+  );
+  router.post(
+    "/revision/progress",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const progress = await service.upsertProgress(req.currentUser.id, req.body);
+        res.json(progress);
+      } catch (err) {
+        handleError(res, err, "upsert-progress");
+      }
+    })
+  );
+  router.get(
+    "/revision/questions",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const result = await service.listQuestions(req.currentUser.id, req.query);
+        res.json(result);
+      } catch (err) {
+        handleError(res, err, "list-questions");
+      }
+    })
+  );
+  router.post(
+    "/revision/questions/:id/bookmark",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const result = await service.toggleBookmark(req.currentUser.id, String(req.params.id));
+        res.json(result);
+      } catch (err) {
+        handleError(res, err, "toggle-bookmark");
+      }
+    })
+  );
+  router.post(
+    "/admin/revision/modules",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const created = await service.adminCreateModule(req.body);
+        res.status(201).json(created);
+      } catch (err) {
+        handleError(res, err, "admin-create-module");
+      }
+    })
+  );
+  router.patch(
+    "/admin/revision/modules/:id",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const updated = await service.adminUpdateModule(String(req.params.id), req.body);
+        res.json(updated);
+      } catch (err) {
+        handleError(res, err, "admin-update-module");
+      }
+    })
+  );
+  router.delete(
+    "/admin/revision/modules/:id",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const deleted = await service.adminDeleteModule(String(req.params.id));
+        res.json(deleted);
+      } catch (err) {
+        handleError(res, err, "admin-delete-module");
+      }
+    })
+  );
+  router.post(
+    "/admin/revision/resources",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const created = await service.adminCreateResource(req.body);
+        res.status(201).json(created);
+      } catch (err) {
+        handleError(res, err, "admin-create-resource");
+      }
+    })
+  );
+  router.patch(
+    "/admin/revision/resources/:id",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const updated = await service.adminUpdateResource(String(req.params.id), req.body);
+        res.json(updated);
+      } catch (err) {
+        handleError(res, err, "admin-update-resource");
+      }
+    })
+  );
+  router.delete(
+    "/admin/revision/resources/:id",
+    requirePermission("admin:console"),
+    asyncHandler(async (req, res) => {
+      try {
+        const deleted = await service.adminDeleteResource(String(req.params.id));
+        res.json(deleted);
+      } catch (err) {
+        handleError(res, err, "admin-delete-resource");
+      }
+    })
+  );
+  return router;
+}
+
 // server.ts
 dotenv.config();
 var PORT = process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT ? Number(process.env.DEFAULT_APP_PORT) || 3e3 : Number(process.env.PORT) || 3e3;
@@ -44262,11 +45353,13 @@ async function createApiApp(conn, options) {
         return;
       }
       await ensureAuthAndContactSchema(conn);
+      await ensureRevisionHubSchema(conn);
       next();
     })
   );
   app.use("/api", attachCurrentUser(authService));
   app.use("/api/studio", createStudyStudioRouter(conn));
+  app.use("/api", createRevisionHubRouter(conn));
   app.get(
     "/api/health",
     asyncRoute(async (_req, res) => {
@@ -44411,7 +45504,7 @@ async function createApiApp(conn, options) {
         return;
       }
       await ensureAuthAndContactSchema(conn);
-      const id = `msg-${crypto27.randomUUID()}`;
+      const id = `msg-${crypto28.randomUUID()}`;
       const userId = req.currentUser?.id ?? null;
       await conn.db.insert(contactMessages).values({
         id,
@@ -45089,9 +46182,9 @@ async function createApiApp(conn, options) {
       res.json(result);
     })
   );
-  const aiSolveBodySchema = z24.object({
-    studentAttempt: z24.string().trim().max(4e3).optional().nullable(),
-    studentAttemptImageDataUrl: z24.string().trim().max(28e5).optional().nullable()
+  const aiSolveBodySchema = z26.object({
+    studentAttempt: z26.string().trim().max(4e3).optional().nullable(),
+    studentAttemptImageDataUrl: z26.string().trim().max(28e5).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-solve",
@@ -45130,16 +46223,16 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const aiChatBodySchema = z24.object({
-    message: z24.string().trim().min(1).max(2e3),
-    history: z24.array(
-      z24.object({
-        role: z24.enum(["user", "assistant"]),
-        content: z24.string().trim().min(1).max(2500)
+  const aiChatBodySchema = z26.object({
+    message: z26.string().trim().min(1).max(2e3),
+    history: z26.array(
+      z26.object({
+        role: z26.enum(["user", "assistant"]),
+        content: z26.string().trim().min(1).max(2500)
       })
     ).max(10).optional(),
-    canonicalSolution: z24.string().trim().max(8e3).optional().nullable(),
-    studentAttempt: z24.string().trim().max(4e3).optional().nullable()
+    canonicalSolution: z26.string().trim().max(8e3).optional().nullable(),
+    studentAttempt: z26.string().trim().max(4e3).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-chat",
@@ -47055,8 +48148,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const roleAssignSchema = z24.object({
-    role: z24.enum(["student", "moderator", "admin"])
+  const roleAssignSchema = z26.object({
+    role: z26.enum(["student", "moderator", "admin"])
   });
   app.patch(
     "/api/admin/users/:id/role",
@@ -47089,9 +48182,9 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userStatusSchema = z24.object({
-    isActive: z24.boolean(),
-    reason: z24.string().trim().max(300).optional()
+  const userStatusSchema = z26.object({
+    isActive: z26.boolean(),
+    reason: z26.string().trim().max(300).optional()
   });
   app.patch(
     "/api/admin/users/:id/status",
@@ -47125,8 +48218,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userPlanSchema = z24.object({
-    plan: z24.enum(["free", "pro"])
+  const userPlanSchema = z26.object({
+    plan: z26.enum(["free", "pro"])
   });
   app.patch(
     "/api/admin/users/:id/plan",

@@ -24,6 +24,7 @@ import {
   revisionSessionItems,
   revisionSessions,
   topicMastery,
+  userQuestionState,
 } from '../db/schema';
 import {
   normalizeOptionLabels,
@@ -283,6 +284,27 @@ export async function recordQuestionOutcomeTx(
   }
 ): Promise<void> {
   const { userId, questionId, chapterId, isCorrect, earnedScore, nowIso } = params;
+
+  // Update real Error Bank state (user_question_state) preserving bookmarks
+  await tx
+    .insert(userQuestionState)
+    .values({
+      userId,
+      questionId,
+      wrongCount: isCorrect ? 0 : 1,
+      correctCount: isCorrect ? 1 : 0,
+      isBookmarked: false,
+      lastAttemptAt: nowIso,
+    })
+    .onConflictDoUpdate({
+      target: [userQuestionState.userId, userQuestionState.questionId],
+      set: {
+        wrongCount: sql`${userQuestionState.wrongCount} + ${isCorrect ? 0 : 1}`,
+        correctCount: sql`${userQuestionState.correctCount} + ${isCorrect ? 1 : 0}`,
+        lastAttemptAt: nowIso,
+      },
+    })
+    .run();
 
   const existingMistake = await tx
     .select()

@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   integer,
+  primaryKey,
   real,
   sqliteTable,
   text,
@@ -124,6 +125,7 @@ export const modules = sqliteTable(
   {
     id: text('id').primaryKey(),
     code: text('code').notNull().unique(),
+    slug: text('slug'),
     officialName: text('official_name').notNull().default(''),
     officialCode: text('official_code'),
     studyYear: integer('study_year').notNull(),
@@ -143,6 +145,8 @@ export const modules = sqliteTable(
     descriptionAr: text('description_ar').notNull().default(''),
     coefficient: real('coefficient').notNull().default(1),
     documentedCoefficient: real('documented_coefficient'),
+    hoursCours: integer('hours_cours'),
+    hoursTd: integer('hours_td'),
     sortOrder: integer('sort_order').notNull().default(0),
     sourceReference: text('source_reference').notNull().default(''),
     sourceUrl: text('source_url'),
@@ -384,6 +388,9 @@ export const questions = sqliteTable(
       .notNull()
       .references(() => modules.id, { onDelete: 'cascade' }),
     chapterId: text('chapter_id').references(() => chapters.id, { onDelete: 'set null' }),
+    resourceId: text('resource_id').references((): AnySQLiteColumn => revisionResources.id, {
+      onDelete: 'set null',
+    }),
     questionType: text('question_type', { enum: ['QCS', 'QCM', 'QROC'] }).notNull(),
     scoringMode: text('scoring_mode', { enum: ['strict', 'partial'] }).notNull().default('strict'),
     language: text('language', { enum: ['fr', 'ar'] }).notNull().default('fr'),
@@ -426,6 +433,7 @@ export const questions = sqliteTable(
   (table) => [
     index('idx_questions_module_status').on(table.moduleId, table.status),
     index('idx_questions_chapter_status').on(table.chapterId, table.status),
+    index('idx_questions_resource_id').on(table.resourceId),
     index('idx_questions_status_type').on(table.status, table.questionType),
     index('idx_questions_status_corrige').on(table.status, table.hasOfficialCorrige),
     index('idx_questions_source_page_image').on(table.sourcePageImageId),
@@ -1599,5 +1607,89 @@ export const contactMessages = sqliteTable(
     index('idx_contact_messages_email').on(table.email),
   ]
 );
+
+// ============================================================================
+// RÉVISION HUB (PHASE 1: ADDITIVE DRIVE-BACKED RESOURCES, PROGRESS & ERROR BANK)
+// ============================================================================
+
+export const revisionResources = sqliteTable(
+  'revision_resources',
+  {
+    id: text('id').primaryKey(),
+    moduleId: text('module_id')
+      .notNull()
+      .references(() => modules.id, { onDelete: 'cascade' }),
+    type: text('type', { enum: ['cours', 'td', 'tp', 'exam', 'qcm_bank'] }).notNull(),
+    title: text('title').notNull(),
+    chapterOrder: integer('chapter_order').notNull().default(0),
+    examYear: integer('exam_year'),
+    sessionType: text('session_type', { enum: ['normale', 'rattrapage'] }),
+    fileUrl: text('file_url').notNull(),
+    previewUrl: text('preview_url'),
+    downloadUrl: text('download_url'),
+    correctionUrl: text('correction_url'),
+    fileFormat: text('file_format', { enum: ['pdf', 'pptx', 'docx', 'html', 'other'] })
+      .notNull()
+      .default('pdf'),
+    fileSizeMb: real('file_size_mb'),
+    isScanned: integer('is_scanned', { mode: 'boolean' }).notNull().default(false),
+    isExternalShared: integer('is_external_shared', { mode: 'boolean' }).notNull().default(false),
+    summaryMd: text('summary_md'),
+    isPublished: integer('is_published', { mode: 'boolean' }).notNull().default(true),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+    updatedAt: text('updated_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    index('idx_revision_resources_module_type_order').on(
+      table.moduleId,
+      table.type,
+      table.chapterOrder
+    ),
+    index('idx_revision_resources_module_published').on(table.moduleId, table.isPublished),
+  ]
+);
+
+export const userResourceProgress = sqliteTable(
+  'user_resource_progress',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    resourceId: text('resource_id')
+      .notNull()
+      .references(() => revisionResources.id, { onDelete: 'cascade' }),
+    status: text('status', { enum: ['todo', 'done'] })
+      .notNull()
+      .default('todo'),
+    lastOpenedAt: text('last_opened_at'),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.resourceId] }),
+    index('idx_user_resource_progress_resource').on(table.resourceId),
+  ]
+);
+
+export const userQuestionState = sqliteTable(
+  'user_question_state',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    questionId: text('question_id')
+      .notNull()
+      .references(() => questions.id, { onDelete: 'cascade' }),
+    wrongCount: integer('wrong_count').notNull().default(0),
+    correctCount: integer('correct_count').notNull().default(0),
+    isBookmarked: integer('is_bookmarked', { mode: 'boolean' }).notNull().default(false),
+    lastAttemptAt: text('last_attempt_at'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.questionId] }),
+    index('idx_user_question_state_user_wrong').on(table.userId, table.wrongCount),
+    index('idx_user_question_state_user_bookmarked').on(table.userId, table.isBookmarked),
+  ]
+);
+
 
 

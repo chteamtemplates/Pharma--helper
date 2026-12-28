@@ -130,6 +130,8 @@ import {
   setGoogleOAuthStateCookie,
   verifyOAuthState,
 } from './src/server/services/google-oauth';
+import { createRevisionHubRouter } from './src/server/routes/revision-hub-routes';
+import { ensureRevisionHubSchema } from './src/server/services/revision-hub-service';
 
 dotenv.config();
 
@@ -279,11 +281,13 @@ export async function createApiApp(
         return;
       }
       await ensureAuthAndContactSchema(conn);
+      await ensureRevisionHubSchema(conn);
       next();
     })
   );
   app.use('/api', attachCurrentUser(authService));
   app.use('/api/studio', createStudyStudioRouter(conn));
+  app.use('/api', createRevisionHubRouter(conn));
 
   app.get(
     '/api/health',
