@@ -200,5 +200,18 @@ export function createRevisionHubRouter(conn: DatabaseConnection): Router {
     })
   );
 
+  router.post(
+    '/admin/revision/sync',
+    requirePermission('admin:console'),
+    asyncHandler(async (_req, res) => {
+      try {
+        const summary = await service.adminSyncExistingContent();
+        res.json(summary);
+      } catch (err) {
+        handleError(res, err, 'admin-sync-existing-content');
+      }
+    })
+  );
+
   return router;
 }

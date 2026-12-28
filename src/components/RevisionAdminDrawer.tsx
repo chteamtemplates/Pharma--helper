@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { parseGoogleDriveUrl } from '../lib/googleDriveUrl';
@@ -109,6 +110,7 @@ export function RevisionAdminDrawer({
 }: RevisionAdminDrawerProps) {
   const [tab, setTab] = useState<'resource' | 'module'>('resource');
   const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -330,6 +332,39 @@ export function RevisionAdminDrawer({
     }
   }
 
+  async function handleSyncExisting() {
+    setSyncing(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await apiFetch<{
+        insertedTotal: number;
+        skippedDuplicates: number;
+        skippedUnmatched: number;
+        skippedInvalidUrl: number;
+      }>('/api/admin/revision/sync', { method: 'POST' });
+      const parts = [
+        `${res.insertedTotal} ajoutée${res.insertedTotal > 1 ? 's' : ''}`,
+        `${res.skippedDuplicates} doublon${res.skippedDuplicates > 1 ? 's' : ''} ignoré${res.skippedDuplicates > 1 ? 's' : ''}`,
+      ];
+      if (res.skippedUnmatched > 0) {
+        parts.push(`${res.skippedUnmatched} non associé${res.skippedUnmatched > 1 ? 's' : ''}`);
+      }
+      setSuccessMsg(`Synchronisation terminée : ${parts.join(', ')}.`);
+      await onSaved();
+    } catch (err) {
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+        setErrorMsg('Accès refusé : privilèges administrateur requis.');
+      } else {
+        setErrorMsg(
+          err instanceof ApiClientError ? err.message : 'Erreur lors de la synchronisation.'
+        );
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -337,6 +372,22 @@ export function RevisionAdminDrawer({
         description={`Année ${activeYear} — Ajout rapide Google Drive & métadonnées des modules`}
         className="max-w-2xl"
       >
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2">
+          <span className="text-xs text-[var(--ph-text-muted)]">
+            Importer automatiquement les cours, TD, TP et examens déjà enregistrés (sans doublons).
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={syncing || saving}
+            onClick={() => void handleSyncExisting()}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? 'Synchronisation…' : 'Synchroniser le contenu existant'}</span>
+          </Button>
+        </div>
+
         <Tabs value={tab} onValueChange={(v) => setTab(v as 'resource' | 'module')}>
           <TabsList className="w-full justify-start mb-4">
             <TabsTrigger value="resource">

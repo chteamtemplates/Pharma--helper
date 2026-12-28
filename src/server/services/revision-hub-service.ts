@@ -11,6 +11,12 @@ import {
   userQuestionState,
   userResourceProgress,
 } from '../db/schema';
+import {
+  syncExistingContentToRevisionHub,
+  type RevisionSyncResult,
+} from './revision-hub-sync';
+
+export { syncExistingContentToRevisionHub, type RevisionSyncResult };
 
 export class RevisionHubError extends Error {
   constructor(
@@ -271,6 +277,18 @@ export function ensureRevisionHubSchema(conn: DatabaseConnection): Promise<void>
     await conn.execute(
       'CREATE INDEX IF NOT EXISTS "idx_user_question_state_user_bookmarked" ON "user_question_state" ("user_id", "is_bookmarked")'
     );
+
+    // Run idempotent auto-sync once per cold start so existing curriculum/Drive items appear immediately
+    try {
+      const syncResult = await syncExistingContentToRevisionHub(conn);
+      if (syncResult.insertedTotal > 0) {
+        console.info(
+          `[revision-hub-sync] Auto-synced ${syncResult.insertedTotal} existing resource(s) (${syncResult.skippedDuplicates} duplicates skipped)`
+        );
+      }
+    } catch (syncErr) {
+      console.error('[revision-hub-sync] Auto-sync failed during schema initialization:', syncErr);
+    }
   })().catch((err) => {
     schemaReadyByConn.delete(conn);
     throw err;
@@ -1180,5 +1198,11 @@ export class RevisionHubService {
     }
     await this.conn.db.delete(revisionResources).where(eq(revisionResources.id, resourceId)).run();
     return { deleted: true, id: resourceId };
+  }
+
+  async adminSyncExistingContent(): Promise<RevisionSyncResult> {
+    return syncExistingContentToRevisionHub(this.conn, {
+      ensureSchema: () => ensureRevisionHubSchema(this.conn),
+    });
   }
 }

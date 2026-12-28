@@ -230,3 +230,139 @@ test('0025_revision_hub migration preserves existing rows and powers Error Bank 
     else process.env.TURSO_AUTH_TOKEN = prevTursoToken;
   }
 });
+
+test('syncExistingContentToRevisionHub imports from existing tables, classifies types, deduplicates, and is idempotent', async () => {
+  const { syncExistingContentToRevisionHub, classifyRevisionResourceType } = await import(
+    '../services/revision-hub-sync'
+  );
+
+  // Pure classifier checks
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'Examen E.M.D II — Botanique Pharmaceutique (Annaba, 30 juin 2021)',
+      resourceKind: 'exercise',
+    }),
+    'exam'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'Travaux dirigés de Biochimie N°9 — Bioénergétique',
+      resourceKind: 'exercise',
+    }),
+    'td'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'TP N°2 — Dosage acidimétrique',
+      filename: 'tp2.pdf',
+    }),
+    'tp'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'Articles (a, an, the) — Fiche de grammaire',
+      resourceKind: 'reference',
+    }),
+    'cours'
+  );
+
+  const prevProvider = process.env.DATABASE_PROVIDER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  const prevTursoUrl = process.env.TURSO_DATABASE_URL;
+  const prevTursoToken = process.env.TURSO_AUTH_TOKEN;
+  process.env.DATABASE_PROVIDER = 'local';
+  process.env.SQLITE_PATH = ':memory:';
+  delete process.env.TURSO_DATABASE_URL;
+  delete process.env.TURSO_AUTH_TOKEN;
+
+  const conn = await createDatabase(':memory:');
+  try {
+    await runMigrations(conn, getMigrationsDir());
+
+    await conn.execute(
+      `INSERT INTO modules (id, code, study_year, semester, semester_status, title_fr, title_ar, coefficient, sort_order, is_active)
+       VALUES
+         ('mod-bot', 'Y2-BOT', 2, 1, 's1', 'Botanique', 'علم النبات', 3, 1, 1),
+         ('mod-bio', 'Y2-BIO', 2, 1, 's1', 'Biochimie', 'الكيمياء الحيوية', 4, 2, 1)`
+    );
+
+    const driveExamId = '1ExamBotaniqueDriveId_ABCDE12345';
+    const driveTdId = '1TdBiochimieDriveId_ABCDE12345';
+    const driveDupId = '1DupDriveId_ABCDE1234567890';
+    const driveCourseId = '1CoursBotaniqueDriveId_ABCDE12';
+
+    await conn.execute(
+      `INSERT INTO curriculum_resources (id, module_id, resource_kind, title, drive_file_id, original_filename, web_view_link, sort_order, is_active)
+       VALUES
+         ('cr-1', 'mod-bot', 'exercise', 'Examen E.M.D II — Botanique (2021)', '${driveExamId}', 'emd_bota.pdf', 'https://drive.google.com/file/d/${driveExamId}/view?usp=sharing', 1, 1),
+         ('cr-2', 'mod-bio', 'exercise', 'Travaux dirigés de Biochimie N°9', '${driveTdId}', 'td9.pdf', 'https://drive.google.com/file/d/${driveTdId}/view', 2, 1),
+         ('cr-3', 'mod-bot', 'reference', 'Planches Botaniques', '${driveDupId}', 'planches.pdf', 'https://drive.google.com/file/d/${driveDupId}/view', 3, 1)`
+    );
+
+    // Document with valid URL + document with non-URL local storage key (should be skipped)
+    await conn.execute(
+      `INSERT INTO documents (id, module_id, title, sha256_hash, storage_key, source_url, status)
+       VALUES
+         ('doc-1', 'mod-bot', 'Cours Botanique Pharmaceutique', 'hash-1', 'local/bot.pdf', 'https://drive.google.com/file/d/${driveCourseId}/view', 'published'),
+         ('doc-local', 'mod-bot', 'Local Only File', 'hash-2', 'local/only.pdf', NULL, 'published')`
+    );
+
+    // drive_discovery_items: one duplicate Drive ID (skipped) + one new scanned TP (inserted)
+    const driveTpId = '1TpBiochimieScanned_ABCDE12345';
+    await conn.execute(
+      `INSERT INTO drive_discovery_scans (id, root_folder_id, root_folder_url, study_year, status)
+       VALUES ('scan-1', 'root-1', 'https://drive.google.com/drive/folders/root-1', 2, 'completed')`
+    );
+    await conn.execute(
+      `INSERT INTO drive_discovery_items (id, scan_id, drive_file_id, name, mime_type, item_kind, path_text, module_label, resource_category, file_size_bytes, web_view_link, inspection_status)
+       VALUES
+         ('ddi-dup', 'scan-1', '${driveDupId}', 'Planches Botaniques.pdf', 'application/pdf', 'file', '2e/Botanique/planches.pdf', 'Botanique', 'cours', 2097152, 'https://drive.google.com/file/d/${driveDupId}/view', 'inspected'),
+         ('ddi-tp', 'scan-1', '${driveTpId}', 'TP 1 Biochimie.pdf', 'application/pdf', 'file', '2e/Biochimie/TP 1.pdf', 'Biochimie', 'tp', 1572864, 'https://drive.google.com/file/d/${driveTpId}/view', 'scanned_pdf_review')`
+    );
+
+    // First sync run
+    const first = await syncExistingContentToRevisionHub(conn);
+    assert.equal(first.insertedTotal, 5);
+    assert.equal(first.bySource.curriculumResources.inserted, 3);
+    assert.equal(first.bySource.documents.inserted, 1);
+    assert.equal(first.bySource.driveDiscoveryItems.inserted, 1);
+    assert.equal(first.skippedDuplicates, 1);
+
+    const examRow = await conn.queryGet<{
+      type: string;
+      exam_year: number | null;
+      session_type: string | null;
+      preview_url: string | null;
+    }>(`SELECT type, exam_year, session_type, preview_url FROM revision_resources WHERE title LIKE 'Examen%'`);
+    assert.equal(examRow?.type, 'exam');
+    assert.equal(examRow?.exam_year, 2021);
+    assert.equal(examRow?.session_type, 'normale');
+    assert.equal(examRow?.preview_url, `https://drive.google.com/file/d/${driveExamId}/preview`);
+
+    const tpRow = await conn.queryGet<{ type: string; is_scanned: number; file_size_mb: number | null }>(
+      `SELECT type, is_scanned, file_size_mb FROM revision_resources WHERE title = 'TP 1 Biochimie'`
+    );
+    assert.equal(tpRow?.type, 'tp');
+    assert.equal(tpRow?.is_scanned, 1);
+    assert.equal(tpRow?.file_size_mb, 1.5);
+
+    // Second run is strictly idempotent (0 new inserts)
+    const second = await syncExistingContentToRevisionHub(conn);
+    assert.equal(second.insertedTotal, 0);
+    assert.equal(second.skippedDuplicates, 6);
+
+    // Source rows are completely preserved
+    const crCount = await conn.queryGet<{ c: number }>(`SELECT count(*) AS c FROM curriculum_resources`);
+    assert.equal(Number(crCount?.c ?? 0), 3);
+  } finally {
+    conn.close();
+    if (prevProvider === undefined) delete process.env.DATABASE_PROVIDER;
+    else process.env.DATABASE_PROVIDER = prevProvider;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    if (prevTursoUrl === undefined) delete process.env.TURSO_DATABASE_URL;
+    else process.env.TURSO_DATABASE_URL = prevTursoUrl;
+    if (prevTursoToken === undefined) delete process.env.TURSO_AUTH_TOKEN;
+    else process.env.TURSO_AUTH_TOKEN = prevTursoToken;
+  }
+});
