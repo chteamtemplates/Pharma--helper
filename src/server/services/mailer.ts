@@ -1,16 +1,38 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 
+const DEFAULT_PRODUCTION_APP_URL = 'https://pharma-helper.vercel.app';
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  let value = raw.trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 function getGmailCredentials(): { user: string; pass: string } | null {
-  const user = process.env.GMAIL_USER?.trim() ?? '';
-  const pass = (process.env.GMAIL_APP_PASSWORD ?? '').replace(/\s+/g, '');
+  const user = cleanEnvValue(process.env.GMAIL_USER);
+  const pass = cleanEnvValue(process.env.GMAIL_APP_PASSWORD).replace(/\s+/g, '');
   if (!user || !pass) {
+    console.error('[mailer] Gmail SMTP not configured:', {
+      hasGmailUser: Boolean(user),
+      hasGmailAppPassword: Boolean(pass),
+      vercelEnv: process.env.VERCEL_ENV ?? null,
+    });
     return null;
   }
   return { user, pass };
 }
 
 export function isMailerConfigured(): boolean {
-  return getGmailCredentials() !== null;
+  const user = cleanEnvValue(process.env.GMAIL_USER);
+  const pass = cleanEnvValue(process.env.GMAIL_APP_PASSWORD).replace(/\s+/g, '');
+  return Boolean(user && pass);
 }
 
 function escapeHtml(value: string): string {
@@ -26,12 +48,21 @@ function stripHeaderNewlines(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
-function safeErrorMessage(err: unknown, pass: string): string {
-  let msg = err instanceof Error ? err.message : String(err ?? 'Unknown SMTP error');
-  if (pass) {
-    msg = msg.split(pass).join('[REDACTED]');
-  }
-  return msg.slice(0, 300);
+function safeErrorDetails(err: unknown, pass: string): {
+  message: string;
+  code: string | null;
+  responseCode: number | null;
+  command: string | null;
+} {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown SMTP error');
+  const redacted = pass ? raw.split(pass).join('[REDACTED]') : raw;
+  const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+  return {
+    message: redacted.slice(0, 300),
+    code: typeof errObj.code === 'string' ? errObj.code : null,
+    responseCode: typeof errObj.responseCode === 'number' ? errObj.responseCode : null,
+    command: typeof errObj.command === 'string' ? errObj.command : null,
+  };
 }
 
 function createTransporter(user: string, pass: string): Transporter {
@@ -46,11 +77,12 @@ function createTransporter(user: string, pass: string): Transporter {
   });
 }
 
-function getSafeAppUrl(): string | null {
-  const raw = process.env.APP_URL?.trim().replace(/\/+$/, '');
-  if (!raw) return null;
+function normalizeOrigin(raw: string | undefined): string | null {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, '');
+  if (!cleaned) return null;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(withScheme);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
       return parsed.origin;
     }
@@ -58,6 +90,17 @@ function getSafeAppUrl(): string | null {
     return null;
   }
   return null;
+}
+
+function getSafeAppUrl(): string | null {
+  return (
+    normalizeOrigin(process.env.APP_URL) ??
+    normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL) ??
+    normalizeOrigin(process.env.VERCEL_URL) ??
+    (process.env.VERCEL === '1' || process.env.VERCEL_ENV === 'production'
+      ? DEFAULT_PRODUCTION_APP_URL
+      : null)
+  );
 }
 
 export interface MailResult {
@@ -73,12 +116,13 @@ export async function sendWelcomeEmail(params: {
 }): Promise<MailResult> {
   const creds = getGmailCredentials();
   if (!creds) {
-    return { sent: false, skipped: true };
+    return { sent: false, skipped: true, error: 'GMAIL_NOT_CONFIGURED' };
   }
 
   const recipient = stripHeaderNewlines(params.to);
   if (!recipient || !recipient.includes('@')) {
-    return { sent: false, skipped: true };
+    console.error('[mailer] Welcome email skipped: invalid recipient email');
+    return { sent: false, skipped: true, error: 'INVALID_RECIPIENT' };
   }
 
   const safeName = escapeHtml(params.fullName.trim() || 'Étudiant');
@@ -144,18 +188,22 @@ export async function sendWelcomeEmail(params: {
 
   try {
     const transporter = createTransporter(creds.user, creds.pass);
-    await transporter.sendMail({
+    const info = await transporter.sendMail({
       from: `"Pharma-Helper" <${creds.user}>`,
       to: recipient,
       subject: 'Bienvenue sur Pharma-Helper — مرحباً بك',
       text,
       html,
     });
+    console.info('[mailer] Welcome email sent:', {
+      messageId: info.messageId ?? null,
+      acceptedCount: Array.isArray(info.accepted) ? info.accepted.length : 0,
+    });
     return { sent: true };
   } catch (err) {
-    const msg = safeErrorMessage(err, creds.pass);
-    console.error('[mailer] Welcome email failed:', msg);
-    return { sent: false, error: msg };
+    const details = safeErrorDetails(err, creds.pass);
+    console.error('[mailer] Welcome email failed:', details);
+    return { sent: false, error: details.message };
   }
 }
 
@@ -168,7 +216,7 @@ export async function sendContactForwardEmail(params: {
 }): Promise<MailResult> {
   const creds = getGmailCredentials();
   if (!creds) {
-    return { sent: false, skipped: true };
+    return { sent: false, skipped: true, error: 'GMAIL_NOT_CONFIGURED' };
   }
 
   const safeSubject = stripHeaderNewlines(params.subject).slice(0, 140) || 'Support';
@@ -202,7 +250,7 @@ export async function sendContactForwardEmail(params: {
 
   try {
     const transporter = createTransporter(creds.user, creds.pass);
-    await transporter.sendMail({
+    const info = await transporter.sendMail({
       from: `"Pharma-Helper Support" <${creds.user}>`,
       to: creds.user,
       replyTo: safeReplyTo,
@@ -210,10 +258,13 @@ export async function sendContactForwardEmail(params: {
       text,
       html,
     });
+    console.info('[mailer] Contact email sent:', {
+      messageId: info.messageId ?? null,
+    });
     return { sent: true };
   } catch (err) {
-    const msg = safeErrorMessage(err, creds.pass);
-    console.error('[mailer] Contact forward email failed:', msg);
-    return { sent: false, error: msg };
+    const details = safeErrorDetails(err, creds.pass);
+    console.error('[mailer] Contact forward email failed:', details);
+    return { sent: false, error: details.message };
   }
 }

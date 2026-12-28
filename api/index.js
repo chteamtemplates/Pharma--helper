@@ -43668,10 +43668,24 @@ function createStudyStudioRouter(conn) {
 
 // src/server/services/mailer.ts
 import nodemailer from "nodemailer";
+var DEFAULT_PRODUCTION_APP_URL = "https://pharma-helper.vercel.app";
+function cleanEnvValue(raw) {
+  if (!raw) return "";
+  let value = raw.trim();
+  if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
 function getGmailCredentials() {
-  const user = process.env.GMAIL_USER?.trim() ?? "";
-  const pass = (process.env.GMAIL_APP_PASSWORD ?? "").replace(/\s+/g, "");
+  const user = cleanEnvValue(process.env.GMAIL_USER);
+  const pass = cleanEnvValue(process.env.GMAIL_APP_PASSWORD).replace(/\s+/g, "");
   if (!user || !pass) {
+    console.error("[mailer] Gmail SMTP not configured:", {
+      hasGmailUser: Boolean(user),
+      hasGmailAppPassword: Boolean(pass),
+      vercelEnv: process.env.VERCEL_ENV ?? null
+    });
     return null;
   }
   return { user, pass };
@@ -43682,12 +43696,16 @@ function escapeHtml(value) {
 function stripHeaderNewlines(value) {
   return value.replace(/[\r\n]+/g, " ").trim();
 }
-function safeErrorMessage(err, pass) {
-  let msg = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
-  if (pass) {
-    msg = msg.split(pass).join("[REDACTED]");
-  }
-  return msg.slice(0, 300);
+function safeErrorDetails(err, pass) {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
+  const redacted = pass ? raw.split(pass).join("[REDACTED]") : raw;
+  const errObj = err && typeof err === "object" ? err : {};
+  return {
+    message: redacted.slice(0, 300),
+    code: typeof errObj.code === "string" ? errObj.code : null,
+    responseCode: typeof errObj.responseCode === "number" ? errObj.responseCode : null,
+    command: typeof errObj.command === "string" ? errObj.command : null
+  };
 }
 function createTransporter(user, pass) {
   return nodemailer.createTransport({
@@ -43700,11 +43718,12 @@ function createTransporter(user, pass) {
     socketTimeout: 1e4
   });
 }
-function getSafeAppUrl() {
-  const raw = process.env.APP_URL?.trim().replace(/\/+$/, "");
-  if (!raw) return null;
+function normalizeOrigin(raw) {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, "");
+  if (!cleaned) return null;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(withScheme);
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
       return parsed.origin;
     }
@@ -43713,14 +43732,18 @@ function getSafeAppUrl() {
   }
   return null;
 }
+function getSafeAppUrl() {
+  return normalizeOrigin(process.env.APP_URL) ?? normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL) ?? normalizeOrigin(process.env.VERCEL_URL) ?? (process.env.VERCEL === "1" || process.env.VERCEL_ENV === "production" ? DEFAULT_PRODUCTION_APP_URL : null);
+}
 async function sendWelcomeEmail(params) {
   const creds = getGmailCredentials();
   if (!creds) {
-    return { sent: false, skipped: true };
+    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
   }
   const recipient = stripHeaderNewlines(params.to);
   if (!recipient || !recipient.includes("@")) {
-    return { sent: false, skipped: true };
+    console.error("[mailer] Welcome email skipped: invalid recipient email");
+    return { sent: false, skipped: true, error: "INVALID_RECIPIENT" };
   }
   const safeName = escapeHtml(params.fullName.trim() || "\xC9tudiant");
   const appUrl = getSafeAppUrl();
@@ -43786,24 +43809,28 @@ ${appUrl}` : ""}
 `;
   try {
     const transporter = createTransporter(creds.user, creds.pass);
-    await transporter.sendMail({
+    const info = await transporter.sendMail({
       from: `"Pharma-Helper" <${creds.user}>`,
       to: recipient,
       subject: "Bienvenue sur Pharma-Helper \u2014 \u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643",
       text: text2,
       html
     });
+    console.info("[mailer] Welcome email sent:", {
+      messageId: info.messageId ?? null,
+      acceptedCount: Array.isArray(info.accepted) ? info.accepted.length : 0
+    });
     return { sent: true };
   } catch (err) {
-    const msg = safeErrorMessage(err, creds.pass);
-    console.error("[mailer] Welcome email failed:", msg);
-    return { sent: false, error: msg };
+    const details = safeErrorDetails(err, creds.pass);
+    console.error("[mailer] Welcome email failed:", details);
+    return { sent: false, error: details.message };
   }
 }
 async function sendContactForwardEmail(params) {
   const creds = getGmailCredentials();
   if (!creds) {
-    return { sent: false, skipped: true };
+    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
   }
   const safeSubject = stripHeaderNewlines(params.subject).slice(0, 140) || "Support";
   const safeReplyTo = stripHeaderNewlines(params.email);
@@ -43839,7 +43866,7 @@ ${params.message}
 `;
   try {
     const transporter = createTransporter(creds.user, creds.pass);
-    await transporter.sendMail({
+    const info = await transporter.sendMail({
       from: `"Pharma-Helper Support" <${creds.user}>`,
       to: creds.user,
       replyTo: safeReplyTo,
@@ -43847,11 +43874,14 @@ ${params.message}
       text: text2,
       html
     });
+    console.info("[mailer] Contact email sent:", {
+      messageId: info.messageId ?? null
+    });
     return { sent: true };
   } catch (err) {
-    const msg = safeErrorMessage(err, creds.pass);
-    console.error("[mailer] Contact forward email failed:", msg);
-    return { sent: false, error: msg };
+    const details = safeErrorDetails(err, creds.pass);
+    console.error("[mailer] Contact forward email failed:", details);
+    return { sent: false, error: details.message };
   }
 }
 
@@ -43859,8 +43889,8 @@ ${params.message}
 import crypto26 from "node:crypto";
 import { z as z23 } from "zod";
 var GOOGLE_OAUTH_COOKIE_NAME = "ph_google_oauth";
-var DEFAULT_PRODUCTION_APP_URL = "https://pharma-helper.vercel.app";
-function cleanEnvValue(raw) {
+var DEFAULT_PRODUCTION_APP_URL2 = "https://pharma-helper.vercel.app";
+function cleanEnvValue2(raw) {
   if (!raw) return "";
   let value = raw.trim();
   if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
@@ -43868,8 +43898,8 @@ function cleanEnvValue(raw) {
   }
   return value;
 }
-function normalizeOrigin(raw) {
-  const cleaned = cleanEnvValue(raw).replace(/\/+$/, "");
+function normalizeOrigin2(raw) {
+  const cleaned = cleanEnvValue2(raw).replace(/\/+$/, "");
   if (!cleaned) return null;
   const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
   try {
@@ -43894,14 +43924,14 @@ function getTrustedRequestOrigin(req) {
   const forwardedProto = req.headers["x-forwarded-proto"];
   const rawProto = typeof forwardedProto === "string" ? forwardedProto.split(",")[0]?.trim().toLowerCase() : Array.isArray(forwardedProto) ? forwardedProto[0]?.trim().toLowerCase() : void 0;
   const proto = rawProto === "http" || rawProto === "https" ? rawProto : isHttpsRequest(req) ? "https" : "http";
-  return normalizeOrigin(`${proto}://${host}`);
+  return normalizeOrigin2(`${proto}://${host}`);
 }
 function resolveGoogleOAuthAppUrl(req) {
-  const fromAppUrl = normalizeOrigin(process.env.APP_URL);
+  const fromAppUrl = normalizeOrigin2(process.env.APP_URL);
   if (fromAppUrl) {
     return { appUrl: fromAppUrl, source: "APP_URL" };
   }
-  const fromProdUrl = normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+  const fromProdUrl = normalizeOrigin2(process.env.VERCEL_PROJECT_PRODUCTION_URL);
   if (fromProdUrl) {
     return { appUrl: fromProdUrl, source: "VERCEL_PROJECT_PRODUCTION_URL" };
   }
@@ -43909,20 +43939,20 @@ function resolveGoogleOAuthAppUrl(req) {
   if (fromReq) {
     return { appUrl: fromReq, source: "request_origin" };
   }
-  const fromVercelUrl = normalizeOrigin(process.env.VERCEL_URL);
+  const fromVercelUrl = normalizeOrigin2(process.env.VERCEL_URL);
   if (fromVercelUrl) {
     return { appUrl: fromVercelUrl, source: "VERCEL_URL" };
   }
   if (process.env.VERCEL === "1" || process.env.VERCEL_ENV === "production") {
-    return { appUrl: DEFAULT_PRODUCTION_APP_URL, source: "default_production" };
+    return { appUrl: DEFAULT_PRODUCTION_APP_URL2, source: "default_production" };
   }
   return { appUrl: null, source: null };
 }
 function getGoogleOAuthDiagnostics(req) {
-  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
-  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
-  const rawAppUrl = cleanEnvValue(process.env.APP_URL);
-  const appUrlEnvValid = Boolean(normalizeOrigin(process.env.APP_URL));
+  const clientId = cleanEnvValue2(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue2(process.env.GOOGLE_CLIENT_SECRET);
+  const rawAppUrl = cleanEnvValue2(process.env.APP_URL);
+  const appUrlEnvValid = Boolean(normalizeOrigin2(process.env.APP_URL));
   const resolved = resolveGoogleOAuthAppUrl(req);
   const missing = [];
   if (!clientId) missing.push("GOOGLE_CLIENT_ID");
@@ -43939,8 +43969,8 @@ function getGoogleOAuthDiagnostics(req) {
   };
 }
 function getGoogleOAuthConfig(req) {
-  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
-  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const clientId = cleanEnvValue2(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue2(process.env.GOOGLE_CLIENT_SECRET);
   const resolved = resolveGoogleOAuthAppUrl(req);
   if (!clientId || !clientSecret || !resolved.appUrl) {
     const diag = getGoogleOAuthDiagnostics(req);
@@ -43962,13 +43992,13 @@ function getGoogleOAuthConfig(req) {
   };
 }
 function isGoogleOAuthConfigured(req) {
-  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
-  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const clientId = cleanEnvValue2(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue2(process.env.GOOGLE_CLIENT_SECRET);
   const resolved = resolveGoogleOAuthAppUrl(req);
   return Boolean(clientId && clientSecret && resolved.appUrl);
 }
 function sanitizePublicExternalUrl(raw) {
-  const trimmed = cleanEnvValue(raw);
+  const trimmed = cleanEnvValue2(raw);
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -43981,7 +44011,7 @@ function sanitizePublicExternalUrl(raw) {
   return null;
 }
 function sanitizePublicEmail(raw) {
-  const trimmed = cleanEnvValue(raw);
+  const trimmed = cleanEnvValue2(raw);
   if (!trimmed || !trimmed.includes("@") || /[\r\n]/.test(trimmed)) {
     return null;
   }
@@ -44329,13 +44359,21 @@ async function createApiApp(conn, options) {
         });
         setSessionCookie(req, res, session.rawToken, session.expiresAt);
         if (user.email) {
-          await sendWelcomeEmail({
+          const mailResult = await sendWelcomeEmail({
             to: user.email,
             fullName: user.fullName,
             locale: user.preferredLocale
           }).catch((mailErr) => {
-            console.error("[register welcome email error]", mailErr instanceof Error ? mailErr.message : String(mailErr));
+            const msg = mailErr instanceof Error ? mailErr.message : String(mailErr);
+            console.error("[register welcome email error]", msg);
+            return { sent: false, error: msg };
           });
+          if (!mailResult.sent) {
+            console.error("[register welcome email not sent]", {
+              skipped: Boolean("skipped" in mailResult && mailResult.skipped),
+              error: mailResult.error ?? "unknown"
+            });
+          }
         }
         res.status(201).json({ user });
       } catch (err) {
@@ -44523,12 +44561,25 @@ async function createApiApp(conn, options) {
       });
       setSessionCookie(req, res, session.rawToken, session.expiresAt);
       if (isNewUser && user.email) {
-        await sendWelcomeEmail({
+        const mailResult = await sendWelcomeEmail({
           to: user.email,
           fullName: user.fullName,
           locale: user.preferredLocale
         }).catch((mailErr) => {
-          console.error("[google oauth welcome email error]", mailErr instanceof Error ? mailErr.message : String(mailErr));
+          const msg = mailErr instanceof Error ? mailErr.message : String(mailErr);
+          console.error("[google oauth welcome email error]", msg);
+          return { sent: false, error: msg };
+        });
+        if (!mailResult.sent) {
+          console.error("[google oauth welcome email not sent]", {
+            skipped: Boolean("skipped" in mailResult && mailResult.skipped),
+            error: mailResult.error ?? "unknown"
+          });
+        }
+      } else {
+        console.info("[google oauth] welcome email skipped", {
+          isNewUser,
+          hasEmail: Boolean(user.email)
         });
       }
       res.redirect(302, "/");

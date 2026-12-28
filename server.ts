@@ -389,13 +389,21 @@ export async function createApiApp(
         });
         setSessionCookie(req, res, session.rawToken, session.expiresAt);
         if (user.email) {
-          await sendWelcomeEmail({
+          const mailResult = await sendWelcomeEmail({
             to: user.email,
             fullName: user.fullName,
             locale: user.preferredLocale,
           }).catch((mailErr) => {
-            console.error('[register welcome email error]', mailErr instanceof Error ? mailErr.message : String(mailErr));
+            const msg = mailErr instanceof Error ? mailErr.message : String(mailErr);
+            console.error('[register welcome email error]', msg);
+            return { sent: false, error: msg };
           });
+          if (!mailResult.sent) {
+            console.error('[register welcome email not sent]', {
+              skipped: Boolean('skipped' in mailResult && mailResult.skipped),
+              error: mailResult.error ?? 'unknown',
+            });
+          }
         }
         res.status(201).json({ user });
       } catch (err) {
@@ -622,12 +630,25 @@ export async function createApiApp(
       setSessionCookie(req, res, session.rawToken, session.expiresAt);
 
       if (isNewUser && user.email) {
-        await sendWelcomeEmail({
+        const mailResult = await sendWelcomeEmail({
           to: user.email,
           fullName: user.fullName,
           locale: user.preferredLocale,
         }).catch((mailErr) => {
-          console.error('[google oauth welcome email error]', mailErr instanceof Error ? mailErr.message : String(mailErr));
+          const msg = mailErr instanceof Error ? mailErr.message : String(mailErr);
+          console.error('[google oauth welcome email error]', msg);
+          return { sent: false, error: msg };
+        });
+        if (!mailResult.sent) {
+          console.error('[google oauth welcome email not sent]', {
+            skipped: Boolean('skipped' in mailResult && mailResult.skipped),
+            error: mailResult.error ?? 'unknown',
+          });
+        }
+      } else {
+        console.info('[google oauth] welcome email skipped', {
+          isNewUser,
+          hasEmail: Boolean(user.email),
         });
       }
 
