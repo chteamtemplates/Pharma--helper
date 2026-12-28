@@ -39,8 +39,9 @@ const VALID_ROUTES = new Set<AppRoute>([
 
 function readRouteFromHash(): AppRoute {
   if (typeof window === 'undefined') return 'home';
-  const raw = window.location.hash.replace(/^#\/?/, '').trim() as AppRoute;
-  return VALID_ROUTES.has(raw) ? raw : 'home';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  const base = raw.split('/')[0] as AppRoute;
+  return VALID_ROUTES.has(base) ? base : 'home';
 }
 
 function PharmaHelperRoot() {

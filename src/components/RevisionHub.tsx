@@ -133,6 +133,19 @@ function ResourceFormatBadge({ resource }: { resource: RevisionResourceItem }) {
   );
 }
 
+function readRevisionSlugFromHash(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  if (!raw.startsWith('revise/')) return null;
+  const slugPart = raw.slice('revise/'.length).trim();
+  if (!slugPart) return null;
+  try {
+    return decodeURIComponent(slugPart);
+  } catch {
+    return slugPart;
+  }
+}
+
 export function RevisionHub({
   user,
   defaultYear,
@@ -142,7 +155,9 @@ export function RevisionHub({
   onOpenClassicSrs,
 }: RevisionHubProps) {
   const { locale } = useI18n();
-  const isAdmin = user.permissions.includes('admin:console');
+  const isAdmin =
+    user.role === 'admin' ||
+    (Array.isArray(user.permissions) && user.permissions.includes('admin:console'));
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [year, setYear] = useState<number>(
@@ -157,8 +172,8 @@ export function RevisionHub({
   const [loadingModules, setLoadingModules] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Selected module view
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  // Selected module view (synced with #revise/<slug>)
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(() => readRevisionSlugFromHash());
   const [detail, setDetail] = useState<ModuleDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailTab, setDetailTab] = useState<'cours' | 'tdtp' | 'exam' | 'errors'>('cours');
@@ -229,6 +244,55 @@ export function RevisionHub({
     return () => clearTimeout(timer);
   }, [searchQuery, year]);
 
+  // Sync selected module slug with browser Back/Forward (#revise <-> #revise/<slug>)
+  useEffect(() => {
+    const syncFromHash = () => {
+      const nextSlug = readRevisionSlugFromHash();
+      setSelectedSlug(nextSlug);
+      if (!nextSlug) {
+        setQResourceId(null);
+      }
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
+  }, []);
+
+  const openModule = useCallback((slug: string) => {
+    const targetHash = `#revise/${encodeURIComponent(slug)}`;
+    if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
+      window.history.pushState({ revisionSlug: slug }, '', targetHash);
+    }
+    setQResourceId(null);
+    setSelectedSlug(slug);
+  }, []);
+
+  const closeModule = useCallback((opts?: { replace?: boolean; preferHistoryBack?: boolean }) => {
+    if (typeof window !== 'undefined') {
+      const hasPushedState = Boolean(
+        window.history.state &&
+          typeof window.history.state === 'object' &&
+          'revisionSlug' in window.history.state
+      );
+      if (opts?.preferHistoryBack && hasPushedState) {
+        window.history.back();
+        return;
+      }
+      if (window.location.hash !== '#revise') {
+        if (opts?.replace) {
+          window.history.replaceState(null, '', '#revise');
+        } else {
+          window.history.pushState(null, '', '#revise');
+        }
+      }
+    }
+    setQResourceId(null);
+    setSelectedSlug(null);
+  }, []);
+
   const loadModuleDetail = useCallback(async (slug: string) => {
     setLoadingDetail(true);
     setErrorMsg(null);
@@ -237,6 +301,9 @@ export function RevisionHub({
         `/api/revision/modules/${encodeURIComponent(slug)}`
       );
       setDetail(res);
+      if (res.module.yearLevel >= 1 && res.module.yearLevel <= 6) {
+        setYear((prev) => (prev === res.module.yearLevel ? prev : res.module.yearLevel));
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof ApiClientError ? err.message : 'Impossible de charger ce module.'
@@ -632,7 +699,7 @@ export function RevisionHub({
                   type="button"
                   onClick={() => {
                     setYear(y);
-                    setSelectedSlug(null);
+                    closeModule({ replace: true });
                   }}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                     year === y
@@ -690,7 +757,6 @@ export function RevisionHub({
                     key={hit.id}
                     type="button"
                     onMouseDown={() => {
-                      setSelectedSlug(hit.moduleSlug);
                       setDetailTab(
                         hit.type === 'exam'
                           ? 'exam'
@@ -698,6 +764,7 @@ export function RevisionHub({
                             ? 'tdtp'
                             : 'cours'
                       );
+                      openModule(hit.moduleSlug);
                       setSearchQuery('');
                     }}
                     className="w-full text-start rounded-lg px-2.5 py-2 hover:bg-[var(--ph-surface)] transition-colors cursor-pointer"
@@ -733,10 +800,7 @@ export function RevisionHub({
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setSelectedSlug(null);
-                setQResourceId(null);
-              }}
+              onClick={() => closeModule({ preferHistoryBack: true })}
             >
               <ArrowLeft className="h-4 w-4" />
               <span>Tous les modules ({yearLabel(year)} année)</span>
@@ -776,7 +840,7 @@ export function RevisionHub({
                   </h2>
                 </div>
 
-                <div className="flex items-center gap-3 shrink-0">
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
                   <div className="text-end">
                     <p className="text-xs text-[var(--ph-text-muted)]">Progression</p>
                     <p className="text-sm font-bold text-[var(--ph-text)]">
@@ -799,6 +863,20 @@ export function RevisionHub({
                     <BookOpen className="h-3.5 w-3.5" />
                     <span>Pratiquer</span>
                   </Button>
+                  {isAdmin ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        setEditingResource(null);
+                        setAdminOpen(true);
+                      }}
+                    >
+                      <Settings2 className="h-3.5 w-3.5" />
+                      <span>Admin : Gérer les ressources</span>
+                    </Button>
+                  ) : null}
                 </div>
               </div>
 
@@ -1075,7 +1153,7 @@ export function RevisionHub({
                     type="button"
                     onClick={() => {
                       setDetailTab('cours');
-                      setSelectedSlug(mod.slug);
+                      openModule(mod.slug);
                     }}
                     className="group text-start rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-5 transition-all hover:border-[var(--ph-primary)] hover:bg-[var(--ph-surface-elevated)] flex flex-col justify-between gap-4 cursor-pointer"
                   >
