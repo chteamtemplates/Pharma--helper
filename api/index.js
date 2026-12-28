@@ -44305,13 +44305,130 @@ function parseGoogleDriveUrl(rawUrl) {
   };
 }
 
+// src/lib/revisionSort.ts
+var frenchNaturalCollator = new Intl.Collator("fr", {
+  numeric: true,
+  sensitivity: "base"
+});
+function normalizeForClassification(raw) {
+  return String(raw ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\bt\s*\.\s*d\.?(?![a-z])/g, " td ").replace(/\bt\s*\.\s*p\.?(?![a-z])/g, " tp ").replace(/\be\s*\.\s*m\s*\.\s*d\.?(?![a-z])/g, " emd ").replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function isCorrectionTitle(raw) {
+  const norm = normalizeForClassification(raw);
+  if (!norm) return false;
+  return /\b(corrige|corriges|correction|corrections|solution|solutions|corr|reponses?)\b/.test(
+    norm
+  );
+}
+function extractNumericOrder(rawTitle, resourceType) {
+  const norm = normalizeForClassification(rawTitle);
+  const isCorrection = isCorrectionTitle(rawTitle);
+  if (!norm) {
+    return { groupNum: null, subNum: null, isCorrection };
+  }
+  if (resourceType === "td") {
+    const m = norm.match(
+      /\b(?:td|serie|exo|exos|exercice|exercices)\s*(?:n|no|num|numero)?\s*0*([0-9]{1,3})(?:\s+0*([0-9]{1,2}))?\b/
+    );
+    if (m) {
+      return {
+        groupNum: Number(m[1]),
+        subNum: m[2] ? Number(m[2]) : null,
+        isCorrection
+      };
+    }
+    const compact = norm.match(/\btd0*([0-9]{1,3})\b/);
+    if (compact) {
+      return { groupNum: Number(compact[1]), subNum: null, isCorrection };
+    }
+  }
+  if (resourceType === "tp") {
+    const m = norm.match(
+      /\b(?:tp|manip|manipulation)\s*(?:n|no|num|numero)?\s*0*([0-9]{1,3})(?:\s+0*([0-9]{1,2}))?\b/
+    );
+    if (m) {
+      return {
+        groupNum: Number(m[1]),
+        subNum: m[2] ? Number(m[2]) : null,
+        isCorrection
+      };
+    }
+    const compact = norm.match(/\btp0*([0-9]{1,3})\b/);
+    if (compact) {
+      return { groupNum: Number(compact[1]), subNum: null, isCorrection };
+    }
+  }
+  if (resourceType === "cours") {
+    const m = norm.match(
+      /\b(?:chapitre|chap|ch|cours|cour|lecon|lesson|module|partie)\s*(?:n|no|num|numero)?\s*0*([0-9]{1,3})(?:\s+0*([0-9]{1,2}))?\b/
+    );
+    if (m) {
+      return {
+        groupNum: Number(m[1]),
+        subNum: m[2] ? Number(m[2]) : null,
+        isCorrection
+      };
+    }
+  }
+  const leading = String(rawTitle ?? "").trim().match(/^0*([0-9]{1,3})(?:[.\-_]0*([0-9]{1,2}))?(?=[\s.\-_):]|$)/);
+  if (leading) {
+    const main = Number(leading[1]);
+    if (main < 1900) {
+      return {
+        groupNum: main,
+        subNum: leading[2] ? Number(leading[2]) : null,
+        isCorrection
+      };
+    }
+  }
+  return { groupNum: null, subNum: null, isCorrection };
+}
+function compareNaturalTitle(a, b) {
+  return frenchNaturalCollator.compare(a, b);
+}
+function sortRevisionResourcesByTab(items, tab) {
+  const copy = [...items];
+  if (tab === "exam") {
+    copy.sort((a, b) => {
+      const ya = typeof a.examYear === "number" ? a.examYear : -1;
+      const yb = typeof b.examYear === "number" ? b.examYear : -1;
+      if (ya !== yb) return yb - ya;
+      const rankSession = (s) => s === "normale" ? 0 : s === "rattrapage" ? 1 : 2;
+      const sa = rankSession(a.sessionType);
+      const sb = rankSession(b.sessionType);
+      if (sa !== sb) return sa - sb;
+      const ca = isCorrectionTitle(a.title) ? 1 : 0;
+      const cb = isCorrectionTitle(b.title) ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      return compareNaturalTitle(a.title, b.title);
+    });
+    return copy;
+  }
+  copy.sort((a, b) => {
+    const oa = extractNumericOrder(a.title, tab);
+    const ob = extractNumericOrder(b.title, tab);
+    const numA = oa.groupNum !== null ? oa.groupNum : typeof a.chapterOrder === "number" && a.chapterOrder > 0 ? a.chapterOrder : Number.POSITIVE_INFINITY;
+    const numB = ob.groupNum !== null ? ob.groupNum : typeof b.chapterOrder === "number" && b.chapterOrder > 0 ? b.chapterOrder : Number.POSITIVE_INFINITY;
+    if (numA !== numB) return numA - numB;
+    if (tab === "td" || tab === "tp") {
+      const corrA = oa.isCorrection ? 1 : 0;
+      const corrB = ob.isCorrection ? 1 : 0;
+      if (corrA !== corrB) return corrA - corrB;
+    }
+    const subA = oa.subNum !== null ? oa.subNum : Number.POSITIVE_INFINITY;
+    const subB = ob.subNum !== null ? ob.subNum : Number.POSITIVE_INFINITY;
+    if (subA !== subB) return subA - subB;
+    return compareNaturalTitle(a.title, b.title);
+  });
+  return copy;
+}
+
 // src/server/services/revision-hub-sync.ts
 import crypto27 from "node:crypto";
-function normalizeText3(raw) {
-  return String(raw ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
-}
 function normalizeTitleKey(raw) {
-  return normalizeText3(raw);
+  return normalizeForClassification(
+    String(raw ?? "").replace(/\.(pdf|pptx?|docx?|html?)$/i, "")
+  );
 }
 function extractDriveIdSafe(rawUrl) {
   if (!rawUrl) return null;
@@ -44338,31 +44455,34 @@ function detectRevisionFileFormat(filenameOrTitle, mimeType) {
   }
   return "pdf";
 }
+var EXAM_CUE_RE = /(?:^|\s)(?:examen|examens|exam|exams|exam[0-9]{1,4}|emd|emds|emd[0-9]{1,2}|rattrapage|rattrapages|rattrap|epreuve|epreuves|sujet|sujets|annale|annales|controle|controles|interro|interros|interrogation|interrogations|partiel|partiels|session|concours|corrige emd|correction emd|corrige examen|correction examen)(?:\s|$)/;
+var TP_CUE_RE = /(?:^|\s)(?:travaux pratiques|manipulation|manipulations|manip|manips|compte rendu|cr tp|tp(?:0?[1-9]|1[0-9]|20)?)(?:\s|$)/;
+var TD_CUE_RE = /(?:^|\s)(?:travaux diriges|serie|series|serie(?:0?[1-9]|1[0-9]|20)|feuille d exercices|fiche de td|fiche td|fiche d exercices|exo|exos|exo(?:0?[1-9]|1[0-9]|20)|exercice|exercices|corrige td|correction td|solution td|td(?:0?[1-9]|1[0-9]|20)?)(?:\s|$)/;
+var COURS_EXPLICIT_RE = /(?:^|\s)(?:cours|cour|chapitre|chapitres|chap|ch(?:0?[1-9]|[1-9][0-9])?|lesson|lessons|lecon|lecons|polycopie|polycop|support de cours|support|diapo|diapos|diaporama|resume|resumes|fiche de revision|glossaire|lexique|annexe pharmacopee)(?:\s|$)/;
+function matchTextCue(norm) {
+  if (!norm) return null;
+  if (EXAM_CUE_RE.test(norm)) return "exam";
+  if (TP_CUE_RE.test(norm)) return "tp";
+  if (TD_CUE_RE.test(norm)) return "td";
+  return null;
+}
 function classifyRevisionResourceType(params) {
-  const category = String(params.resourceCategory ?? "").toLowerCase().trim();
-  const combined = normalizeText3(
-    [params.title, params.filename, params.pathText].filter(Boolean).join(" ")
+  const titleNorm = normalizeForClassification(
+    [params.title, params.filename].filter(Boolean).join(" ")
   );
+  const titleMatch = matchTextCue(titleNorm);
+  if (titleMatch) return titleMatch;
+  if (COURS_EXPLICIT_RE.test(titleNorm)) {
+    return "cours";
+  }
+  const pathNorm = normalizeForClassification(params.pathText);
+  const pathMatch = matchTextCue(pathNorm);
+  if (pathMatch) return pathMatch;
+  const category = String(params.resourceCategory ?? "").toLowerCase().trim();
   if (category === "exam") return "exam";
   if (category === "tp") return "tp";
   if (category === "td") return "td";
-  if (category === "cours" || category === "syllabus") {
-    if (/\b(examen|emd|rattrapage|sujet d examen)\b/.test(combined)) return "exam";
-    return "cours";
-  }
-  if (/\b(exam|examen|examens|emd|rattrapage|concours|epreuve|partiel|interro|annale|annales|session normale|session de rattrapage)\b/.test(
-    combined
-  )) {
-    return "exam";
-  }
-  if (/\b(tp|travaux pratiques)\b/.test(combined)) {
-    return "tp";
-  }
-  if (/\b(td|travaux diriges|exo|exos|exercice|exercices|serie d exercices|fiche d exercices|solution td|corrige td)\b/.test(
-    combined
-  )) {
-    return "td";
-  }
+  if (category === "cours" || category === "syllabus") return "cours";
   if (String(params.resourceKind ?? "").toLowerCase() === "exercise") {
     return "td";
   }
@@ -44370,13 +44490,13 @@ function classifyRevisionResourceType(params) {
 }
 function detectExamMeta(type, text2) {
   if (type !== "exam") return { examYear: null, sessionType: null };
-  const norm = normalizeText3(text2);
-  const yearMatch = norm.match(/\b(20[1-3]\d)\b/);
+  const norm = normalizeForClassification(text2);
+  const yearMatch = norm.match(/\b(20[1-3][0-9])\b/);
   const examYear = yearMatch ? Number(yearMatch[1]) : null;
   let sessionType = null;
-  if (/\brattrapage\b/.test(norm)) {
+  if (/\b(?:rattrapage|rattrapages|rattrap)\b/.test(norm)) {
     sessionType = "rattrapage";
-  } else if (/\b(normale|emd)\b/.test(norm)) {
+  } else if (/\b(?:normale|emd|emds|emd[0-9]{1,2})\b/.test(norm)) {
     sessionType = "normale";
   }
   return { examYear, sessionType };
@@ -44410,12 +44530,12 @@ function buildModuleMatcher(allModules) {
     byId.set(mod.id, mod);
     const codes = [mod.code, mod.official_code, mod.slug].filter(Boolean);
     for (const c of codes) {
-      const nc = normalizeText3(c);
+      const nc = normalizeForClassification(c);
       if (nc) byNormCode.set(nc, mod);
     }
     const names = [mod.title_fr, mod.official_name].filter(Boolean);
     for (const n of names) {
-      const nn = normalizeText3(n);
+      const nn = normalizeForClassification(n);
       if (!nn) continue;
       const list = byNormName.get(nn) ?? [];
       if (!list.some((m) => m.id === mod.id)) {
@@ -44429,12 +44549,12 @@ function buildModuleMatcher(allModules) {
       return byId.get(hints.moduleId);
     }
     if (hints.code) {
-      const nc = normalizeText3(hints.code);
+      const nc = normalizeForClassification(hints.code);
       if (nc && byNormCode.has(nc)) {
         return byNormCode.get(nc);
       }
     }
-    const normLabel = normalizeText3(hints.label);
+    const normLabel = normalizeForClassification(hints.label);
     if (!normLabel) return null;
     const exact = byNormName.get(normLabel);
     if (exact && exact.length > 0) {
@@ -44447,13 +44567,16 @@ function buildModuleMatcher(allModules) {
     }
     const candidates = allModules.filter((mod) => {
       if (hints.studyYear && mod.study_year !== hints.studyYear) return false;
-      const modNorm = normalizeText3(mod.title_fr);
+      const modNorm = normalizeForClassification(mod.title_fr);
       if (modNorm.length < 5) return false;
       return normLabel === modNorm || normLabel.includes(modNorm) || modNorm.includes(normLabel);
     });
     if (candidates.length === 1) return candidates[0];
     return null;
   };
+}
+function emptyTabCounts() {
+  return { cours: 0, td: 0, tp: 0, exam: 0, qcm_bank: 0 };
 }
 async function syncExistingContentToRevisionHub(conn, opts) {
   if (opts?.ensureSchema) {
@@ -44538,10 +44661,9 @@ async function syncExistingContentToRevisionHub(conn, opts) {
       bumpModuleCount(mod, "skipped");
       return;
     }
-    const { examYear, sessionType } = detectExamMeta(
-      candidate.type,
-      candidate.examText ?? title
-    );
+    const { examYear, sessionType } = detectExamMeta(candidate.type, candidate.examText ?? title);
+    const extractedNum = extractNumericOrder(candidate.examText ?? title, candidate.type).groupNum;
+    const chapterOrder = extractedNum !== null ? extractedNum : Math.max(0, Math.floor(candidate.chapterOrder ?? 0));
     const id = `rr-${crypto27.randomUUID()}`;
     await conn.execute(
       `INSERT INTO "revision_resources" (
@@ -44556,7 +44678,7 @@ async function syncExistingContentToRevisionHub(conn, opts) {
         mod.id,
         candidate.type,
         title,
-        Math.max(0, Math.floor(candidate.chapterOrder ?? 0)),
+        chapterOrder,
         examYear,
         sessionType,
         parsedUrl.viewUrl,
@@ -44705,6 +44827,269 @@ async function syncExistingContentToRevisionHub(conn, opts) {
     (a, b) => a.moduleCode.localeCompare(b.moduleCode)
   );
   return result;
+}
+async function reclassifyAndDeduplicateRevisionHub(conn, opts) {
+  if (opts?.ensureSchema) {
+    await opts.ensureSchema();
+  }
+  const allModules = await conn.queryAll(
+    `SELECT id, code, slug, study_year, title_fr, official_name, official_code, is_active
+     FROM modules`
+  );
+  const moduleById = new Map(allModules.map((m) => [m.id, m]));
+  const evidenceByDriveId = /* @__PURE__ */ new Map();
+  const evidenceByModTitle = /* @__PURE__ */ new Map();
+  const registerEvidence = (driveId, moduleId, titleOrName, ev) => {
+    const cleanDid = String(driveId ?? "").trim();
+    if (cleanDid) {
+      const prev = evidenceByDriveId.get(cleanDid) ?? {};
+      evidenceByDriveId.set(cleanDid, {
+        filename: prev.filename || ev.filename,
+        pathText: prev.pathText || ev.pathText,
+        resourceCategory: prev.resourceCategory || ev.resourceCategory,
+        resourceKind: prev.resourceKind || ev.resourceKind,
+        mimeType: prev.mimeType || ev.mimeType,
+        fileSizeBytes: prev.fileSizeBytes ?? ev.fileSizeBytes,
+        inspectionStatus: prev.inspectionStatus || ev.inspectionStatus,
+        summaryMd: prev.summaryMd || ev.summaryMd
+      });
+    }
+    if (moduleId && titleOrName) {
+      const key = `${moduleId}|${normalizeTitleKey(titleOrName)}`;
+      const prev = evidenceByModTitle.get(key) ?? {};
+      evidenceByModTitle.set(key, {
+        filename: prev.filename || ev.filename,
+        pathText: prev.pathText || ev.pathText,
+        resourceCategory: prev.resourceCategory || ev.resourceCategory,
+        resourceKind: prev.resourceKind || ev.resourceKind,
+        mimeType: prev.mimeType || ev.mimeType,
+        fileSizeBytes: prev.fileSizeBytes ?? ev.fileSizeBytes,
+        inspectionStatus: prev.inspectionStatus || ev.inspectionStatus,
+        summaryMd: prev.summaryMd || ev.summaryMd
+      });
+    }
+  };
+  if (await tableExists(conn, "curriculum_resources")) {
+    const rows = await conn.queryAll(
+      `SELECT module_id, resource_kind, title, drive_file_id, original_filename, curation_note
+       FROM curriculum_resources`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, r.module_id, r.title, {
+        filename: r.original_filename,
+        resourceKind: r.resource_kind,
+        summaryMd: r.curation_note
+      });
+    }
+  }
+  if (await tableExists(conn, "drive_discovery_items")) {
+    const rows = await conn.queryAll(
+      `SELECT drive_file_id, name, mime_type, path_text, resource_category,
+              file_size_bytes, inspection_status, extracted_summary
+       FROM drive_discovery_items
+       WHERE item_kind = 'file'`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, null, r.name, {
+        filename: r.name,
+        pathText: r.path_text,
+        resourceCategory: r.resource_category,
+        mimeType: r.mime_type,
+        fileSizeBytes: r.file_size_bytes,
+        inspectionStatus: r.inspection_status,
+        summaryMd: r.extracted_summary
+      });
+    }
+  }
+  if (await tableExists(conn, "curriculum_staging_resources")) {
+    const rows = await conn.queryAll(
+      `SELECT drive_file_id, title_fr, filename, path_text, resource_kind, inspection_status
+       FROM curriculum_staging_resources`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, null, r.title_fr, {
+        filename: r.filename,
+        pathText: r.path_text,
+        resourceKind: r.resource_kind,
+        inspectionStatus: r.inspection_status
+      });
+    }
+  }
+  const allResources = await conn.queryAll(
+    `SELECT id, module_id, type, title, chapter_order, exam_year, session_type,
+            file_url, preview_url, download_url, correction_url,
+            file_format, file_size_mb, is_scanned, summary_md, is_published, created_at
+     FROM revision_resources
+     ORDER BY module_id ASC, created_at ASC, id ASC`
+  );
+  const linkedQCounts = /* @__PURE__ */ new Map();
+  const qRows = await conn.queryAll(
+    `SELECT resource_id, count(*) AS cnt FROM questions WHERE resource_id IS NOT NULL GROUP BY resource_id`
+  );
+  for (const r of qRows) linkedQCounts.set(r.resource_id, Number(r.cnt));
+  const progressCounts = /* @__PURE__ */ new Map();
+  const pRows = await conn.queryAll(
+    `SELECT resource_id, count(*) AS cnt FROM user_resource_progress GROUP BY resource_id`
+  );
+  for (const r of pRows) progressCounts.set(r.resource_id, Number(r.cnt));
+  const beforeByMod = /* @__PURE__ */ new Map();
+  const afterByMod = /* @__PURE__ */ new Map();
+  const removedByMod = /* @__PURE__ */ new Map();
+  for (const row of allResources) {
+    const b = beforeByMod.get(row.module_id) ?? emptyTabCounts();
+    b[row.type] += 1;
+    beforeByMod.set(row.module_id, b);
+  }
+  const scoreKeeper = (r) => {
+    let score = 0;
+    if (r.correction_url) score += 20;
+    if (r.summary_md) score += 10;
+    if (r.file_size_mb !== null) score += 5;
+    if (r.chapter_order > 0) score += 4;
+    if (r.is_published) score += 3;
+    if (!/\.(pdf|pptx?|docx?|html?)$/i.test(r.title)) score += 2;
+    score += (linkedQCounts.get(r.id) ?? 0) * 50;
+    score += (progressCounts.get(r.id) ?? 0) * 15;
+    return score;
+  };
+  const keeperByDriveKey = /* @__PURE__ */ new Map();
+  const keeperByTitleKey = /* @__PURE__ */ new Map();
+  const duplicateMergeTargets = /* @__PURE__ */ new Map();
+  const orderedForDedup = [...allResources].sort((a, b) => scoreKeeper(b) - scoreKeeper(a));
+  for (const row of orderedForDedup) {
+    const did = extractDriveIdSafe(row.file_url);
+    const driveKey = did ? `${row.module_id}|${did}` : null;
+    const normTitle = normalizeTitleKey(row.title);
+    const titleKey = normTitle ? `${row.module_id}|${normTitle}` : null;
+    if (driveKey && keeperByDriveKey.has(driveKey)) {
+      duplicateMergeTargets.set(row.id, keeperByDriveKey.get(driveKey).id);
+      continue;
+    }
+    if (titleKey && keeperByTitleKey.has(titleKey)) {
+      const existingKeeper = keeperByTitleKey.get(titleKey);
+      const existingDid = extractDriveIdSafe(existingKeeper.file_url);
+      const sameSize = row.file_size_mb !== null && existingKeeper.file_size_mb !== null && Math.abs(row.file_size_mb - existingKeeper.file_size_mb) < 0.05;
+      if (!did || !existingDid || did === existingDid || sameSize) {
+        duplicateMergeTargets.set(row.id, existingKeeper.id);
+        continue;
+      }
+    }
+    if (driveKey) keeperByDriveKey.set(driveKey, row);
+    if (titleKey) keeperByTitleKey.set(titleKey, row);
+  }
+  let deduplicatedCount = 0;
+  for (const [dupId, keeperId] of duplicateMergeTargets.entries()) {
+    const dupRow = allResources.find((r) => r.id === dupId);
+    if (!dupRow) continue;
+    await conn.execute(`UPDATE questions SET resource_id = ? WHERE resource_id = ?`, [
+      keeperId,
+      dupId
+    ]);
+    await conn.execute(
+      `INSERT OR IGNORE INTO user_resource_progress (user_id, resource_id, status, last_opened_at, completed_at)
+       SELECT user_id, ?, status, last_opened_at, completed_at
+       FROM user_resource_progress
+       WHERE resource_id = ?`,
+      [keeperId, dupId]
+    );
+    await conn.execute(`DELETE FROM user_resource_progress WHERE resource_id = ?`, [dupId]);
+    await conn.execute(`DELETE FROM revision_resources WHERE id = ?`, [dupId]);
+    deduplicatedCount += 1;
+    removedByMod.set(dupRow.module_id, (removedByMod.get(dupRow.module_id) ?? 0) + 1);
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const movedItems = [];
+  let movedItemsCount = 0;
+  let reclassifiedCount = 0;
+  let updatedMetadataCount = 0;
+  for (const row of allResources) {
+    if (duplicateMergeTargets.has(row.id)) continue;
+    const mod = moduleById.get(row.module_id);
+    const did = extractDriveIdSafe(row.file_url);
+    const ev = (did ? evidenceByDriveId.get(did) : void 0) ?? evidenceByModTitle.get(`${row.module_id}|${normalizeTitleKey(row.title)}`) ?? {};
+    const nextType = row.type === "qcm_bank" ? "qcm_bank" : classifyRevisionResourceType({
+      title: row.title,
+      filename: ev.filename,
+      pathText: ev.pathText,
+      resourceCategory: ev.resourceCategory,
+      resourceKind: ev.resourceKind
+    });
+    const examText = [row.title, ev.filename, ev.pathText].filter(Boolean).join(" ");
+    const { examYear: detectedYear, sessionType: detectedSession } = detectExamMeta(
+      nextType,
+      examText
+    );
+    const nextExamYear = nextType === "exam" ? detectedYear ?? row.exam_year ?? null : null;
+    const nextSessionType = nextType === "exam" ? detectedSession ?? row.session_type ?? null : null;
+    const numericOrder = extractNumericOrder(ev.filename || row.title, nextType).groupNum;
+    const fallbackNumericOrder = extractNumericOrder(row.title, nextType).groupNum;
+    const nextChapterOrder = fallbackNumericOrder !== null ? fallbackNumericOrder : numericOrder !== null ? numericOrder : row.chapter_order;
+    const nextFormat = row.file_format === "other" || !row.file_format ? detectRevisionFileFormat(ev.filename || row.title, ev.mimeType) : row.file_format;
+    const nextSizeMb = row.file_size_mb !== null ? row.file_size_mb : typeof ev.fileSizeBytes === "number" && ev.fileSizeBytes > 0 ? Math.round(ev.fileSizeBytes / (1024 * 1024) * 100) / 100 : null;
+    const nextIsScanned = row.is_scanned === 1 || ev.inspectionStatus === "scanned_pdf_review" ? 1 : 0;
+    const typeChanged = nextType !== row.type;
+    const metaChanged = nextExamYear !== row.exam_year || nextSessionType !== row.session_type || nextChapterOrder !== row.chapter_order || nextFormat !== row.file_format || nextSizeMb !== row.file_size_mb || nextIsScanned !== row.is_scanned;
+    if (typeChanged || metaChanged) {
+      await conn.execute(
+        `UPDATE revision_resources
+         SET type = ?, chapter_order = ?, exam_year = ?, session_type = ?,
+             file_format = ?, file_size_mb = ?, is_scanned = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          nextType,
+          nextChapterOrder,
+          nextExamYear,
+          nextSessionType,
+          nextFormat,
+          nextSizeMb,
+          nextIsScanned,
+          nowIso,
+          row.id
+        ]
+      );
+      if (typeChanged) {
+        reclassifiedCount += 1;
+        movedItemsCount += 1;
+        if (movedItems.length < 200) {
+          movedItems.push({
+            id: row.id,
+            moduleCode: mod?.code ?? row.module_id,
+            moduleName: mod?.title_fr ?? row.module_id,
+            title: row.title,
+            fromType: row.type,
+            toType: nextType
+          });
+        }
+      } else {
+        updatedMetadataCount += 1;
+      }
+    }
+    const a = afterByMod.get(row.module_id) ?? emptyTabCounts();
+    a[nextType] += 1;
+    afterByMod.set(row.module_id, a);
+  }
+  const allModIds = /* @__PURE__ */ new Set([...beforeByMod.keys(), ...afterByMod.keys()]);
+  const byModuleBeforeAfter = Array.from(allModIds).map((moduleId) => {
+    const mod = moduleById.get(moduleId);
+    return {
+      moduleId,
+      moduleCode: mod?.code ?? moduleId,
+      moduleName: mod?.title_fr ?? moduleId,
+      before: beforeByMod.get(moduleId) ?? emptyTabCounts(),
+      after: afterByMod.get(moduleId) ?? emptyTabCounts(),
+      removedDuplicates: removedByMod.get(moduleId) ?? 0
+    };
+  }).sort((a, b) => a.moduleCode.localeCompare(b.moduleCode));
+  return {
+    totalBefore: allResources.length,
+    totalAfter: allResources.length - deduplicatedCount,
+    reclassifiedCount,
+    updatedMetadataCount,
+    deduplicatedCount,
+    movedItemsCount,
+    movedItems,
+    byModuleBeforeAfter
+  };
 }
 
 // src/server/services/revision-hub-service.ts
@@ -44917,9 +45302,10 @@ function ensureRevisionHubSchema(conn) {
     );
     try {
       const syncResult = await syncExistingContentToRevisionHub(conn);
-      if (syncResult.insertedTotal > 0) {
+      const reclassResult = await reclassifyAndDeduplicateRevisionHub(conn);
+      if (syncResult.insertedTotal > 0 || reclassResult.reclassifiedCount > 0 || reclassResult.deduplicatedCount > 0) {
         console.info(
-          `[revision-hub-sync] Auto-synced ${syncResult.insertedTotal} existing resource(s) (${syncResult.skippedDuplicates} duplicates skipped)`
+          `[revision-hub-sync] Auto-sync: +${syncResult.insertedTotal} inserted, ${reclassResult.reclassifiedCount} reclassified, ${reclassResult.deduplicatedCount} duplicates merged (total=${reclassResult.totalAfter})`
         );
       }
     } catch (syncErr) {
@@ -45169,9 +45555,16 @@ var RevisionHubService = class {
         linkedQuestionCount: linkedQuestionCountMap.get(r.id) ?? 0
       });
     }
+    const sortedGrouped = {
+      cours: sortRevisionResourcesByTab(grouped.cours, "cours"),
+      td: sortRevisionResourcesByTab(grouped.td, "td"),
+      tp: sortRevisionResourcesByTab(grouped.tp, "tp"),
+      exam: sortRevisionResourcesByTab(grouped.exam, "exam"),
+      qcm_bank: sortRevisionResourcesByTab(grouped.qcm_bank, "qcm_bank")
+    };
     return {
       module: formatModuleDto(mod),
-      resources: grouped,
+      resources: sortedGrouped,
       stats: {
         totalPublishedResources: resourceRows.filter((r) => r.isPublished).length,
         completedCount
@@ -45581,9 +45974,13 @@ var RevisionHubService = class {
     return { deleted: true, id: resourceId };
   }
   async adminSyncExistingContent() {
-    return syncExistingContentToRevisionHub(this.conn, {
-      ensureSchema: () => ensureRevisionHubSchema(this.conn)
-    });
+    await ensureRevisionHubSchema(this.conn);
+    const syncResult = await syncExistingContentToRevisionHub(this.conn);
+    const reclassification = await reclassifyAndDeduplicateRevisionHub(this.conn);
+    return {
+      ...syncResult,
+      reclassification
+    };
   }
 };
 

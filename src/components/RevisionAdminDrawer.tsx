@@ -332,25 +332,53 @@ export function RevisionAdminDrawer({
     }
   }
 
+  const [lastReclassSummary, setLastReclassSummary] = useState<{
+    totalBefore: number;
+    totalAfter: number;
+    reclassifiedCount: number;
+    deduplicatedCount: number;
+    movedItems: Array<{ moduleCode: string; title: string; fromType: string; toType: string }>;
+  } | null>(null);
+
   async function handleSyncExisting() {
     setSyncing(true);
     setErrorMsg(null);
     setSuccessMsg(null);
+    setLastReclassSummary(null);
     try {
       const res = await apiFetch<{
         insertedTotal: number;
         skippedDuplicates: number;
         skippedUnmatched: number;
         skippedInvalidUrl: number;
+        reclassification?: {
+          totalBefore: number;
+          totalAfter: number;
+          reclassifiedCount: number;
+          deduplicatedCount: number;
+          movedItems: Array<{ moduleCode: string; title: string; fromType: string; toType: string }>;
+        };
       }>('/api/admin/revision/sync', { method: 'POST' });
+      const rec = res.reclassification;
       const parts = [
         `${res.insertedTotal} ajoutée${res.insertedTotal > 1 ? 's' : ''}`,
-        `${res.skippedDuplicates} doublon${res.skippedDuplicates > 1 ? 's' : ''} ignoré${res.skippedDuplicates > 1 ? 's' : ''}`,
       ];
+      if (rec) {
+        parts.push(
+          `${rec.reclassifiedCount} reclassée${rec.reclassifiedCount > 1 ? 's' : ''}`,
+          `${rec.deduplicatedCount} doublon${rec.deduplicatedCount > 1 ? 's' : ''} fusionné${rec.deduplicatedCount > 1 ? 's' : ''}`,
+          `total ${rec.totalAfter}`
+        );
+        setLastReclassSummary(rec);
+      } else {
+        parts.push(
+          `${res.skippedDuplicates} doublon${res.skippedDuplicates > 1 ? 's' : ''} ignoré${res.skippedDuplicates > 1 ? 's' : ''}`
+        );
+      }
       if (res.skippedUnmatched > 0) {
         parts.push(`${res.skippedUnmatched} non associé${res.skippedUnmatched > 1 ? 's' : ''}`);
       }
-      setSuccessMsg(`Synchronisation terminée : ${parts.join(', ')}.`);
+      setSuccessMsg(`Réorganisation terminée : ${parts.join(', ')}.`);
       await onSaved();
     } catch (err) {
       if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
@@ -372,20 +400,37 @@ export function RevisionAdminDrawer({
         description={`Année ${activeYear} — Ajout rapide Google Drive & métadonnées des modules`}
         className="max-w-2xl"
       >
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2">
-          <span className="text-xs text-[var(--ph-text-muted)]">
-            Importer automatiquement les cours, TD, TP et examens déjà enregistrés (sans doublons).
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={syncing || saving}
-            onClick={() => void handleSyncExisting()}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? 'Synchronisation…' : 'Synchroniser le contenu existant'}</span>
-          </Button>
+        <div className="mb-3 space-y-2 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-[var(--ph-text-muted)]">
+              Synchroniser, reclassifier (Exam / TP / TD / Cours) et fusionner les doublons existants.
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={syncing || saving}
+              onClick={() => void handleSyncExisting()}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Réorganisation…' : 'Réorganiser & reclassifier tout'}</span>
+            </Button>
+          </div>
+          {lastReclassSummary && lastReclassSummary.movedItems.length > 0 ? (
+            <details className="text-[11px] text-[var(--ph-text-muted)]">
+              <summary className="cursor-pointer font-medium text-[var(--ph-text)]">
+                Voir les éléments déplacés ({lastReclassSummary.movedItems.length})
+              </summary>
+              <ul className="mt-1.5 max-h-32 overflow-y-auto space-y-0.5 ps-3 list-disc">
+                {lastReclassSummary.movedItems.slice(0, 50).map((item, idx) => (
+                  <li key={`${item.moduleCode}-${idx}`}>
+                    <span className="font-medium text-[var(--ph-text)]">{item.moduleCode}</span> :{' '}
+                    {item.title} ({item.fromType} → {item.toType})
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
         </div>
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as 'resource' | 'module')}>

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { DatabaseConnection } from '../db/client';
 import { parseGoogleDriveUrl } from '../../lib/googleDriveUrl';
+import { extractNumericOrder, normalizeForClassification } from '../../lib/revisionSort';
 
 export type RevisionResourceType = 'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank';
 export type RevisionFileFormat = 'pdf' | 'pptx' | 'docx' | 'html' | 'other';
@@ -28,6 +29,41 @@ export interface RevisionSyncResult {
   byModule: ModuleSyncCount[];
 }
 
+export interface ModuleTabCounts {
+  cours: number;
+  td: number;
+  tp: number;
+  exam: number;
+  qcm_bank: number;
+}
+
+export interface MovedResourceEntry {
+  id: string;
+  moduleCode: string;
+  moduleName: string;
+  title: string;
+  fromType: RevisionResourceType;
+  toType: RevisionResourceType;
+}
+
+export interface RevisionReclassifyResult {
+  totalBefore: number;
+  totalAfter: number;
+  reclassifiedCount: number;
+  updatedMetadataCount: number;
+  deduplicatedCount: number;
+  movedItemsCount: number;
+  movedItems: MovedResourceEntry[];
+  byModuleBeforeAfter: Array<{
+    moduleId: string;
+    moduleCode: string;
+    moduleName: string;
+    before: ModuleTabCounts;
+    after: ModuleTabCounts;
+    removedDuplicates: number;
+  }>;
+}
+
 type ModuleRow = {
   id: string;
   code: string;
@@ -40,23 +76,40 @@ type ModuleRow = {
 };
 
 type ExistingResourceRow = {
+  id: string;
   module_id: string;
+  type: RevisionResourceType;
   title: string;
+  chapter_order: number;
+  exam_year: number | null;
+  session_type: RevisionSessionType;
   file_url: string;
+  preview_url: string | null;
+  download_url: string | null;
+  correction_url: string | null;
+  file_format: RevisionFileFormat;
+  file_size_mb: number | null;
+  is_scanned: number;
+  summary_md: string | null;
+  is_published: number;
+  created_at: string;
 };
 
-function normalizeText(raw: string | null | undefined): string {
-  return String(raw ?? '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+type SourceEvidence = {
+  filename?: string | null;
+  pathText?: string | null;
+  resourceCategory?: string | null;
+  resourceKind?: string | null;
+  mimeType?: string | null;
+  fileSizeBytes?: number | null;
+  inspectionStatus?: string | null;
+  summaryMd?: string | null;
+};
 
 function normalizeTitleKey(raw: string): string {
-  return normalizeText(raw);
+  return normalizeForClassification(
+    String(raw ?? '').replace(/\.(pdf|pptx?|docx?|html?)$/i, '')
+  );
 }
 
 function extractDriveIdSafe(rawUrl: string | null | undefined): string | null {
@@ -101,6 +154,37 @@ export function detectRevisionFileFormat(
   return 'pdf';
 }
 
+// Strict token matchers operating on accent-stripped, separator-normalized strings
+const EXAM_CUE_RE =
+  /(?:^|\s)(?:examen|examens|exam|exams|exam[0-9]{1,4}|emd|emds|emd[0-9]{1,2}|rattrapage|rattrapages|rattrap|epreuve|epreuves|sujet|sujets|annale|annales|controle|controles|interro|interros|interrogation|interrogations|partiel|partiels|session|concours|corrige emd|correction emd|corrige examen|correction examen)(?:\s|$)/;
+
+const TP_CUE_RE =
+  /(?:^|\s)(?:travaux pratiques|manipulation|manipulations|manip|manips|compte rendu|cr tp|tp(?:0?[1-9]|1[0-9]|20)?)(?:\s|$)/;
+
+const TD_CUE_RE =
+  /(?:^|\s)(?:travaux diriges|serie|series|serie(?:0?[1-9]|1[0-9]|20)|feuille d exercices|fiche de td|fiche td|fiche d exercices|exo|exos|exo(?:0?[1-9]|1[0-9]|20)|exercice|exercices|corrige td|correction td|solution td|td(?:0?[1-9]|1[0-9]|20)?)(?:\s|$)/;
+
+const COURS_EXPLICIT_RE =
+  /(?:^|\s)(?:cours|cour|chapitre|chapitres|chap|ch(?:0?[1-9]|[1-9][0-9])?|lesson|lessons|lecon|lecons|polycopie|polycop|support de cours|support|diapo|diapos|diaporama|resume|resumes|fiche de revision|glossaire|lexique|annexe pharmacopee)(?:\s|$)/;
+
+function matchTextCue(norm: string): 'exam' | 'tp' | 'td' | null {
+  if (!norm) return null;
+  if (EXAM_CUE_RE.test(norm)) return 'exam';
+  if (TP_CUE_RE.test(norm)) return 'tp';
+  if (TD_CUE_RE.test(norm)) return 'td';
+  return null;
+}
+
+/**
+ * Classifies a revision resource with strict priority order:
+ *   1. `exam` cues in title/filename
+ *   2. `tp` cues in title/filename (boundary-safe: ignores `http`, `type`, `atp`, etc.)
+ *   3. `td` cues in title/filename (matches `1-1-TD6-Electrophorese.pdf`, `T.D`, `TD_02`, `serie`, `exo`)
+ *   4. Explicit `cours` markers in title/filename (protects lectures inside mixed folders like "Cours & TD")
+ *   5. `exam` / `tp` / `td` cues in folder `pathText`
+ *   6. Explicit metadata `resourceCategory` (`exam`, `tp`, `td`, `cours`, `syllabus`)
+ *   7. `resourceKind === 'exercise'` -> `td`, else `cours`
+ */
 export function classifyRevisionResourceType(params: {
   title?: string | null;
   filename?: string | null;
@@ -108,64 +192,59 @@ export function classifyRevisionResourceType(params: {
   resourceCategory?: string | null;
   resourceKind?: string | null;
 }): RevisionResourceType {
-  const category = String(params.resourceCategory ?? '').toLowerCase().trim();
-  const combined = normalizeText(
-    [params.title, params.filename, params.pathText].filter(Boolean).join(' ')
+  const titleNorm = normalizeForClassification(
+    [params.title, params.filename].filter(Boolean).join(' ')
   );
 
-  // Explicit category wins for clear types
-  if (category === 'exam') return 'exam';
-  if (category === 'tp') return 'tp';
-  if (category === 'td') return 'td';
-  if (category === 'cours' || category === 'syllabus') {
-    // Still guard against mislabeled exam files
-    if (/\b(examen|emd|rattrapage|sujet d examen)\b/.test(combined)) return 'exam';
+  // 1-3. Title & filename cues ALWAYS override generic source categories
+  const titleMatch = matchTextCue(titleNorm);
+  if (titleMatch) return titleMatch;
+
+  // 4. Explicit lecture marker in title prevents misclassifying a lecture placed inside a mixed folder
+  if (COURS_EXPLICIT_RE.test(titleNorm)) {
     return 'cours';
   }
 
-  // Keyword heuristics across title + filename + folder path
-  if (
-    /\b(exam|examen|examens|emd|rattrapage|concours|epreuve|partiel|interro|annale|annales|session normale|session de rattrapage)\b/.test(
-      combined
-    )
-  ) {
-    return 'exam';
-  }
-  if (/\b(tp|travaux pratiques)\b/.test(combined)) {
-    return 'tp';
-  }
-  if (
-    /\b(td|travaux diriges|exo|exos|exercice|exercices|serie d exercices|fiche d exercices|solution td|corrige td)\b/.test(
-      combined
-    )
-  ) {
-    return 'td';
-  }
+  // 5. Folder path cues (excluding filename already inspected)
+  const pathNorm = normalizeForClassification(params.pathText);
+  const pathMatch = matchTextCue(pathNorm);
+  if (pathMatch) return pathMatch;
 
+  // 6. Metadata category fallback
+  const category = String(params.resourceCategory ?? '').toLowerCase().trim();
+  if (category === 'exam') return 'exam';
+  if (category === 'tp') return 'tp';
+  if (category === 'td') return 'td';
+  if (category === 'cours' || category === 'syllabus') return 'cours';
+
+  // 7. Generic resourceKind fallback
   if (String(params.resourceKind ?? '').toLowerCase() === 'exercise') {
     return 'td';
   }
   return 'cours';
 }
 
-function detectExamMeta(
+export function detectExamMeta(
   type: RevisionResourceType,
   text: string
 ): { examYear: number | null; sessionType: RevisionSessionType } {
   if (type !== 'exam') return { examYear: null, sessionType: null };
-  const norm = normalizeText(text);
-  const yearMatch = norm.match(/\b(20[1-3]\d)\b/);
+  const norm = normalizeForClassification(text);
+  const yearMatch = norm.match(/\b(20[1-3][0-9])\b/);
   const examYear = yearMatch ? Number(yearMatch[1]) : null;
   let sessionType: RevisionSessionType = null;
-  if (/\brattrapage\b/.test(norm)) {
+  if (/\b(?:rattrapage|rattrapages|rattrap)\b/.test(norm)) {
     sessionType = 'rattrapage';
-  } else if (/\b(normale|emd)\b/.test(norm)) {
+  } else if (/\b(?:normale|emd|emds|emd[0-9]{1,2})\b/.test(norm)) {
     sessionType = 'normale';
   }
   return { examYear, sessionType };
 }
 
-function buildDriveViewUrl(driveFileId: string | null | undefined, webViewLink: string | null | undefined): string | null {
+function buildDriveViewUrl(
+  driveFileId: string | null | undefined,
+  webViewLink: string | null | undefined
+): string | null {
   const link = String(webViewLink ?? '').trim();
   if (link) {
     try {
@@ -198,12 +277,12 @@ function buildModuleMatcher(allModules: ModuleRow[]) {
     byId.set(mod.id, mod);
     const codes = [mod.code, mod.official_code, mod.slug].filter(Boolean) as string[];
     for (const c of codes) {
-      const nc = normalizeText(c);
+      const nc = normalizeForClassification(c);
       if (nc) byNormCode.set(nc, mod);
     }
     const names = [mod.title_fr, mod.official_name].filter(Boolean) as string[];
     for (const n of names) {
-      const nn = normalizeText(n);
+      const nn = normalizeForClassification(n);
       if (!nn) continue;
       const list = byNormName.get(nn) ?? [];
       if (!list.some((m) => m.id === mod.id)) {
@@ -224,16 +303,15 @@ function buildModuleMatcher(allModules: ModuleRow[]) {
     }
 
     if (hints.code) {
-      const nc = normalizeText(hints.code);
+      const nc = normalizeForClassification(hints.code);
       if (nc && byNormCode.has(nc)) {
         return byNormCode.get(nc)!;
       }
     }
 
-    const normLabel = normalizeText(hints.label);
+    const normLabel = normalizeForClassification(hints.label);
     if (!normLabel) return null;
 
-    // 1. Exact normalized title match (preferring same study_year)
     const exact = byNormName.get(normLabel);
     if (exact && exact.length > 0) {
       if (hints.studyYear) {
@@ -244,10 +322,9 @@ function buildModuleMatcher(allModules: ModuleRow[]) {
       return exact.find((m) => Boolean(m.is_active)) ?? exact[0];
     }
 
-    // 2. Clean substring match (e.g. "Biochimie 2eme" -> "Biochimie", "Botanique Pharmaceutique" -> "Botanique")
     const candidates = allModules.filter((mod) => {
       if (hints.studyYear && mod.study_year !== hints.studyYear) return false;
-      const modNorm = normalizeText(mod.title_fr);
+      const modNorm = normalizeForClassification(mod.title_fr);
       if (modNorm.length < 5) return false;
       return normLabel === modNorm || normLabel.includes(modNorm) || modNorm.includes(normLabel);
     });
@@ -255,6 +332,10 @@ function buildModuleMatcher(allModules: ModuleRow[]) {
 
     return null;
   };
+}
+
+function emptyTabCounts(): ModuleTabCounts {
+  return { cours: 0, td: 0, tp: 0, exam: 0, qcm_bank: 0 };
 }
 
 /**
@@ -278,7 +359,7 @@ export async function syncExistingContentToRevisionHub(
   const matchModule = buildModuleMatcher(allModules);
   const moduleById = new Map(allModules.map((m) => [m.id, m]));
 
-  const existingRows = await conn.queryAll<ExistingResourceRow>(
+  const existingRows = await conn.queryAll<{ module_id: string; title: string; file_url: string }>(
     `SELECT module_id, title, file_url FROM revision_resources`
   );
 
@@ -381,10 +462,10 @@ export async function syncExistingContentToRevisionHub(
       return;
     }
 
-    const { examYear, sessionType } = detectExamMeta(
-      candidate.type,
-      candidate.examText ?? title
-    );
+    const { examYear, sessionType } = detectExamMeta(candidate.type, candidate.examText ?? title);
+    const extractedNum = extractNumericOrder(candidate.examText ?? title, candidate.type).groupNum;
+    const chapterOrder =
+      extractedNum !== null ? extractedNum : Math.max(0, Math.floor(candidate.chapterOrder ?? 0));
 
     const id = `rr-${crypto.randomUUID()}`;
     await conn.execute(
@@ -400,7 +481,7 @@ export async function syncExistingContentToRevisionHub(
         mod.id,
         candidate.type,
         title,
-        Math.max(0, Math.floor(candidate.chapterOrder ?? 0)),
+        chapterOrder,
         examYear,
         sessionType,
         parsedUrl.viewUrl,
@@ -424,7 +505,7 @@ export async function syncExistingContentToRevisionHub(
     bumpModuleCount(mod, 'inserted');
   }
 
-  // 1. curriculum_resources (highest priority: human-curated Bibliothèque items linked to modules)
+  // 1. curriculum_resources
   if (await tableExists(conn, 'curriculum_resources')) {
     const rows = await conn.queryAll<{
       module_id: string;
@@ -463,7 +544,7 @@ export async function syncExistingContentToRevisionHub(
     }
   }
 
-  // 2. documents (only rows with valid http(s)/Drive source_url linked to a module)
+  // 2. documents
   if (await tableExists(conn, 'documents')) {
     const rows = await conn.queryAll<{
       module_id: string | null;
@@ -491,7 +572,7 @@ export async function syncExistingContentToRevisionHub(
     }
   }
 
-  // 3. drive_discovery_items (organized scanned Drive files matched by module_label + scan study_year)
+  // 3. drive_discovery_items
   if (await tableExists(conn, 'drive_discovery_items')) {
     const hasScans = await tableExists(conn, 'drive_discovery_scans');
     const rows = await conn.queryAll<{
@@ -555,7 +636,7 @@ export async function syncExistingContentToRevisionHub(
     }
   }
 
-  // 4. curriculum_staging_resources (only non-rejected staging modules matching an existing module)
+  // 4. curriculum_staging_resources
   if (
     (await tableExists(conn, 'curriculum_staging_resources')) &&
     (await tableExists(conn, 'curriculum_staging_modules'))
@@ -611,4 +692,379 @@ export async function syncExistingContentToRevisionHub(
     a.moduleCode.localeCompare(b.moduleCode)
   );
   return result;
+}
+
+/**
+ * Re-evaluates ALL existing `revision_resources` rows against the strict classifier
+ * and their original source rows (`drive_discovery_items`, `curriculum_resources`,
+ * `curriculum_staging_resources`, `documents`), updates `type` / `chapter_order` /
+ * `exam_year` / `session_type` / `file_format` / `file_size_mb` / `is_scanned`,
+ * and safely merges duplicate rows inside the same module without touching source tables.
+ */
+export async function reclassifyAndDeduplicateRevisionHub(
+  conn: DatabaseConnection,
+  opts?: { ensureSchema?: () => Promise<void> }
+): Promise<RevisionReclassifyResult> {
+  if (opts?.ensureSchema) {
+    await opts.ensureSchema();
+  }
+
+  const allModules = await conn.queryAll<ModuleRow>(
+    `SELECT id, code, slug, study_year, title_fr, official_name, official_code, is_active
+     FROM modules`
+  );
+  const moduleById = new Map(allModules.map((m) => [m.id, m]));
+
+  // Build evidence lookup maps from original source tables
+  const evidenceByDriveId = new Map<string, SourceEvidence>();
+  const evidenceByModTitle = new Map<string, SourceEvidence>();
+
+  const registerEvidence = (
+    driveId: string | null | undefined,
+    moduleId: string | null | undefined,
+    titleOrName: string | null | undefined,
+    ev: SourceEvidence
+  ) => {
+    const cleanDid = String(driveId ?? '').trim();
+    if (cleanDid) {
+      const prev = evidenceByDriveId.get(cleanDid) ?? {};
+      evidenceByDriveId.set(cleanDid, {
+        filename: prev.filename || ev.filename,
+        pathText: prev.pathText || ev.pathText,
+        resourceCategory: prev.resourceCategory || ev.resourceCategory,
+        resourceKind: prev.resourceKind || ev.resourceKind,
+        mimeType: prev.mimeType || ev.mimeType,
+        fileSizeBytes: prev.fileSizeBytes ?? ev.fileSizeBytes,
+        inspectionStatus: prev.inspectionStatus || ev.inspectionStatus,
+        summaryMd: prev.summaryMd || ev.summaryMd,
+      });
+    }
+    if (moduleId && titleOrName) {
+      const key = `${moduleId}|${normalizeTitleKey(titleOrName)}`;
+      const prev = evidenceByModTitle.get(key) ?? {};
+      evidenceByModTitle.set(key, {
+        filename: prev.filename || ev.filename,
+        pathText: prev.pathText || ev.pathText,
+        resourceCategory: prev.resourceCategory || ev.resourceCategory,
+        resourceKind: prev.resourceKind || ev.resourceKind,
+        mimeType: prev.mimeType || ev.mimeType,
+        fileSizeBytes: prev.fileSizeBytes ?? ev.fileSizeBytes,
+        inspectionStatus: prev.inspectionStatus || ev.inspectionStatus,
+        summaryMd: prev.summaryMd || ev.summaryMd,
+      });
+    }
+  };
+
+  if (await tableExists(conn, 'curriculum_resources')) {
+    const rows = await conn.queryAll<{
+      module_id: string;
+      resource_kind: string;
+      title: string;
+      drive_file_id: string;
+      original_filename: string;
+      curation_note: string | null;
+    }>(
+      `SELECT module_id, resource_kind, title, drive_file_id, original_filename, curation_note
+       FROM curriculum_resources`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, r.module_id, r.title, {
+        filename: r.original_filename,
+        resourceKind: r.resource_kind,
+        summaryMd: r.curation_note,
+      });
+    }
+  }
+
+  if (await tableExists(conn, 'drive_discovery_items')) {
+    const rows = await conn.queryAll<{
+      drive_file_id: string;
+      name: string;
+      mime_type: string;
+      path_text: string;
+      resource_category: string;
+      file_size_bytes: number | null;
+      inspection_status: string;
+      extracted_summary: string | null;
+    }>(
+      `SELECT drive_file_id, name, mime_type, path_text, resource_category,
+              file_size_bytes, inspection_status, extracted_summary
+       FROM drive_discovery_items
+       WHERE item_kind = 'file'`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, null, r.name, {
+        filename: r.name,
+        pathText: r.path_text,
+        resourceCategory: r.resource_category,
+        mimeType: r.mime_type,
+        fileSizeBytes: r.file_size_bytes,
+        inspectionStatus: r.inspection_status,
+        summaryMd: r.extracted_summary,
+      });
+    }
+  }
+
+  if (await tableExists(conn, 'curriculum_staging_resources')) {
+    const rows = await conn.queryAll<{
+      drive_file_id: string;
+      title_fr: string;
+      filename: string;
+      path_text: string;
+      resource_kind: string;
+      inspection_status: string;
+    }>(
+      `SELECT drive_file_id, title_fr, filename, path_text, resource_kind, inspection_status
+       FROM curriculum_staging_resources`
+    );
+    for (const r of rows) {
+      registerEvidence(r.drive_file_id, null, r.title_fr, {
+        filename: r.filename,
+        pathText: r.path_text,
+        resourceKind: r.resource_kind,
+        inspectionStatus: r.inspection_status,
+      });
+    }
+  }
+
+  const allResources = await conn.queryAll<ExistingResourceRow>(
+    `SELECT id, module_id, type, title, chapter_order, exam_year, session_type,
+            file_url, preview_url, download_url, correction_url,
+            file_format, file_size_mb, is_scanned, summary_md, is_published, created_at
+     FROM revision_resources
+     ORDER BY module_id ASC, created_at ASC, id ASC`
+  );
+
+  // Track linked questions and progress counts so we keep the most-used row during dedup
+  const linkedQCounts = new Map<string, number>();
+  const qRows = await conn.queryAll<{ resource_id: string; cnt: number }>(
+    `SELECT resource_id, count(*) AS cnt FROM questions WHERE resource_id IS NOT NULL GROUP BY resource_id`
+  );
+  for (const r of qRows) linkedQCounts.set(r.resource_id, Number(r.cnt));
+
+  const progressCounts = new Map<string, number>();
+  const pRows = await conn.queryAll<{ resource_id: string; cnt: number }>(
+    `SELECT resource_id, count(*) AS cnt FROM user_resource_progress GROUP BY resource_id`
+  );
+  for (const r of pRows) progressCounts.set(r.resource_id, Number(r.cnt));
+
+  const beforeByMod = new Map<string, ModuleTabCounts>();
+  const afterByMod = new Map<string, ModuleTabCounts>();
+  const removedByMod = new Map<string, number>();
+
+  for (const row of allResources) {
+    const b = beforeByMod.get(row.module_id) ?? emptyTabCounts();
+    b[row.type] += 1;
+    beforeByMod.set(row.module_id, b);
+  }
+
+  // Deduplication groups inside each module (Drive file ID first, then normalized title + size)
+  const scoreKeeper = (r: ExistingResourceRow): number => {
+    let score = 0;
+    if (r.correction_url) score += 20;
+    if (r.summary_md) score += 10;
+    if (r.file_size_mb !== null) score += 5;
+    if (r.chapter_order > 0) score += 4;
+    if (r.is_published) score += 3;
+    if (!/\.(pdf|pptx?|docx?|html?)$/i.test(r.title)) score += 2;
+    score += (linkedQCounts.get(r.id) ?? 0) * 50;
+    score += (progressCounts.get(r.id) ?? 0) * 15;
+    return score;
+  };
+
+  const keeperByDriveKey = new Map<string, ExistingResourceRow>();
+  const keeperByTitleKey = new Map<string, ExistingResourceRow>();
+  const duplicateMergeTargets = new Map<string, string>(); // duplicateId -> keeperId
+
+  const orderedForDedup = [...allResources].sort((a, b) => scoreKeeper(b) - scoreKeeper(a));
+
+  for (const row of orderedForDedup) {
+    const did = extractDriveIdSafe(row.file_url);
+    const driveKey = did ? `${row.module_id}|${did}` : null;
+    const normTitle = normalizeTitleKey(row.title);
+    const titleKey = normTitle ? `${row.module_id}|${normTitle}` : null;
+
+    if (driveKey && keeperByDriveKey.has(driveKey)) {
+      duplicateMergeTargets.set(row.id, keeperByDriveKey.get(driveKey)!.id);
+      continue;
+    }
+    if (titleKey && keeperByTitleKey.has(titleKey)) {
+      const existingKeeper = keeperByTitleKey.get(titleKey)!;
+      // Only merge by title when Drive IDs match or at least one is missing or file sizes match
+      const existingDid = extractDriveIdSafe(existingKeeper.file_url);
+      const sameSize =
+        row.file_size_mb !== null &&
+        existingKeeper.file_size_mb !== null &&
+        Math.abs(row.file_size_mb - existingKeeper.file_size_mb) < 0.05;
+      if (!did || !existingDid || did === existingDid || sameSize) {
+        duplicateMergeTargets.set(row.id, existingKeeper.id);
+        continue;
+      }
+    }
+
+    if (driveKey) keeperByDriveKey.set(driveKey, row);
+    if (titleKey) keeperByTitleKey.set(titleKey, row);
+  }
+
+  let deduplicatedCount = 0;
+  for (const [dupId, keeperId] of duplicateMergeTargets.entries()) {
+    const dupRow = allResources.find((r) => r.id === dupId);
+    if (!dupRow) continue;
+
+    // Safely re-point questions & merge progress onto keeper before deleting duplicate
+    await conn.execute(`UPDATE questions SET resource_id = ? WHERE resource_id = ?`, [
+      keeperId,
+      dupId,
+    ]);
+    await conn.execute(
+      `INSERT OR IGNORE INTO user_resource_progress (user_id, resource_id, status, last_opened_at, completed_at)
+       SELECT user_id, ?, status, last_opened_at, completed_at
+       FROM user_resource_progress
+       WHERE resource_id = ?`,
+      [keeperId, dupId]
+    );
+    await conn.execute(`DELETE FROM user_resource_progress WHERE resource_id = ?`, [dupId]);
+    await conn.execute(`DELETE FROM revision_resources WHERE id = ?`, [dupId]);
+
+    deduplicatedCount += 1;
+    removedByMod.set(dupRow.module_id, (removedByMod.get(dupRow.module_id) ?? 0) + 1);
+  }
+
+  // Reclassify remaining rows
+  const nowIso = new Date().toISOString();
+  const movedItems: MovedResourceEntry[] = [];
+  let movedItemsCount = 0;
+  let reclassifiedCount = 0;
+  let updatedMetadataCount = 0;
+
+  for (const row of allResources) {
+    if (duplicateMergeTargets.has(row.id)) continue;
+
+    const mod = moduleById.get(row.module_id);
+    const did = extractDriveIdSafe(row.file_url);
+    const ev =
+      (did ? evidenceByDriveId.get(did) : undefined) ??
+      evidenceByModTitle.get(`${row.module_id}|${normalizeTitleKey(row.title)}`) ??
+      {};
+
+    // Preserve explicit qcm_bank type if manually created
+    const nextType: RevisionResourceType =
+      row.type === 'qcm_bank'
+        ? 'qcm_bank'
+        : classifyRevisionResourceType({
+            title: row.title,
+            filename: ev.filename,
+            pathText: ev.pathText,
+            resourceCategory: ev.resourceCategory,
+            resourceKind: ev.resourceKind,
+          });
+
+    const examText = [row.title, ev.filename, ev.pathText].filter(Boolean).join(' ');
+    const { examYear: detectedYear, sessionType: detectedSession } = detectExamMeta(
+      nextType,
+      examText
+    );
+    const nextExamYear = nextType === 'exam' ? (detectedYear ?? row.exam_year ?? null) : null;
+    const nextSessionType =
+      nextType === 'exam' ? (detectedSession ?? row.session_type ?? null) : null;
+
+    const numericOrder = extractNumericOrder(ev.filename || row.title, nextType).groupNum;
+    const fallbackNumericOrder = extractNumericOrder(row.title, nextType).groupNum;
+    const nextChapterOrder =
+      fallbackNumericOrder !== null
+        ? fallbackNumericOrder
+        : numericOrder !== null
+          ? numericOrder
+          : row.chapter_order;
+
+    const nextFormat =
+      row.file_format === 'other' || !row.file_format
+        ? detectRevisionFileFormat(ev.filename || row.title, ev.mimeType)
+        : row.file_format;
+
+    const nextSizeMb =
+      row.file_size_mb !== null
+        ? row.file_size_mb
+        : typeof ev.fileSizeBytes === 'number' && ev.fileSizeBytes > 0
+          ? Math.round((ev.fileSizeBytes / (1024 * 1024)) * 100) / 100
+          : null;
+
+    const nextIsScanned =
+      row.is_scanned === 1 || ev.inspectionStatus === 'scanned_pdf_review' ? 1 : 0;
+
+    const typeChanged = nextType !== row.type;
+    const metaChanged =
+      nextExamYear !== row.exam_year ||
+      nextSessionType !== row.session_type ||
+      nextChapterOrder !== row.chapter_order ||
+      nextFormat !== row.file_format ||
+      nextSizeMb !== row.file_size_mb ||
+      nextIsScanned !== row.is_scanned;
+
+    if (typeChanged || metaChanged) {
+      await conn.execute(
+        `UPDATE revision_resources
+         SET type = ?, chapter_order = ?, exam_year = ?, session_type = ?,
+             file_format = ?, file_size_mb = ?, is_scanned = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          nextType,
+          nextChapterOrder,
+          nextExamYear,
+          nextSessionType,
+          nextFormat,
+          nextSizeMb,
+          nextIsScanned,
+          nowIso,
+          row.id,
+        ]
+      );
+      if (typeChanged) {
+        reclassifiedCount += 1;
+        movedItemsCount += 1;
+        if (movedItems.length < 200) {
+          movedItems.push({
+            id: row.id,
+            moduleCode: mod?.code ?? row.module_id,
+            moduleName: mod?.title_fr ?? row.module_id,
+            title: row.title,
+            fromType: row.type,
+            toType: nextType,
+          });
+        }
+      } else {
+        updatedMetadataCount += 1;
+      }
+    }
+
+    const a = afterByMod.get(row.module_id) ?? emptyTabCounts();
+    a[nextType] += 1;
+    afterByMod.set(row.module_id, a);
+  }
+
+  const allModIds = new Set([...beforeByMod.keys(), ...afterByMod.keys()]);
+  const byModuleBeforeAfter = Array.from(allModIds)
+    .map((moduleId) => {
+      const mod = moduleById.get(moduleId);
+      return {
+        moduleId,
+        moduleCode: mod?.code ?? moduleId,
+        moduleName: mod?.title_fr ?? moduleId,
+        before: beforeByMod.get(moduleId) ?? emptyTabCounts(),
+        after: afterByMod.get(moduleId) ?? emptyTabCounts(),
+        removedDuplicates: removedByMod.get(moduleId) ?? 0,
+      };
+    })
+    .sort((a, b) => a.moduleCode.localeCompare(b.moduleCode));
+
+  return {
+    totalBefore: allResources.length,
+    totalAfter: allResources.length - deduplicatedCount,
+    reclassifiedCount,
+    updatedMetadataCount,
+    deduplicatedCount,
+    movedItemsCount,
+    movedItems,
+    byModuleBeforeAfter,
+  };
 }

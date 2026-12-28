@@ -366,3 +366,187 @@ test('syncExistingContentToRevisionHub imports from existing tables, classifies 
     else process.env.TURSO_AUTH_TOKEN = prevTursoToken;
   }
 });
+
+test('strict classifier, natural numeric sort, corrigé pairing, and reclassifyAndDeduplicateRevisionHub', async () => {
+  const {
+    classifyRevisionResourceType,
+    detectExamMeta,
+    reclassifyAndDeduplicateRevisionHub,
+  } = await import('../services/revision-hub-sync');
+  const { sortRevisionResourcesByTab, extractNumericOrder } = await import('../../lib/revisionSort');
+
+  // Tricky filenames MUST override generic categories (reference / cours)
+  assert.equal(
+    classifyRevisionResourceType({
+      title: '1-1-TD6-Electrophorese.pdf',
+      resourceCategory: 'cours',
+      resourceKind: 'reference',
+    }),
+    'td'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'TP_02_Optique.pdf',
+      resourceCategory: 'cours',
+    }),
+    'tp'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'T.D. n°4 - Cinétique.pdf',
+      resourceCategory: 'cours',
+    }),
+    'td'
+  );
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'EMD_2024_Normale.pdf',
+      resourceCategory: 'cours',
+      resourceKind: 'reference',
+    }),
+    'exam'
+  );
+  const emdMeta = detectExamMeta('exam', 'EMD_2024_Normale.pdf');
+  assert.equal(emdMeta.examYear, 2024);
+  assert.equal(emdMeta.sessionType, 'normale');
+
+  assert.equal(
+    classifyRevisionResourceType({
+      title: 'Cours 10 - Osmométrie.pdf',
+      pathText: '2e/Biophysique/Cours & TD/',
+    }),
+    'cours'
+  );
+
+  // False-positive safety: http, type, atp, rat must NOT match tp/td/exam
+  for (const safeTitle of [
+    'http_protocole_guide.pdf',
+    'Types_de_liaisons_chimiques.pdf',
+    'Metabolisme_ATP_Synthase.pdf',
+    'Anatomie_du_rat_de_laboratoire.pdf',
+  ]) {
+    assert.equal(
+      classifyRevisionResourceType({ title: safeTitle }),
+      'cours',
+      `Expected ${safeTitle} to stay in cours`
+    );
+  }
+
+  // Numeric extraction picks type-specific number (TD6 -> 6, not leading 1)
+  assert.equal(extractNumericOrder('1-1-TD6-Electrophorese.pdf', 'td').groupNum, 6);
+  assert.equal(extractNumericOrder('Cours 10 - Osmométrie.pdf', 'cours').groupNum, 10);
+
+  // Natural numeric sort for Cours (1, 2, 10 — not 1, 10, 2)
+  const sortedCours = sortRevisionResourcesByTab(
+    [
+      { title: 'Cours 10 - Osmométrie.pdf', chapterOrder: 0 },
+      { title: 'Cours 2 - Statique.pdf', chapterOrder: 0 },
+      { title: 'Cours 1 - Introduction.pdf', chapterOrder: 0 },
+    ],
+    'cours'
+  );
+  assert.deepEqual(
+    sortedCours.map((x) => x.title),
+    [
+      'Cours 1 - Introduction.pdf',
+      'Cours 2 - Statique.pdf',
+      'Cours 10 - Osmométrie.pdf',
+    ]
+  );
+
+  // TD sort pairs corrigé right after its matching TD
+  const sortedTd = sortRevisionResourcesByTab(
+    [
+      { title: 'TD 10 - Thermodynamique' },
+      { title: 'Corrigé TD 6 - Electrophorèse' },
+      { title: '1-1-TD6-Electrophorese.pdf' },
+      { title: 'TD 2 - Solutions' },
+    ],
+    'td'
+  );
+  assert.deepEqual(
+    sortedTd.map((x) => x.title),
+    [
+      'TD 2 - Solutions',
+      '1-1-TD6-Electrophorese.pdf',
+      'Corrigé TD 6 - Electrophorèse',
+      'TD 10 - Thermodynamique',
+    ]
+  );
+
+  // Exam sort: examYear DESC, normale before rattrapage
+  const sortedExams = sortRevisionResourcesByTab(
+    [
+      { title: 'EMD 2022', examYear: 2022, sessionType: 'normale' },
+      { title: 'Rattrapage 2024', examYear: 2024, sessionType: 'rattrapage' },
+      { title: 'EMD 2024 Normale', examYear: 2024, sessionType: 'normale' },
+    ],
+    'exam'
+  );
+  assert.deepEqual(
+    sortedExams.map((x) => x.title),
+    ['EMD 2024 Normale', 'Rattrapage 2024', 'EMD 2022']
+  );
+
+  // DB audit/reclassification & safe duplicate merging
+  const prevProvider = process.env.DATABASE_PROVIDER;
+  const prevSqlite = process.env.SQLITE_PATH;
+  const prevTursoUrl = process.env.TURSO_DATABASE_URL;
+  const prevTursoToken = process.env.TURSO_AUTH_TOKEN;
+  process.env.DATABASE_PROVIDER = 'local';
+  process.env.SQLITE_PATH = ':memory:';
+  delete process.env.TURSO_DATABASE_URL;
+  delete process.env.TURSO_AUTH_TOKEN;
+
+  const conn = await createDatabase(':memory:');
+  try {
+    await runMigrations(conn, getMigrationsDir());
+    await conn.execute(
+      `INSERT INTO modules (id, code, study_year, semester, semester_status, title_fr, title_ar, coefficient, sort_order, is_active)
+       VALUES ('mod-bioph', 'Y2-BIOPHYSIQUE', 2, 1, 's1', 'Biophysique', 'الفيزياء الحيوية', 3, 1, 1)`
+    );
+
+    const sharedDriveId = '1BiophysiqueTD6SharedId_ABCDEF';
+    const tpDriveId = '1BiophysiqueTP2DriveId_ABCDEFGH';
+    const emdDriveId = '1BiophysiqueEMD2024Id_ABCDEFGH';
+
+    await conn.execute(
+      `INSERT INTO revision_resources (id, module_id, type, title, chapter_order, file_url, file_format, is_published)
+       VALUES
+         ('rr-td-wrong', 'mod-bioph', 'cours', '1-1-TD6-Electrophorese.pdf', 0, 'https://drive.google.com/file/d/${sharedDriveId}/view', 'pdf', 1),
+         ('rr-td-dup', 'mod-bioph', 'cours', '1-1-TD6-Electrophorese', 0, 'https://drive.google.com/file/d/${sharedDriveId}/view', 'pdf', 1),
+         ('rr-tp-wrong', 'mod-bioph', 'cours', 'TP_02_Optique.pdf', 0, 'https://drive.google.com/file/d/${tpDriveId}/view', 'pdf', 1),
+         ('rr-emd-wrong', 'mod-bioph', 'cours', 'EMD_2024_Normale.pdf', 0, 'https://drive.google.com/file/d/${emdDriveId}/view', 'pdf', 1)`
+    );
+    await conn.execute(
+      `INSERT INTO questions (id, module_id, resource_id, question_type, scoring_mode, language, stem, status)
+       VALUES ('q-link-1', 'mod-bioph', 'rr-td-dup', 'QCS', 'strict', 'fr', 'Question liée au doublon', 'published')`
+    );
+
+    const audit = await reclassifyAndDeduplicateRevisionHub(conn);
+    assert.equal(audit.totalBefore, 4);
+    assert.equal(audit.totalAfter, 3);
+    assert.equal(audit.deduplicatedCount, 1);
+    assert.equal(audit.reclassifiedCount, 3);
+
+    const modStats = audit.byModuleBeforeAfter.find((m) => m.moduleCode === 'Y2-BIOPHYSIQUE');
+    assert.deepEqual(modStats?.before, { cours: 4, td: 0, tp: 0, exam: 0, qcm_bank: 0 });
+    assert.deepEqual(modStats?.after, { cours: 0, td: 1, tp: 1, exam: 1, qcm_bank: 0 });
+
+    // Question stayed attached to surviving keeper row
+    const qAfter = await conn.queryGet<{ resource_id: string | null }>(
+      `SELECT resource_id FROM questions WHERE id = 'q-link-1'`
+    );
+    assert.equal(qAfter?.resource_id, 'rr-td-dup');
+  } finally {
+    conn.close();
+    if (prevProvider === undefined) delete process.env.DATABASE_PROVIDER;
+    else process.env.DATABASE_PROVIDER = prevProvider;
+    if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+    else process.env.SQLITE_PATH = prevSqlite;
+    if (prevTursoUrl === undefined) delete process.env.TURSO_DATABASE_URL;
+    else process.env.TURSO_DATABASE_URL = prevTursoUrl;
+    if (prevTursoToken === undefined) delete process.env.TURSO_AUTH_TOKEN;
+    else process.env.TURSO_AUTH_TOKEN = prevTursoToken;
+  }
+});

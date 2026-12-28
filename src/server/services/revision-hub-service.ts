@@ -11,12 +11,20 @@ import {
   userQuestionState,
   userResourceProgress,
 } from '../db/schema';
+import { sortRevisionResourcesByTab } from '../../lib/revisionSort';
 import {
   syncExistingContentToRevisionHub,
+  reclassifyAndDeduplicateRevisionHub,
   type RevisionSyncResult,
+  type RevisionReclassifyResult,
 } from './revision-hub-sync';
 
-export { syncExistingContentToRevisionHub, type RevisionSyncResult };
+export {
+  syncExistingContentToRevisionHub,
+  reclassifyAndDeduplicateRevisionHub,
+  type RevisionSyncResult,
+  type RevisionReclassifyResult,
+};
 
 export class RevisionHubError extends Error {
   constructor(
@@ -278,12 +286,17 @@ export function ensureRevisionHubSchema(conn: DatabaseConnection): Promise<void>
       'CREATE INDEX IF NOT EXISTS "idx_user_question_state_user_bookmarked" ON "user_question_state" ("user_id", "is_bookmarked")'
     );
 
-    // Run idempotent auto-sync once per cold start so existing curriculum/Drive items appear immediately
+    // Run idempotent auto-sync + strict reclassification/deduplication once per cold start
     try {
       const syncResult = await syncExistingContentToRevisionHub(conn);
-      if (syncResult.insertedTotal > 0) {
+      const reclassResult = await reclassifyAndDeduplicateRevisionHub(conn);
+      if (
+        syncResult.insertedTotal > 0 ||
+        reclassResult.reclassifiedCount > 0 ||
+        reclassResult.deduplicatedCount > 0
+      ) {
         console.info(
-          `[revision-hub-sync] Auto-synced ${syncResult.insertedTotal} existing resource(s) (${syncResult.skippedDuplicates} duplicates skipped)`
+          `[revision-hub-sync] Auto-sync: +${syncResult.insertedTotal} inserted, ${reclassResult.reclassifiedCount} reclassified, ${reclassResult.deduplicatedCount} duplicates merged (total=${reclassResult.totalAfter})`
         );
       }
     } catch (syncErr) {
@@ -590,9 +603,37 @@ export class RevisionHubService {
       }
     }
 
+    type RevisionResourceDetailItem = {
+      id: string;
+      moduleId: string;
+      type: 'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank';
+      title: string;
+      chapterOrder: number;
+      examYear: number | null;
+      sessionType: 'normale' | 'rattrapage' | null;
+      fileUrl: string;
+      previewUrl: string | null;
+      downloadUrl: string | null;
+      correctionUrl: string | null;
+      fileFormat: 'pdf' | 'pptx' | 'docx' | 'html' | 'other';
+      fileSizeMb: number | null;
+      isScanned: boolean;
+      isExternalShared: boolean;
+      summaryMd: string | null;
+      isPublished: boolean;
+      createdAt: string;
+      updatedAt: string;
+      progress: {
+        status: 'todo' | 'done';
+        lastOpenedAt: string | null;
+        completedAt: string | null;
+      };
+      linkedQuestionCount: number;
+    };
+
     const grouped: Record<
       'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank',
-      Array<Record<string, unknown>>
+      RevisionResourceDetailItem[]
     > = {
       cours: [],
       td: [],
@@ -635,9 +676,17 @@ export class RevisionHubService {
       });
     }
 
+    const sortedGrouped = {
+      cours: sortRevisionResourcesByTab(grouped.cours, 'cours'),
+      td: sortRevisionResourcesByTab(grouped.td, 'td'),
+      tp: sortRevisionResourcesByTab(grouped.tp, 'tp'),
+      exam: sortRevisionResourcesByTab(grouped.exam, 'exam'),
+      qcm_bank: sortRevisionResourcesByTab(grouped.qcm_bank, 'qcm_bank'),
+    };
+
     return {
       module: formatModuleDto(mod),
-      resources: grouped,
+      resources: sortedGrouped,
       stats: {
         totalPublishedResources: resourceRows.filter((r) => r.isPublished).length,
         completedCount,
@@ -1200,9 +1249,15 @@ export class RevisionHubService {
     return { deleted: true, id: resourceId };
   }
 
-  async adminSyncExistingContent(): Promise<RevisionSyncResult> {
-    return syncExistingContentToRevisionHub(this.conn, {
-      ensureSchema: () => ensureRevisionHubSchema(this.conn),
-    });
+  async adminSyncExistingContent(): Promise<
+    RevisionSyncResult & { reclassification: RevisionReclassifyResult }
+  > {
+    await ensureRevisionHubSchema(this.conn);
+    const syncResult = await syncExistingContentToRevisionHub(this.conn);
+    const reclassification = await reclassifyAndDeduplicateRevisionHub(this.conn);
+    return {
+      ...syncResult,
+      reclassification,
+    };
   }
 }
