@@ -13,36 +13,171 @@ export interface GoogleOAuthConfig {
   redirectUri: string;
 }
 
-export function getGoogleOAuthConfig(): GoogleOAuthConfig | null {
-  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() ?? '';
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() ?? '';
-  const rawAppUrl = process.env.APP_URL?.trim().replace(/\/+$/, '') ?? '';
-  if (!clientId || !clientSecret || !rawAppUrl) {
-    return null;
+const DEFAULT_PRODUCTION_APP_URL = 'https://pharma-helper.vercel.app';
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  let value = raw.trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
   }
+  return value;
+}
+
+function normalizeOrigin(raw: string | undefined): string | null {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, '');
+  if (!cleaned) return null;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
   try {
-    const parsed = new URL(rawAppUrl);
+    const parsed = new URL(withScheme);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return null;
     }
-    const appUrl = rawAppUrl;
-    return {
-      clientId,
-      clientSecret,
-      appUrl,
-      redirectUri: `${appUrl}/api/auth/google/callback`,
-    };
+    return parsed.origin;
   } catch {
     return null;
   }
 }
 
-export function isGoogleOAuthConfigured(): boolean {
-  return getGoogleOAuthConfig() !== null;
+function getTrustedRequestOrigin(req: Request | undefined): string | null {
+  if (!req) return null;
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const rawHost =
+    (typeof forwardedHost === 'string'
+      ? forwardedHost.split(',')[0]
+      : Array.isArray(forwardedHost)
+        ? forwardedHost[0]
+        : undefined) ?? req.headers.host;
+  const host = rawHost?.trim().toLowerCase() ?? '';
+  if (!host || /[\s/\\@]/.test(host)) return null;
+
+  const hostname = host.split(':')[0] ?? '';
+  const isTrustedHost =
+    hostname === 'pharma-helper.vercel.app' ||
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.vercel.app') ||
+    hostname.endsWith('.run.app');
+  if (!isTrustedHost) return null;
+
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const rawProto =
+    typeof forwardedProto === 'string'
+      ? forwardedProto.split(',')[0]?.trim().toLowerCase()
+      : Array.isArray(forwardedProto)
+        ? forwardedProto[0]?.trim().toLowerCase()
+        : undefined;
+  const proto =
+    rawProto === 'http' || rawProto === 'https'
+      ? rawProto
+      : isHttpsRequest(req)
+        ? 'https'
+        : 'http';
+
+  return normalizeOrigin(`${proto}://${host}`);
+}
+
+export function resolveGoogleOAuthAppUrl(req?: Request): {
+  appUrl: string | null;
+  source: 'APP_URL' | 'VERCEL_PROJECT_PRODUCTION_URL' | 'request_origin' | 'VERCEL_URL' | 'default_production' | null;
+} {
+  const fromAppUrl = normalizeOrigin(process.env.APP_URL);
+  if (fromAppUrl) {
+    return { appUrl: fromAppUrl, source: 'APP_URL' };
+  }
+
+  const fromProdUrl = normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+  if (fromProdUrl) {
+    return { appUrl: fromProdUrl, source: 'VERCEL_PROJECT_PRODUCTION_URL' };
+  }
+
+  const fromReq = getTrustedRequestOrigin(req);
+  if (fromReq) {
+    return { appUrl: fromReq, source: 'request_origin' };
+  }
+
+  const fromVercelUrl = normalizeOrigin(process.env.VERCEL_URL);
+  if (fromVercelUrl) {
+    return { appUrl: fromVercelUrl, source: 'VERCEL_URL' };
+  }
+
+  if (process.env.VERCEL === '1' || process.env.VERCEL_ENV === 'production') {
+    return { appUrl: DEFAULT_PRODUCTION_APP_URL, source: 'default_production' };
+  }
+
+  return { appUrl: null, source: null };
+}
+
+export function getGoogleOAuthDiagnostics(req?: Request): {
+  configured: boolean;
+  hasClientId: boolean;
+  hasClientSecret: boolean;
+  hasAppUrlEnv: boolean;
+  appUrlEnvValid: boolean;
+  resolvedAppUrlSource: string | null;
+  missing: string[];
+} {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const rawAppUrl = cleanEnvValue(process.env.APP_URL);
+  const appUrlEnvValid = Boolean(normalizeOrigin(process.env.APP_URL));
+  const resolved = resolveGoogleOAuthAppUrl(req);
+
+  const missing: string[] = [];
+  if (!clientId) missing.push('GOOGLE_CLIENT_ID');
+  if (!clientSecret) missing.push('GOOGLE_CLIENT_SECRET');
+  if (!resolved.appUrl) missing.push('APP_URL');
+
+  return {
+    configured: missing.length === 0,
+    hasClientId: Boolean(clientId),
+    hasClientSecret: Boolean(clientSecret),
+    hasAppUrlEnv: Boolean(rawAppUrl),
+    appUrlEnvValid,
+    resolvedAppUrlSource: resolved.source,
+    missing,
+  };
+}
+
+export function getGoogleOAuthConfig(req?: Request): GoogleOAuthConfig | null {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const resolved = resolveGoogleOAuthAppUrl(req);
+
+  if (!clientId || !clientSecret || !resolved.appUrl) {
+    const diag = getGoogleOAuthDiagnostics(req);
+    console.warn('[google oauth] unavailable:', {
+      hasClientId: diag.hasClientId,
+      hasClientSecret: diag.hasClientSecret,
+      hasAppUrlEnv: diag.hasAppUrlEnv,
+      appUrlEnvValid: diag.appUrlEnvValid,
+      resolvedAppUrlSource: diag.resolvedAppUrlSource,
+      vercelEnv: process.env.VERCEL_ENV ?? null,
+    });
+    return null;
+  }
+
+  return {
+    clientId,
+    clientSecret,
+    appUrl: resolved.appUrl,
+    redirectUri: `${resolved.appUrl}/api/auth/google/callback`,
+  };
+}
+
+export function isGoogleOAuthConfigured(req?: Request): boolean {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const resolved = resolveGoogleOAuthAppUrl(req);
+  return Boolean(clientId && clientSecret && resolved.appUrl);
 }
 
 function sanitizePublicExternalUrl(raw: string | undefined): string | null {
-  const trimmed = raw?.trim() ?? '';
+  const trimmed = cleanEnvValue(raw);
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -56,7 +191,7 @@ function sanitizePublicExternalUrl(raw: string | undefined): string | null {
 }
 
 function sanitizePublicEmail(raw: string | undefined): string | null {
-  const trimmed = raw?.trim() ?? '';
+  const trimmed = cleanEnvValue(raw);
   if (!trimmed || !trimmed.includes('@') || /[\r\n]/.test(trimmed)) {
     return null;
   }
@@ -71,9 +206,9 @@ export interface PublicSupportConfig {
   instagramUrl: string | null;
 }
 
-export function getPublicSupportConfig(): PublicSupportConfig {
+export function getPublicSupportConfig(req?: Request): PublicSupportConfig {
   return {
-    googleEnabled: isGoogleOAuthConfigured(),
+    googleEnabled: isGoogleOAuthConfigured(req),
     contactEmail:
       sanitizePublicEmail(process.env.CONTACT_EMAIL) ??
       sanitizePublicEmail(process.env.GMAIL_USER),

@@ -124,6 +124,7 @@ import {
   createOAuthStateAndPkce,
   ensureAuthAndContactSchema,
   getGoogleOAuthConfig,
+  getGoogleOAuthDiagnostics,
   getPublicSupportConfig,
   readAndClearGoogleOAuthStateCookie,
   setGoogleOAuthStateCookie,
@@ -409,9 +410,9 @@ export async function createApiApp(
   );
 
   // Public Contact / Support configuration (never exposes secrets)
-  app.get('/api/contact/info', (_req: Request, res: Response) => {
+  app.get('/api/contact/info', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(getPublicSupportConfig());
+    res.json(getPublicSupportConfig(req));
   });
 
   // Contact / Support inquiry submission
@@ -471,12 +472,14 @@ export async function createApiApp(
 
   // Google Sign-In OAuth 2.0 (Authorization Code + PKCE, stateless HttpOnly state cookie for Vercel serverless)
   app.get('/api/auth/google', (req: Request, res: Response) => {
-    const config = getGoogleOAuthConfig();
+    const config = getGoogleOAuthConfig(req);
     if (!config) {
       if (req.query.check === '1' || req.headers.accept?.includes('application/json')) {
+        const diag = getGoogleOAuthDiagnostics(req);
         res.status(501).json({
           error: 'Google Sign-In is not configured on this server',
           code: 'GOOGLE_NOT_CONFIGURED',
+          missing: diag.missing,
         });
         return;
       }
@@ -509,7 +512,7 @@ export async function createApiApp(
       return;
     }
 
-    const config = getGoogleOAuthConfig();
+    const config = getGoogleOAuthConfig(req);
     if (!config) {
       res.redirect(302, '/?authError=google_not_configured');
       return;

@@ -5,12 +5,13 @@ var __export = (target, all) => {
 };
 
 // server.ts
+import crypto27 from "node:crypto";
 import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 import express2 from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
-import { z as z23 } from "zod";
+import { z as z24 } from "zod";
 
 // src/server/db/client.ts
 import fs from "node:fs";
@@ -28,6 +29,7 @@ __export(schema_exports, {
   bookmarks: () => bookmarks,
   cardStates: () => cardStates,
   chapters: () => chapters,
+  contactMessages: () => contactMessages,
   crawlSources: () => crawlSources,
   curriculumImportBatches: () => curriculumImportBatches,
   curriculumResources: () => curriculumResources,
@@ -105,6 +107,7 @@ var users = sqliteTable(
     id: text("id").primaryKey(),
     username: text("username").notNull().unique(),
     email: text("email").unique(),
+    googleId: text("google_id"),
     passwordHash: text("password_hash").notNull(),
     fullName: text("full_name").notNull(),
     role: text("role", { enum: ["student", "moderator", "admin"] }).notNull().default("student"),
@@ -124,6 +127,7 @@ var users = sqliteTable(
   },
   (table) => [
     uniqueIndex("uq_users_username").on(table.username),
+    uniqueIndex("uq_users_google_id").on(table.googleId),
     index("idx_users_role").on(table.role),
     index("idx_users_study_year").on(table.studyYear),
     index("idx_users_active_role").on(table.isActive, table.role)
@@ -1395,6 +1399,22 @@ var studyArtifacts = sqliteTable(
   (table) => [
     uniqueIndex("uq_study_artifacts_source_type_lang").on(table.sourceId, table.type, table.language),
     index("idx_study_artifacts_source").on(table.sourceId)
+  ]
+);
+var contactMessages = sqliteTable(
+  "contact_messages",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    email: text("email").notNull(),
+    subject: text("subject").notNull(),
+    message: text("message").notNull(),
+    createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+  },
+  (table) => [
+    index("idx_contact_messages_created_at").on(table.createdAt),
+    index("idx_contact_messages_email").on(table.email)
   ]
 );
 
@@ -3086,19 +3106,30 @@ var AuthService = class {
     }
     const passwordHash = await hashPassword(parsed.data.password);
     const id = `usr-${crypto2.randomUUID()}`;
-    await this.db.insert(users).values({
-      id,
-      username: normalizedUsername,
-      email: normalizedEmail,
-      passwordHash,
-      fullName: parsed.data.fullName,
-      role: "student",
-      studyYear: parsed.data.studyYear,
-      universityId: validUniversityId,
-      preferredLocale: parsed.data.preferredLocale,
-      preferredTheme: "light",
-      isActive: true
-    }).run();
+    try {
+      await this.db.insert(users).values({
+        id,
+        username: normalizedUsername,
+        email: normalizedEmail,
+        passwordHash,
+        fullName: parsed.data.fullName,
+        role: "student",
+        studyYear: parsed.data.studyYear,
+        universityId: validUniversityId,
+        preferredLocale: parsed.data.preferredLocale,
+        preferredTheme: "light",
+        isActive: true
+      }).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        if (/users\.email/i.test(msg)) {
+          throw new AuthError("Email is already registered", 409, "EMAIL_TAKEN");
+        }
+        throw new AuthError("Username is already registered", 409, "USERNAME_TAKEN");
+      }
+      throw err;
+    }
     await this.recordAudit(id, "auth.register", "user", id, {
       username: normalizedUsername,
       studyYear: parsed.data.studyYear
@@ -3135,6 +3166,95 @@ var AuthService = class {
       token: session.rawToken,
       expiresAt: session.expiresAt
     };
+  }
+  async generateUniqueGoogleUsername(email) {
+    const localPart = email.split("@")[0] ?? "student";
+    const base = localPart.toLowerCase().replace(/[^a-z0-9._-]+/g, ".").replace(/^\.+|\.+$/g, "").slice(0, 22);
+    const seed = base.length >= 3 ? base : "student";
+    const direct = await this.db.select({ id: users.id }).from(users).where(eq2(users.username, seed)).get();
+    if (!direct) {
+      return seed;
+    }
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const suffix = crypto2.randomBytes(3).toString("hex");
+      const candidate = `${seed.slice(0, 25)}.${suffix}`;
+      const exists = await this.db.select({ id: users.id }).from(users).where(eq2(users.username, candidate)).get();
+      if (!exists) {
+        return candidate;
+      }
+    }
+    return `user.${crypto2.randomBytes(6).toString("hex")}`;
+  }
+  async findOrCreateGoogleUser(params) {
+    const googleId = params.googleId.trim();
+    const normalizedEmail = params.email.trim().toLowerCase();
+    if (!googleId || !normalizedEmail || !normalizedEmail.includes("@")) {
+      throw new AuthError("Invalid Google profile payload", 400, "INVALID_GOOGLE_PROFILE");
+    }
+    if (!params.emailVerified) {
+      throw new AuthError("Google email address must be verified", 401, "GOOGLE_EMAIL_UNVERIFIED");
+    }
+    const byGoogleId = await this.db.select().from(users).where(eq2(users.googleId, googleId)).get();
+    if (byGoogleId) {
+      if (!byGoogleId.isActive) {
+        throw new AuthError("Account is deactivated", 403, "ACCOUNT_INACTIVE");
+      }
+      await this.recordAudit(byGoogleId.id, "auth.login_google", "user", byGoogleId.id, {});
+      return { user: toPublicUser(byGoogleId), isNewUser: false };
+    }
+    const byEmail = await this.db.select().from(users).where(eq2(users.email, normalizedEmail)).get();
+    if (byEmail) {
+      if (!byEmail.isActive) {
+        throw new AuthError("Account is deactivated", 403, "ACCOUNT_INACTIVE");
+      }
+      if (byEmail.googleId && byEmail.googleId !== googleId) {
+        throw new AuthError("This email is linked to a different Google account", 409, "GOOGLE_ACCOUNT_MISMATCH");
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      await this.db.update(users).set({ googleId, updatedAt: nowIso }).where(eq2(users.id, byEmail.id)).run();
+      await this.recordAudit(byEmail.id, "auth.link_google", "user", byEmail.id, {});
+      const updated = await this.db.select().from(users).where(eq2(users.id, byEmail.id)).get();
+      return { user: toPublicUser(updated ?? { ...byEmail, googleId }), isNewUser: false };
+    }
+    const username = await this.generateUniqueGoogleUsername(normalizedEmail);
+    const fullNameRaw = (params.fullName ?? "").trim().slice(0, 80);
+    const fullName = fullNameRaw.length >= 2 ? fullNameRaw : username;
+    const unusablePasswordHash = await hashPassword(crypto2.randomBytes(32).toString("base64url"));
+    const id = `usr-${crypto2.randomUUID()}`;
+    const locale = params.preferredLocale === "ar" ? "ar" : "fr";
+    try {
+      await this.db.insert(users).values({
+        id,
+        username,
+        email: normalizedEmail,
+        googleId,
+        passwordHash: unusablePasswordHash,
+        fullName,
+        role: "student",
+        studyYear: 2,
+        preferredLocale: locale,
+        preferredTheme: "light",
+        isActive: true
+      }).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        const retryRow = await this.db.select().from(users).where(or(eq2(users.googleId, googleId), eq2(users.email, normalizedEmail))).get();
+        if (retryRow) {
+          if (!retryRow.isActive) {
+            throw new AuthError("Account is deactivated", 403, "ACCOUNT_INACTIVE");
+          }
+          return { user: toPublicUser(retryRow), isNewUser: false };
+        }
+      }
+      throw err;
+    }
+    await this.recordAudit(id, "auth.register_google", "user", id, { username, studyYear: 2 });
+    const created = await this.db.select().from(users).where(eq2(users.id, id)).get();
+    if (!created) {
+      throw new AuthError("Google account creation failed", 500, "INTERNAL_ERROR");
+    }
+    return { user: toPublicUser(created), isNewUser: true };
   }
   async pruneExpiredSessions(nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
     const result = await this.db.delete(sessions).where(lte(sessions.expiresAt, nowIso)).run();
@@ -4080,7 +4200,7 @@ function verifyCsrfOrigin(req, res, next) {
     next();
     return;
   }
-  if (req.cookies?.[SESSION_COOKIE_NAME]) {
+  if (extractSessionTokenCandidates(req).length > 0) {
     res.status(403).json({ error: "Missing Origin or X-Requested-With header", code: "CSRF_REQUIRED" });
     return;
   }
@@ -42027,6 +42147,8 @@ var MAX_TEXT_CHARS = 6e4;
 var MAX_TITLE_CHARS = 200;
 var MAX_MODULE_NAME_CHARS = 120;
 var PDF_MAGIC_BYTES = Buffer.from("%PDF-");
+var DEFAULT_PRIMARY_GEMINI_MODEL = "gemini-helium";
+var DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
 var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
   "gemini-pro",
   "gemini-1.0-pro",
@@ -42034,32 +42156,49 @@ var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
   "gemini-1.5-flash-latest",
   "gemini-1.5-pro",
   "gemini-1.5-pro-latest",
-  "gemini-2.0-flash-exp"
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-exp",
+  "gemini-2.0-flash-thinking",
+  "gemini-2.0-pro",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-preview",
+  "gemini-2.5-pro-preview"
 ]);
 function getDefaultGeminiModel() {
   const configuredGeminiModel = process.env.GEMINI_MODEL?.trim();
-  return configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase()) ? configuredGeminiModel : "gemini-2.5-flash";
+  if (configuredGeminiModel && !DEPRECATED_GEMINI_MODELS.has(configuredGeminiModel.toLowerCase())) {
+    return configuredGeminiModel;
+  }
+  if (configuredGeminiModel) {
+    console.warn(
+      `[study-studio] Ignoring deprecated GEMINI_MODEL="${configuredGeminiModel}"; using "${DEFAULT_PRIMARY_GEMINI_MODEL}".`
+    );
+  }
+  return DEFAULT_PRIMARY_GEMINI_MODEL;
 }
 function getGeminiFallbackModels(defaultModel = getDefaultGeminiModel()) {
-  return Array.from(
-    new Set(
-      (process.env.GEMINI_FALLBACK_MODEL ?? "").split(",").map((model) => model.trim()).filter(
-        (model) => model.length > 0 && !DEPRECATED_GEMINI_MODELS.has(model.toLowerCase()) && model !== defaultModel
-      )
-    )
+  const configured = (process.env.GEMINI_FALLBACK_MODEL ?? "").split(",").map((model) => model.trim()).filter(
+    (model) => model.length > 0 && !DEPRECATED_GEMINI_MODELS.has(model.toLowerCase()) && model !== defaultModel
   );
-}
-function getModelReasoningRank(model) {
-  const lower = model.toLowerCase();
-  if (lower.includes("pro")) return 0;
-  if (lower.includes("flash") && !lower.includes("lite")) return 1;
-  if (lower.includes("lite")) return 2;
-  return 1;
+  if (configured.length > 0) {
+    return Array.from(new Set(configured));
+  }
+  return defaultModel === DEFAULT_FALLBACK_GEMINI_MODEL ? [DEFAULT_PRIMARY_GEMINI_MODEL] : [DEFAULT_FALLBACK_GEMINI_MODEL];
 }
 function getGeminiModels() {
   const defaultModel = getDefaultGeminiModel();
   const fallbackModels = getGeminiFallbackModels(defaultModel);
-  return Array.from(/* @__PURE__ */ new Set([defaultModel, ...fallbackModels])).map((model, index2) => ({ model, index: index2, rank: getModelReasoningRank(model) })).sort((a, b) => a.rank - b.rank || a.index - b.index).map((entry) => entry.model);
+  return Array.from(/* @__PURE__ */ new Set([defaultModel, ...fallbackModels]));
+}
+function supportsThinkingLevel(model) {
+  const lower = model.toLowerCase();
+  return lower === "gemini-helium" || lower.includes("gemini-4-neon") || lower.includes("gemini-4-hydrogen") || lower.includes("gemini-4-argon") || lower.includes("gemini-4-carbon");
+}
+function getThinkingLevelForRequest(model, difficulty) {
+  if (!supportsThinkingLevel(model)) {
+    return void 0;
+  }
+  return difficulty === "hard" ? "medium" : "low";
 }
 var ARTIFACT_GENERATION_CONFIG = {
   mindmap: {
@@ -42079,13 +42218,12 @@ var ARTIFACT_GENERATION_CONFIG = {
     maxOutputTokens: 8192
   }
 };
-var GEMINI_RETRY_BACKOFF_MS = [1200];
-function isThinkingGeminiModel(model) {
-  const lower = model.toLowerCase();
-  return lower.includes("hydrogen") || lower.includes("thinking") || !lower.includes("lite") && /gemini-(2\.5|3|4)/.test(lower);
-}
-var EXTERNAL_PROVIDER_TIMEOUT_MS = 2e4;
-var PROVIDER_CYCLE_TIMEOUT_MS = 45e3;
+var TOTAL_GENERATION_BUDGET_MS = 5e4;
+var DB_RESERVE_MS = 3e3;
+var MIN_ATTEMPT_BUDGET_MS = 3e3;
+var GEMINI_PRIMARY_TIMEOUT_MS = 18e3;
+var GEMINI_FALLBACK_TIMEOUT_MS = 18e3;
+var EXTERNAL_PROVIDER_TIMEOUT_MS = 15e3;
 function withTimeout(promise, timeoutMs, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -42107,7 +42245,7 @@ var GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 var OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 var NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 var DEFAULT_NVIDIA_MODEL = "moonshotai/kimi-k3.1-pro";
-var DEFAULT_AI_PROVIDER_ORDER = "gemini-primary,groq,openrouter,gemini-fallback";
+var DEFAULT_AI_PROVIDER_ORDER = "gemini-primary,gemini-fallback,groq,openrouter";
 var SUPPORTED_AI_PROVIDERS = /* @__PURE__ */ new Set([
   "gemini-primary",
   "groq",
@@ -42120,7 +42258,7 @@ function getProviderOrder() {
   const parsed = raw.split(",").map((entry) => entry.trim().toLowerCase()).filter(
     (entry) => SUPPORTED_AI_PROVIDERS.has(entry)
   );
-  return Array.from(new Set(parsed));
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : ["gemini-primary", "gemini-fallback", "groq", "openrouter"];
 }
 var DEFAULT_ITEM_COUNT = 10;
 var MAX_FOCUS_TOPIC_CHARS = 200;
@@ -42200,28 +42338,40 @@ function stripJsonCodeFence(raw) {
   if (fencedMatch?.[1]) {
     return fencedMatch[1].trim();
   }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace > 0 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1).trim();
+  }
   return trimmed;
 }
+function getErrorStatus(err) {
+  if (typeof err !== "object" || err === null) return void 0;
+  if ("status" in err && typeof err.status === "number") {
+    return err.status;
+  }
+  if ("statusCode" in err && typeof err.statusCode === "number") {
+    return err.statusCode;
+  }
+  return void 0;
+}
 function isTransientGenerationError(err) {
-  if (err instanceof z22.ZodError) {
+  if (err instanceof z22.ZodError || err instanceof SyntaxError) {
     return false;
   }
-  const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
+  const status = getErrorStatus(err);
   if (status === 400 || status === 401 || status === 403 || status === 404) {
     return false;
   }
-  if (status === 503 || status === 429) {
+  if (status === 503 || status === 504 || status === 429) {
     return true;
   }
   const rawMessage = err instanceof Error ? err.message : String(err ?? "");
-  return /\b(503|429)\b|unavailable|resource_exhausted|quota|rate[_ ]?limit|too many requests|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network/i.test(
+  return /\b(503|504|429)\b|unavailable|resource_exhausted|quota|rate[_ ]?limit|too many requests|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network|abort/i.test(
     rawMessage
   );
 }
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-function formatFallbackReason(err) {
+function formatFallbackReason(err, timeoutMs = EXTERNAL_PROVIDER_TIMEOUT_MS) {
   if (err instanceof z22.ZodError) {
     const summary = err.issues.slice(0, 3).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ");
     return `schema validation failed (${summary})`;
@@ -42230,10 +42380,12 @@ function formatFallbackReason(err) {
     return `invalid JSON (${err.message})`;
   }
   if (err instanceof Error && err.name === "AbortError") {
-    return `timed out after ${EXTERNAL_PROVIDER_TIMEOUT_MS}ms`;
+    return `timed out after ${timeoutMs}ms`;
   }
-  const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
-  const rawMessage = err instanceof Error ? err.message : String(err ?? "unknown error");
+  const status = getErrorStatus(err);
+  const rawMessage = sanitizeErrorMessage(
+    err instanceof Error ? err.message : String(err ?? "unknown error")
+  );
   if (status) {
     return `HTTP ${status}: ${rawMessage}`;
   }
@@ -42243,10 +42395,40 @@ function parseAndValidateAiJson(type, rawOutput, targetCount) {
   const parsedJson = JSON.parse(stripJsonCodeFence(rawOutput));
   return validateArtifactPayload(type, parsedJson, targetCount);
 }
-async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model, targetCount) {
+function safeParseCachedPayload(rawJson) {
+  try {
+    return JSON.parse(rawJson);
+  } catch (err) {
+    console.error("[study-studio] Corrupted cached artifact JSON; regenerating:", err);
+    return null;
+  }
+}
+function extractInteractionOutputText(interaction) {
+  if (!interaction || typeof interaction !== "object") return "";
+  const obj = interaction;
+  if (typeof obj.output_text === "string" && obj.output_text.trim().length > 0) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj.steps)) {
+    const parts = [];
+    for (const step of obj.steps) {
+      if (step?.type === "model_output" && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    return parts.join("").trim();
+  }
+  return "";
+}
+async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model, timeoutMs, targetCount) {
   const genConfig = ARTIFACT_GENERATION_CONFIG[type];
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), EXTERNAL_PROVIDER_TIMEOUT_MS);
+  const effectiveTimeoutMs = Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(timeoutMs, EXTERNAL_PROVIDER_TIMEOUT_MS));
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -42264,10 +42446,13 @@ async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model,
       signal: controller.signal
     });
     if (!res.ok) {
-      const httpErr = Object.assign(new Error(`Request failed with status ${res.status}`), {
-        status: res.status
-      });
-      return { error: httpErr, reason: `HTTP ${res.status}` };
+      const rawBody = await res.text().catch(() => "");
+      const detail = sanitizeErrorMessage(rawBody);
+      const httpErr = Object.assign(
+        new Error(detail ? `HTTP ${res.status}: ${detail}` : `Request failed with status ${res.status}`),
+        { status: res.status }
+      );
+      return { error: httpErr, reason: formatFallbackReason(httpErr, effectiveTimeoutMs) };
     }
     const data = await res.json();
     const rawOutput = data.choices?.[0]?.message?.content?.trim() ?? "";
@@ -42278,75 +42463,86 @@ async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model,
     const payload = parseAndValidateAiJson(type, rawOutput, targetCount);
     return { payload };
   } catch (err) {
-    return { error: err, reason: formatFallbackReason(err) };
+    return { error: err, reason: formatFallbackReason(err, effectiveTimeoutMs) };
   } finally {
     clearTimeout(timeoutId);
   }
 }
-async function generateContentWithRetry(ai, prompt, type, modelsToTry = getGeminiModels(), difficulty = "medium") {
-  const genConfig = ARTIFACT_GENERATION_CONFIG[type];
-  const thinkingBudget = difficulty === "hard" ? 2048 : 1024;
+async function generateWithGeminiModels(apiKey, prompt, type, modelsToTry, difficulty, deadlineAt, perModelTimeoutCap) {
   let lastError;
-  for (let modelIndex = 0; modelIndex < modelsToTry.length; modelIndex++) {
-    const model = modelsToTry[modelIndex];
-    const maxAttempts = GEMINI_RETRY_BACKOFF_MS.length + 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        return await ai.models.generateContent({
+  for (const model of modelsToTry) {
+    const remainingBudgetMs = deadlineAt - Date.now() - DB_RESERVE_MS;
+    if (remainingBudgetMs < MIN_ATTEMPT_BUDGET_MS) {
+      throw lastError ?? new Error("Generation request timed out before calling Gemini.");
+    }
+    const attemptTimeoutMs = Math.max(
+      MIN_ATTEMPT_BUDGET_MS,
+      Math.min(perModelTimeoutCap, remainingBudgetMs)
+    );
+    const ai = new GoogleGenAI3({
+      apiKey,
+      httpOptions: {
+        timeout: attemptTimeoutMs,
+        retryOptions: { attempts: 1 },
+        headers: { "User-Agent": "aistudio-build" }
+      }
+    });
+    const thinkingLevel = getThinkingLevelForRequest(model, difficulty);
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
           model,
-          contents: prompt,
-          config: {
-            responseMimeType: "application/json",
-            temperature: genConfig.temperature,
-            maxOutputTokens: genConfig.maxOutputTokens,
-            ...isThinkingGeminiModel(model) ? { thinkingConfig: { thinkingBudget } } : {}
-          }
-        });
-      } catch (err) {
-        lastError = err;
-        if (!isTransientGenerationError(err)) {
-          throw err;
-        }
-        if (attempt < GEMINI_RETRY_BACKOFF_MS.length) {
-          const delayMs = GEMINI_RETRY_BACKOFF_MS[attempt];
-          console.warn(
-            `[study-studio] Transient Gemini error on model "${model}" (attempt ${attempt + 1}/${maxAttempts}); retrying in ${delayMs}ms.`,
-            err
-          );
-          await sleep(delayMs);
-          continue;
-        }
-        if (modelIndex < modelsToTry.length - 1) {
-          console.warn(
-            `[study-studio] Gemini model "${model}" exhausted ${maxAttempts} attempts; falling back to "${modelsToTry[modelIndex + 1]}".`,
-            err
-          );
-        }
+          input: prompt,
+          store: false,
+          response_format: { type: "text", mime_type: "application/json" },
+          ...thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}
+        }),
+        attemptTimeoutMs,
+        `Gemini model "${model}"`
+      );
+      const rawOutput = extractInteractionOutputText(interaction);
+      if (!rawOutput) {
+        const emptyErr = new Error(`AI model "${model}" returned an empty response.`);
+        lastError = emptyErr;
+        console.warn(`[study-studio] Gemini model "${model}" returned empty output.`);
+        continue;
+      }
+      return { rawOutput, model };
+    } catch (err) {
+      lastError = err;
+      const reason = formatFallbackReason(err, attemptTimeoutMs);
+      console.error(`[study-studio] Gemini model "${model}" failed (${reason}).`);
+      if (!isTransientGenerationError(err) && modelsToTry.length === 1) {
+        throw err;
       }
     }
   }
-  throw lastError;
+  throw lastError ?? new Error("All configured Gemini models failed.");
 }
 function sanitizeErrorMessage(raw) {
-  return raw.replace(/AIza[0-9A-Za-z\-_]{10,}/g, "[redacted]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [redacted]").replace(/sk-[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/gsk_[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/\s+/g, " ").trim().slice(0, 240);
+  return raw.replace(/AIza[0-9A-Za-z\-_]{10,}/g, "[redacted]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [redacted]").replace(/sk-[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/gsk_[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/nvapi-[A-Za-z0-9\-_]{10,}/g, "[redacted]").replace(/eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/g, "[redacted]").replace(/libsql:\/\/[^\s"')]+/gi, "libsql://[redacted]").replace(/\s+/g, " ").trim().slice(0, 240);
 }
-function classifyGenerationError(err) {
-  const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
+function classifyGenerationError(err, context) {
+  const status = getErrorStatus(err);
   const rawMessage = sanitizeErrorMessage(err instanceof Error ? err.message : String(err ?? ""));
+  const targetLabel = context?.model ? `"${context.model}"` : context?.provider ? `(${context.provider})` : `"${getDefaultGeminiModel()}"`;
   if (status === 401 || status === 403 || /api[_ ]?key|unauthorized|permission|invalid.*key/i.test(rawMessage)) {
     return { status: 502, message: "AI provider API key is invalid or lacks permission." };
   }
   if (status === 429 || /quota|rate[_ ]?limit|resource_exhausted|too many requests/i.test(rawMessage)) {
     return { status: 429, message: "AI provider quota or rate limit exceeded. Please try again later." };
   }
-  if (status === 404 || /model.*not found|not_found|unsupported model|deprecated/i.test(rawMessage)) {
+  if (status === 404 || /model.*not found|not_found|unsupported model|no longer available|deprecated/i.test(rawMessage)) {
     return {
       status: 502,
-      message: `Configured AI model "${getGeminiModels()[0]}" was not found or is unsupported.`
+      message: `Configured AI model ${targetLabel} was not found or is no longer available.`
     };
   }
-  if (/timeout|timed out|etimedout|econnreset|fetch failed|network/i.test(rawMessage)) {
-    return { status: 504, message: `AI request timed out or failed due to a network error: ${rawMessage}` };
+  if (/timeout|timed out|etimedout|econnreset|fetch failed|network|abort/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message: rawMessage ? `AI request timed out or failed due to a network error: ${rawMessage}` : "AI request timed out. Please try again."
+    };
   }
   if (/sqlite|drizzle|database|libsql/i.test(rawMessage)) {
     return { status: 500, message: "Database error while saving generated study artifact." };
@@ -42565,14 +42761,14 @@ function ensurePdfCanvasPolyfills() {
   }
   if (typeof g.DOMPoint === "undefined") {
     g.DOMPoint = class DOMPoint {
-      constructor(x = 0, y = 0, z24 = 0, w = 1) {
+      constructor(x = 0, y = 0, z25 = 0, w = 1) {
         this.x = 0;
         this.y = 0;
         this.z = 0;
         this.w = 1;
         this.x = x;
         this.y = y;
-        this.z = z24;
+        this.z = z25;
         this.w = w;
       }
     };
@@ -42811,22 +43007,24 @@ function createTableInitializer(conn) {
         `);
         const createSql = tableMeta[0]?.sql ?? "";
         if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'"))) {
-          await conn.db.run(sql9`
-            CREATE TABLE IF NOT EXISTS study_artifacts_new (
-              id TEXT PRIMARY KEY,
-              source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
-              type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-              language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
-              payload_json TEXT NOT NULL,
-              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            )
-          `);
-          await conn.db.run(sql9`
-            INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
-            SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
-          `);
-          await conn.db.run(sql9`DROP TABLE study_artifacts`);
-          await conn.db.run(sql9`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+          await conn.runWriteTransaction(async (tx) => {
+            await tx.run(sql9`
+              CREATE TABLE IF NOT EXISTS study_artifacts_new (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
+                type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
+                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+              )
+            `);
+            await tx.run(sql9`
+              INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
+              SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
+            `);
+            await tx.run(sql9`DROP TABLE study_artifacts`);
+            await tx.run(sql9`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+          });
         }
         await conn.db.run(sql9`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_artifacts_source_type_lang
@@ -42851,7 +43049,8 @@ function createStudyStudioRouter(conn) {
   router.use((_req, res, next) => {
     ensureTables().then(
       () => next(),
-      () => {
+      (err) => {
+        console.error("[study-studio] Storage initialization failed:", err);
         res.status(500).json({ error: "Study Studio storage initialization failed." });
       }
     );
@@ -42935,24 +43134,51 @@ function createStudyStudioRouter(conn) {
         }
         const id = randomUUID();
         const createdAt = (/* @__PURE__ */ new Date()).toISOString();
-        await conn.db.insert(studySources).values({
-          id,
-          userId,
-          title,
-          moduleName,
-          sourceHash,
-          extractedText,
-          createdAt
-        });
-        res.status(201).json({
-          deduplicated: false,
-          source: {
+        await withDbRetry(
+          () => conn.db.insert(studySources).values({
             id,
+            userId,
             title,
             moduleName,
             sourceHash,
-            textLength: extractedText.length,
+            extractedText,
             createdAt
+          }).onConflictDoNothing()
+        );
+        const storedRows = await withDbRetry(
+          () => conn.db.select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            sourceHash: studySources.sourceHash,
+            createdAt: studySources.createdAt,
+            extractedText: studySources.extractedText
+          }).from(studySources).where(and17(eq26(studySources.userId, userId), eq26(studySources.sourceHash, sourceHash))).limit(1)
+        );
+        const stored = storedRows[0];
+        if (stored && stored.id !== id) {
+          res.status(200).json({
+            deduplicated: true,
+            source: {
+              id: stored.id,
+              title: stored.title,
+              moduleName: stored.moduleName,
+              sourceHash: stored.sourceHash,
+              textLength: stored.extractedText.length,
+              createdAt: stored.createdAt
+            }
+          });
+          return;
+        }
+        res.status(201).json({
+          deduplicated: false,
+          source: {
+            id: stored?.id ?? id,
+            title: stored?.title ?? title,
+            moduleName: stored?.moduleName ?? moduleName,
+            sourceHash: stored?.sourceHash ?? sourceHash,
+            textLength: stored ? stored.extractedText.length : extractedText.length,
+            createdAt: stored?.createdAt ?? createdAt
           }
         });
       } catch (err) {
@@ -43019,6 +43245,8 @@ function createStudyStudioRouter(conn) {
   router.post(
     "/sources/:id/generate",
     async (req, res) => {
+      let lastAttemptedProvider = null;
+      let lastAttemptedModel = null;
       try {
         const userId = req.currentUser.id;
         const sourceId = typeof req.params.id === "string" ? req.params.id.trim() : "";
@@ -43037,13 +43265,15 @@ function createStudyStudioRouter(conn) {
         const normalizedFocus = focusTopic?.trim() || void 0;
         const hasCustomSettings = (type === "flashcards" || type === "quiz") && (count !== void 0 && count !== DEFAULT_ITEM_COUNT || difficulty !== "medium" || Boolean(normalizedFocus));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
-        const userRows = await conn.db.select({
-          id: users.id,
-          role: users.role,
-          plan: users.plan,
-          dailyAiCount: users.dailyAiCount,
-          dailyAiDate: users.dailyAiDate
-        }).from(users).where(eq26(users.id, userId)).limit(1);
+        const userRows = await withDbRetry(
+          () => conn.db.select({
+            id: users.id,
+            role: users.role,
+            plan: users.plan,
+            dailyAiCount: users.dailyAiCount,
+            dailyAiDate: users.dailyAiDate
+          }).from(users).where(eq26(users.id, userId)).limit(1)
+        );
         const dbUser = userRows[0];
         if (!dbUser) {
           res.status(401).json({ error: "Authentication required." });
@@ -43059,42 +43289,51 @@ function createStudyStudioRouter(conn) {
           });
           return;
         }
-        const sourceRows = await conn.db.select({
-          id: studySources.id,
-          title: studySources.title,
-          moduleName: studySources.moduleName,
-          extractedText: studySources.extractedText
-        }).from(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId))).limit(1);
+        const sourceRows = await withDbRetry(
+          () => conn.db.select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            extractedText: studySources.extractedText
+          }).from(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId))).limit(1)
+        );
         if (sourceRows.length === 0) {
           res.status(404).json({ error: "Study source not found." });
           return;
         }
         const source = sourceRows[0];
+        let corruptedCacheFound = false;
         if (!shouldBypassCache) {
-          const cachedRows = await conn.db.select({
-            id: studyArtifacts.id,
-            payloadJson: studyArtifacts.payloadJson,
-            createdAt: studyArtifacts.createdAt
-          }).from(studyArtifacts).where(
-            and17(
-              eq26(studyArtifacts.sourceId, sourceId),
-              eq26(studyArtifacts.type, type),
-              eq26(studyArtifacts.language, language)
-            )
-          ).limit(1);
+          const cachedRows = await withDbRetry(
+            () => conn.db.select({
+              id: studyArtifacts.id,
+              payloadJson: studyArtifacts.payloadJson,
+              createdAt: studyArtifacts.createdAt
+            }).from(studyArtifacts).where(
+              and17(
+                eq26(studyArtifacts.sourceId, sourceId),
+                eq26(studyArtifacts.type, type),
+                eq26(studyArtifacts.language, language)
+              )
+            ).limit(1)
+          );
           if (cachedRows.length > 0) {
             const cached = cachedRows[0];
-            res.status(200).json({
-              cached: true,
-              id: cached.id,
-              sourceId,
-              type,
-              language,
-              payload: JSON.parse(cached.payloadJson),
-              createdAt: cached.createdAt,
-              usage: initialQuota
-            });
-            return;
+            const parsedCached = safeParseCachedPayload(cached.payloadJson);
+            if (parsedCached !== null) {
+              res.status(200).json({
+                cached: true,
+                id: cached.id,
+                sourceId,
+                type,
+                language,
+                payload: parsedCached,
+                createdAt: cached.createdAt,
+                usage: initialQuota
+              });
+              return;
+            }
+            corruptedCacheFound = true;
           }
         }
         if (!isUnlimitedUser && initialQuota.dailyAiUsed >= FREE_DAILY_AI_LIMIT) {
@@ -43123,10 +43362,19 @@ function createStudyStudioRouter(conn) {
         const geminiFallbackModels = getGeminiFallbackModels(defaultGeminiModel);
         const geminiModels = getGeminiModels();
         const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+        const deadlineAt = Date.now() + TOTAL_GENERATION_BUDGET_MS;
         console.info(
-          `[study-studio] Starting ${type} generation (GEMINI_MODEL="${defaultGeminiModel}", AI_PROVIDER_ORDER="${providerOrder.join(",")}", fallbackModels="${geminiFallbackModels.join(",")}").`
+          `[study-studio] Starting ${type} generation (primary="${defaultGeminiModel}", fallbacks="${geminiFallbackModels.join(",")}", order="${providerOrder.join(",")}").`
         );
         for (let i = 0; i < providerOrder.length; i++) {
+          const remainingMs = deadlineAt - Date.now() - DB_RESERVE_MS;
+          if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
+            lastError = lastError ?? new Error(`Generation budget exceeded (${TOTAL_GENERATION_BUDGET_MS}ms).`);
+            console.warn(
+              `[study-studio] Stopping provider fallback loop: only ${remainingMs}ms remaining before deadline.`
+            );
+            break;
+          }
           const provider = providerOrder[i];
           const hasNext = i < providerOrder.length - 1;
           const fallbackSuffix = hasNext ? ` falling back to "${providerOrder[i + 1]}".` : " no more providers left.";
@@ -43136,49 +43384,37 @@ function createStudyStudioRouter(conn) {
               continue;
             }
             const models = provider === "gemini-primary" ? [defaultGeminiModel] : geminiFallbackModels.length > 0 ? geminiFallbackModels : geminiModels;
-            anyProviderAttempted = true;
-            try {
-              const ai = new GoogleGenAI3({ apiKey: geminiApiKey });
-              const response = await withTimeout(
-                generateContentWithRetry(ai, prompt, type, models, difficulty),
-                PROVIDER_CYCLE_TIMEOUT_MS,
-                `Gemini provider "${provider}"`
+            if (provider === "gemini-fallback" && models.length === 1 && models[0] === lastAttemptedModel && lastAttemptedProvider === "gemini-primary") {
+              console.info(
+                `[study-studio] Skipping duplicate provider "${provider}" (same model "${models[0]}" already attempted).`
               );
-              const candidate = response.candidates?.[0];
-              const parts = candidate?.content?.parts ?? [];
-              let rawOutput = response.text?.trim() ?? "";
-              if (!rawOutput && parts.length > 0) {
-                rawOutput = parts.filter((part) => !part.thought && typeof part.text === "string").map((part) => part.text ?? "").join("").trim();
-              }
-              if (!rawOutput) {
-                const partsSummary = parts.map((part) => ({
-                  thought: Boolean(part.thought),
-                  hasText: typeof part.text === "string" && part.text.length > 0,
-                  textLength: typeof part.text === "string" ? part.text.length : 0
-                }));
-                console.warn(
-                  `[study-studio] Provider "${provider}" empty content diagnostics:`,
-                  {
-                    model: models[0],
-                    finishReason: candidate?.finishReason,
-                    promptFeedback: response.promptFeedback,
-                    usageMetadata: response.usageMetadata,
-                    parts: partsSummary
-                  }
-                );
-                const emptyErr = new Error("AI provider returned an empty response.");
-                lastError = emptyErr;
-                console.warn(`[study-studio] Provider "${provider}" failed (empty content);${fallbackSuffix}`);
-                continue;
-              }
+              continue;
+            }
+            anyProviderAttempted = true;
+            lastAttemptedProvider = provider;
+            lastAttemptedModel = models[0] ?? null;
+            const perModelTimeoutCap = provider === "gemini-primary" ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
+            try {
+              const { rawOutput, model: usedModel } = await generateWithGeminiModels(
+                geminiApiKey,
+                prompt,
+                type,
+                models,
+                difficulty,
+                deadlineAt,
+                perModelTimeoutCap
+              );
+              lastAttemptedModel = usedModel;
               validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
               succeededProvider = provider;
-              console.info(`[study-studio] Generation succeeded with provider "${provider}" (models: ${models.join(", ")}).`);
+              console.info(
+                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}).`
+              );
               break;
             } catch (err) {
               lastError = err;
-              console.warn(
-                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err)});${fallbackSuffix}`
+              console.error(
+                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err, perModelTimeoutCap)});${fallbackSuffix}`
               );
               continue;
             }
@@ -43215,12 +43451,15 @@ function createStudyStudioRouter(conn) {
             continue;
           }
           anyProviderAttempted = true;
+          lastAttemptedProvider = provider;
+          lastAttemptedModel = providerConfig.model;
           const result = await tryGenerateWithOpenAICompatible(
             providerConfig.url,
             prompt,
             type,
             providerConfig.apiKey,
             providerConfig.model,
+            remainingMs,
             targetCount
           );
           if ("payload" in result) {
@@ -43232,7 +43471,7 @@ function createStudyStudioRouter(conn) {
             break;
           }
           lastError = result.error;
-          console.warn(
+          console.error(
             `[study-studio] Provider "${provider}" (model: ${providerConfig.model}) failed (${result.reason});${fallbackSuffix}`
           );
         }
@@ -43245,14 +43484,15 @@ function createStudyStudioRouter(conn) {
           }
           if (lastError instanceof z22.ZodError) {
             const summary = lastError.issues.slice(0, 3).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ");
-            console.warn(`[study-studio] AI output schema validation failed: ${summary}`);
+            console.error(`[study-studio] AI output schema validation failed: ${summary}`);
             res.status(502).json({
-              error: process.env.NODE_ENV === "production" ? "AI output did not match the expected format. Please retry." : `AI output failed schema validation (${summary}).`
+              error: `AI output did not match the expected format (${summary}). Please retry.`
             });
             return;
           }
           if (lastError instanceof SyntaxError) {
-            res.status(502).json({ error: "AI provider returned invalid JSON output." });
+            console.error("[study-studio] AI provider returned invalid JSON:", lastError);
+            res.status(502).json({ error: "AI provider returned invalid JSON output. Please retry." });
             return;
           }
           throw lastError ?? new Error("All configured AI providers failed.");
@@ -43260,79 +43500,144 @@ function createStudyStudioRouter(conn) {
         const artifactId = randomUUID();
         const createdAt = (/* @__PURE__ */ new Date()).toISOString();
         const payloadJson = JSON.stringify(validatedPayload);
-        const today = getTodayUtcDate();
-        const nextDailyCount = dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1;
-        await conn.db.update(users).set({
-          dailyAiCount: nextDailyCount,
-          dailyAiDate: today,
-          updatedAt: createdAt
-        }).where(eq26(users.id, userId));
-        const updatedQuota = computeUserQuota({
-          role: dbUser.role,
-          plan: dbUser.plan,
-          dailyAiCount: nextDailyCount,
-          dailyAiDate: today
-        });
-        if (shouldBypassCache) {
-          const existingRows = await conn.db.select({ id: studyArtifacts.id }).from(studyArtifacts).where(
-            and17(
-              eq26(studyArtifacts.sourceId, sourceId),
-              eq26(studyArtifacts.type, type),
-              eq26(studyArtifacts.language, language)
-            )
-          ).limit(1);
+        let responseStatus = 201;
+        let responseCached = false;
+        let savedId = artifactId;
+        let savedPayload = validatedPayload;
+        let savedCreatedAt = createdAt;
+        let shouldIncrementQuota = true;
+        if (shouldBypassCache || corruptedCacheFound) {
+          const existingRows = await withDbRetry(
+            () => conn.db.select({ id: studyArtifacts.id }).from(studyArtifacts).where(
+              and17(
+                eq26(studyArtifacts.sourceId, sourceId),
+                eq26(studyArtifacts.type, type),
+                eq26(studyArtifacts.language, language)
+              )
+            ).limit(1)
+          );
           if (existingRows.length > 0) {
-            const existingId = existingRows[0].id;
-            await conn.db.update(studyArtifacts).set({
-              payloadJson,
-              createdAt
-            }).where(and17(eq26(studyArtifacts.id, existingId), eq26(studyArtifacts.sourceId, sourceId)));
-            res.status(200).json({
-              cached: false,
-              id: existingId,
+            savedId = existingRows[0].id;
+            await withDbRetry(
+              () => conn.db.update(studyArtifacts).set({
+                payloadJson,
+                createdAt
+              }).where(and17(eq26(studyArtifacts.id, savedId), eq26(studyArtifacts.sourceId, sourceId)))
+            );
+            responseStatus = 200;
+            responseCached = false;
+          } else {
+            await withDbRetry(
+              () => conn.db.insert(studyArtifacts).values({
+                id: artifactId,
+                sourceId,
+                type,
+                language,
+                payloadJson,
+                createdAt
+              }).onConflictDoNothing()
+            );
+            const storedRows = await withDbRetry(
+              () => conn.db.select({
+                id: studyArtifacts.id,
+                payloadJson: studyArtifacts.payloadJson,
+                createdAt: studyArtifacts.createdAt
+              }).from(studyArtifacts).where(
+                and17(
+                  eq26(studyArtifacts.sourceId, sourceId),
+                  eq26(studyArtifacts.type, type),
+                  eq26(studyArtifacts.language, language)
+                )
+              ).limit(1)
+            );
+            const stored = storedRows[0];
+            if (stored) {
+              savedId = stored.id;
+              savedCreatedAt = stored.createdAt;
+              if (stored.id !== artifactId) {
+                await withDbRetry(
+                  () => conn.db.update(studyArtifacts).set({ payloadJson, createdAt }).where(and17(eq26(studyArtifacts.id, stored.id), eq26(studyArtifacts.sourceId, sourceId)))
+                );
+                savedCreatedAt = createdAt;
+                responseStatus = 200;
+              }
+            }
+          }
+        } else {
+          await withDbRetry(
+            () => conn.db.insert(studyArtifacts).values({
+              id: artifactId,
               sourceId,
               type,
               language,
-              payload: validatedPayload,
-              createdAt,
-              usage: updatedQuota
-            });
-            return;
+              payloadJson,
+              createdAt
+            }).onConflictDoNothing()
+          );
+          const storedRows = await withDbRetry(
+            () => conn.db.select({
+              id: studyArtifacts.id,
+              payloadJson: studyArtifacts.payloadJson,
+              createdAt: studyArtifacts.createdAt
+            }).from(studyArtifacts).where(
+              and17(
+                eq26(studyArtifacts.sourceId, sourceId),
+                eq26(studyArtifacts.type, type),
+                eq26(studyArtifacts.language, language)
+              )
+            ).limit(1)
+          );
+          const stored = storedRows[0];
+          if (stored && stored.id !== artifactId) {
+            const parsedStored = safeParseCachedPayload(stored.payloadJson);
+            responseStatus = 200;
+            responseCached = parsedStored !== null;
+            savedId = stored.id;
+            savedPayload = parsedStored ?? validatedPayload;
+            savedCreatedAt = stored.createdAt;
+            shouldIncrementQuota = false;
           }
         }
-        await conn.db.insert(studyArtifacts).values({
-          id: artifactId,
+        let updatedQuota = initialQuota;
+        if (shouldIncrementQuota) {
+          const today = getTodayUtcDate();
+          const updatedUsers = await withDbRetry(
+            () => conn.db.update(users).set({
+              dailyAiCount: sql9`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
+              dailyAiDate: today,
+              updatedAt: createdAt
+            }).where(eq26(users.id, userId)).returning({
+              dailyAiCount: users.dailyAiCount,
+              dailyAiDate: users.dailyAiDate
+            })
+          );
+          const updatedRow = updatedUsers[0];
+          updatedQuota = computeUserQuota({
+            role: dbUser.role,
+            plan: dbUser.plan,
+            dailyAiCount: updatedRow ? Number(updatedRow.dailyAiCount ?? 0) : dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1,
+            dailyAiDate: updatedRow?.dailyAiDate ?? today
+          });
+        }
+        res.status(responseStatus).json({
+          cached: responseCached,
+          id: savedId,
           sourceId,
           type,
           language,
-          payloadJson,
-          createdAt
-        }).onConflictDoNothing();
-        const storedRows = await conn.db.select({
-          id: studyArtifacts.id,
-          payloadJson: studyArtifacts.payloadJson,
-          createdAt: studyArtifacts.createdAt
-        }).from(studyArtifacts).where(
-          and17(
-            eq26(studyArtifacts.sourceId, sourceId),
-            eq26(studyArtifacts.type, type),
-            eq26(studyArtifacts.language, language)
-          )
-        ).limit(1);
-        const stored = storedRows[0];
-        res.status(stored && stored.id !== artifactId ? 200 : 201).json({
-          cached: Boolean(stored && stored.id !== artifactId),
-          id: stored?.id ?? artifactId,
-          sourceId,
-          type,
-          language,
-          payload: stored ? JSON.parse(stored.payloadJson) : validatedPayload,
-          createdAt: stored?.createdAt ?? createdAt,
+          payload: savedPayload,
+          createdAt: savedCreatedAt,
           usage: updatedQuota
         });
       } catch (err) {
-        console.error("[study-studio generate error]", err);
-        const classified = classifyGenerationError(err);
+        console.error(
+          `[study-studio generate error] provider=${lastAttemptedProvider ?? "none"} model=${lastAttemptedModel ?? "none"}:`,
+          err
+        );
+        const classified = classifyGenerationError(err, {
+          provider: lastAttemptedProvider,
+          model: lastAttemptedModel
+        });
         res.status(classified.status).json({ error: classified.message });
       }
     }
@@ -43359,6 +43664,462 @@ function createStudyStudioRouter(conn) {
     }
   });
   return router;
+}
+
+// src/server/services/mailer.ts
+import nodemailer from "nodemailer";
+function getGmailCredentials() {
+  const user = process.env.GMAIL_USER?.trim() ?? "";
+  const pass = (process.env.GMAIL_APP_PASSWORD ?? "").replace(/\s+/g, "");
+  if (!user || !pass) {
+    return null;
+  }
+  return { user, pass };
+}
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function stripHeaderNewlines(value) {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+function safeErrorMessage(err, pass) {
+  let msg = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
+  if (pass) {
+    msg = msg.split(pass).join("[REDACTED]");
+  }
+  return msg.slice(0, 300);
+}
+function createTransporter(user, pass) {
+  return nodemailer.createTransport({
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: { user, pass },
+    connectionTimeout: 8e3,
+    greetingTimeout: 8e3,
+    socketTimeout: 1e4
+  });
+}
+function getSafeAppUrl() {
+  const raw = process.env.APP_URL?.trim().replace(/\/+$/, "");
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+async function sendWelcomeEmail(params) {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true };
+  }
+  const recipient = stripHeaderNewlines(params.to);
+  if (!recipient || !recipient.includes("@")) {
+    return { sent: false, skipped: true };
+  }
+  const safeName = escapeHtml(params.fullName.trim() || "\xC9tudiant");
+  const appUrl = getSafeAppUrl();
+  const ctaHtml = appUrl ? `<div style="margin:28px 0 12px;text-align:center;">
+         <a href="${escapeHtml(appUrl)}" style="display:inline-block;background:#801831;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 26px;border-radius:8px;">
+           Acc\xE9der \xE0 Pharma-Helper
+         </a>
+       </div>` : "";
+  const html = `<!DOCTYPE html>
+<html lang="${params.locale === "ar" ? "ar" : "fr"}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bienvenue sur Pharma-Helper</title>
+</head>
+<body style="margin:0;padding:0;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F3F4F6;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:#801831;padding:22px 28px;color:#FFFFFF;">
+              <div style="font-size:18px;font-weight:700;letter-spacing:-0.01em;">Pharma-Helper</div>
+              <div style="font-size:12px;opacity:0.88;margin-top:4px;">Plateforme acad\xE9mique de r\xE9vision en pharmacie</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#111827;">Bienvenue, ${safeName}&nbsp;!</h1>
+              <p style="margin:0 0 14px;font-size:14px;line-height:1.65;color:#374151;">
+                Votre compte <strong>Pharma-Helper</strong> est pr\xEAt. Vous pouvez d\xE8s maintenant r\xE9viser vos modules par ann\xE9e, vous entra\xEEner sur les QCM et QROC, simuler vos examens et g\xE9n\xE9rer des fiches d'\xE9tude avec Study Studio.
+              </p>
+              <hr style="border:none;border-top:1px solid #E5E7EB;margin:22px 0;" />
+              <div dir="rtl" style="text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;">
+                <h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:#111827;">\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643\u060C ${safeName}</h2>
+                <p style="margin:0 0 12px;font-size:14px;line-height:1.8;color:#374151;">
+                  \u062D\u0633\u0627\u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 <strong>Pharma-Helper</strong> \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646. \u064A\u0645\u0643\u0646\u0643 \u0627\u0644\u0628\u062F\u0621 \u0641\u064A \u0645\u0631\u0627\u062C\u0639\u0629 \u0627\u0644\u062F\u0631\u0648\u0633\u060C \u0627\u0644\u062A\u062F\u0631\u0628 \u0639\u0644\u0649 \u0623\u0633\u0626\u0644\u0629 QCM \u0648 QROC\u060C \u0645\u062D\u0627\u0643\u0627\u0629 \u0627\u0644\u0627\u0645\u062A\u062D\u0627\u0646\u0627\u062A\u060C \u0648\u0625\u0646\u0634\u0627\u0621 \u0645\u0644\u062E\u0635\u0627\u062A\u0643 \u0627\u0644\u062F\u0631\u0627\u0633\u064A\u0629 \u0639\u0628\u0631 Study Studio.
+                </p>
+              </div>
+              ${ctaHtml}
+              <p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#6B7280;">
+                Si vous n'\xEAtes pas \xE0 l'origine de cette inscription, vous pouvez ignorer cet e-mail en toute s\xE9curit\xE9.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 28px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:11px;color:#6B7280;text-align:center;">
+              Pharma-Helper \xB7 Bon courage dans vos \xE9tudes
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+  const text2 = `Bienvenue, ${params.fullName.trim() || "\xC9tudiant"} !
+
+Votre compte Pharma-Helper est pr\xEAt.
+\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 Pharma-Helper\u060C \u062D\u0633\u0627\u0628\u0643 \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646.${appUrl ? `
+
+${appUrl}` : ""}
+`;
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    await transporter.sendMail({
+      from: `"Pharma-Helper" <${creds.user}>`,
+      to: recipient,
+      subject: "Bienvenue sur Pharma-Helper \u2014 \u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643",
+      text: text2,
+      html
+    });
+    return { sent: true };
+  } catch (err) {
+    const msg = safeErrorMessage(err, creds.pass);
+    console.error("[mailer] Welcome email failed:", msg);
+    return { sent: false, error: msg };
+  }
+}
+async function sendContactForwardEmail(params) {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true };
+  }
+  const safeSubject = stripHeaderNewlines(params.subject).slice(0, 140) || "Support";
+  const safeReplyTo = stripHeaderNewlines(params.email);
+  const safeNameHtml = escapeHtml(params.name);
+  const safeEmailHtml = escapeHtml(params.email);
+  const safeSubjectHtml = escapeHtml(safeSubject);
+  const safeMessageHtml = escapeHtml(params.message).replace(/\r?\n/g, "<br />");
+  const safeUserHtml = params.userId ? escapeHtml(params.userId) : "Visiteur non connect\xE9";
+  const html = `<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
+  <div style="max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;overflow:hidden;">
+    <div style="background:#801831;color:#FFFFFF;padding:16px 22px;font-weight:700;">Nouveau message Contact \u2014 Pharma-Helper</div>
+    <div style="padding:22px;font-size:14px;line-height:1.6;">
+      <p style="margin:0 0 8px;"><strong>Nom :</strong> ${safeNameHtml}</p>
+      <p style="margin:0 0 8px;"><strong>E-mail :</strong> ${safeEmailHtml}</p>
+      <p style="margin:0 0 8px;"><strong>Sujet :</strong> ${safeSubjectHtml}</p>
+      <p style="margin:0 0 14px;"><strong>Compte :</strong> ${safeUserHtml}</p>
+      <div style="padding:14px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;color:#1F2937;">
+        ${safeMessageHtml}
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+  const text2 = `Nom: ${params.name}
+Email: ${params.email}
+Sujet: ${safeSubject}
+Compte: ${params.userId ?? "Visiteur"}
+
+${params.message}
+`;
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    await transporter.sendMail({
+      from: `"Pharma-Helper Support" <${creds.user}>`,
+      to: creds.user,
+      replyTo: safeReplyTo,
+      subject: `[Contact] ${safeSubject}`,
+      text: text2,
+      html
+    });
+    return { sent: true };
+  } catch (err) {
+    const msg = safeErrorMessage(err, creds.pass);
+    console.error("[mailer] Contact forward email failed:", msg);
+    return { sent: false, error: msg };
+  }
+}
+
+// src/server/services/google-oauth.ts
+import crypto26 from "node:crypto";
+import { z as z23 } from "zod";
+var GOOGLE_OAUTH_COOKIE_NAME = "ph_google_oauth";
+var DEFAULT_PRODUCTION_APP_URL = "https://pharma-helper.vercel.app";
+function cleanEnvValue(raw) {
+  if (!raw) return "";
+  let value = raw.trim();
+  if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+function normalizeOrigin(raw) {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, "");
+  if (!cleaned) return null;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+function getTrustedRequestOrigin(req) {
+  if (!req) return null;
+  const forwardedHost = req.headers["x-forwarded-host"];
+  const rawHost = (typeof forwardedHost === "string" ? forwardedHost.split(",")[0] : Array.isArray(forwardedHost) ? forwardedHost[0] : void 0) ?? req.headers.host;
+  const host = rawHost?.trim().toLowerCase() ?? "";
+  if (!host || /[\s/\\@]/.test(host)) return null;
+  const hostname = host.split(":")[0] ?? "";
+  const isTrustedHost = hostname === "pharma-helper.vercel.app" || hostname === "localhost" || hostname === "127.0.0.1" || hostname.endsWith(".vercel.app") || hostname.endsWith(".run.app");
+  if (!isTrustedHost) return null;
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  const rawProto = typeof forwardedProto === "string" ? forwardedProto.split(",")[0]?.trim().toLowerCase() : Array.isArray(forwardedProto) ? forwardedProto[0]?.trim().toLowerCase() : void 0;
+  const proto = rawProto === "http" || rawProto === "https" ? rawProto : isHttpsRequest(req) ? "https" : "http";
+  return normalizeOrigin(`${proto}://${host}`);
+}
+function resolveGoogleOAuthAppUrl(req) {
+  const fromAppUrl = normalizeOrigin(process.env.APP_URL);
+  if (fromAppUrl) {
+    return { appUrl: fromAppUrl, source: "APP_URL" };
+  }
+  const fromProdUrl = normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+  if (fromProdUrl) {
+    return { appUrl: fromProdUrl, source: "VERCEL_PROJECT_PRODUCTION_URL" };
+  }
+  const fromReq = getTrustedRequestOrigin(req);
+  if (fromReq) {
+    return { appUrl: fromReq, source: "request_origin" };
+  }
+  const fromVercelUrl = normalizeOrigin(process.env.VERCEL_URL);
+  if (fromVercelUrl) {
+    return { appUrl: fromVercelUrl, source: "VERCEL_URL" };
+  }
+  if (process.env.VERCEL === "1" || process.env.VERCEL_ENV === "production") {
+    return { appUrl: DEFAULT_PRODUCTION_APP_URL, source: "default_production" };
+  }
+  return { appUrl: null, source: null };
+}
+function getGoogleOAuthDiagnostics(req) {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const rawAppUrl = cleanEnvValue(process.env.APP_URL);
+  const appUrlEnvValid = Boolean(normalizeOrigin(process.env.APP_URL));
+  const resolved = resolveGoogleOAuthAppUrl(req);
+  const missing = [];
+  if (!clientId) missing.push("GOOGLE_CLIENT_ID");
+  if (!clientSecret) missing.push("GOOGLE_CLIENT_SECRET");
+  if (!resolved.appUrl) missing.push("APP_URL");
+  return {
+    configured: missing.length === 0,
+    hasClientId: Boolean(clientId),
+    hasClientSecret: Boolean(clientSecret),
+    hasAppUrlEnv: Boolean(rawAppUrl),
+    appUrlEnvValid,
+    resolvedAppUrlSource: resolved.source,
+    missing
+  };
+}
+function getGoogleOAuthConfig(req) {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const resolved = resolveGoogleOAuthAppUrl(req);
+  if (!clientId || !clientSecret || !resolved.appUrl) {
+    const diag = getGoogleOAuthDiagnostics(req);
+    console.warn("[google oauth] unavailable:", {
+      hasClientId: diag.hasClientId,
+      hasClientSecret: diag.hasClientSecret,
+      hasAppUrlEnv: diag.hasAppUrlEnv,
+      appUrlEnvValid: diag.appUrlEnvValid,
+      resolvedAppUrlSource: diag.resolvedAppUrlSource,
+      vercelEnv: process.env.VERCEL_ENV ?? null
+    });
+    return null;
+  }
+  return {
+    clientId,
+    clientSecret,
+    appUrl: resolved.appUrl,
+    redirectUri: `${resolved.appUrl}/api/auth/google/callback`
+  };
+}
+function isGoogleOAuthConfigured(req) {
+  const clientId = cleanEnvValue(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_CLIENT_SECRET);
+  const resolved = resolveGoogleOAuthAppUrl(req);
+  return Boolean(clientId && clientSecret && resolved.appUrl);
+}
+function sanitizePublicExternalUrl(raw) {
+  const trimmed = cleanEnvValue(raw);
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function sanitizePublicEmail(raw) {
+  const trimmed = cleanEnvValue(raw);
+  if (!trimmed || !trimmed.includes("@") || /[\r\n]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed.slice(0, 160);
+}
+function getPublicSupportConfig(req) {
+  return {
+    googleEnabled: isGoogleOAuthConfigured(req),
+    contactEmail: sanitizePublicEmail(process.env.CONTACT_EMAIL) ?? sanitizePublicEmail(process.env.GMAIL_USER),
+    whatsappUrl: sanitizePublicExternalUrl(process.env.CONTACT_WHATSAPP_URL),
+    telegramUrl: sanitizePublicExternalUrl(process.env.CONTACT_TELEGRAM_URL),
+    instagramUrl: sanitizePublicExternalUrl(process.env.CONTACT_INSTAGRAM_URL)
+  };
+}
+var contactMessageSchema = z23.object({
+  name: z23.string().trim().min(2, "Name is required").max(100, "Name is too long"),
+  email: z23.string().trim().email("Invalid email address").max(160, "Email is too long"),
+  subject: z23.string().trim().min(2, "Subject is required").max(140, "Subject is too long"),
+  message: z23.string().trim().min(10, "Message must be at least 10 characters").max(3e3, "Message is too long")
+});
+function createOAuthStateAndPkce() {
+  const state = crypto26.randomBytes(24).toString("base64url");
+  const codeVerifier = crypto26.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
+  return { state, codeVerifier, codeChallenge };
+}
+function appendSetCookie(res, cookieValue) {
+  const existing = res.getHeader("Set-Cookie");
+  if (!existing) {
+    res.setHeader("Set-Cookie", cookieValue);
+    return;
+  }
+  const list = Array.isArray(existing) ? existing.map(String) : [String(existing)];
+  const filtered = list.filter((item) => !item.startsWith(`${GOOGLE_OAUTH_COOKIE_NAME}=`));
+  filtered.push(cookieValue);
+  res.setHeader("Set-Cookie", filtered);
+}
+function setGoogleOAuthStateCookie(req, res, payload) {
+  const encoded = Buffer.from(
+    JSON.stringify({ s: payload.state, v: payload.codeVerifier }),
+    "utf8"
+  ).toString("base64url");
+  const isSecure = process.env.NODE_ENV === "production" || isHttpsRequest(req);
+  const parts = [
+    `${GOOGLE_OAUTH_COOKIE_NAME}=${encodeURIComponent(encoded)}`,
+    "Path=/api/auth/google",
+    "Max-Age=600",
+    "HttpOnly",
+    "SameSite=Lax"
+  ];
+  if (isSecure) {
+    parts.push("Secure");
+  }
+  appendSetCookie(res, parts.join("; "));
+}
+function readAndClearGoogleOAuthStateCookie(req, res) {
+  const isSecure = process.env.NODE_ENV === "production" || isHttpsRequest(req);
+  const clearParts = [
+    `${GOOGLE_OAUTH_COOKIE_NAME}=`,
+    "Path=/api/auth/google",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "HttpOnly",
+    "SameSite=Lax"
+  ];
+  if (isSecure) {
+    clearParts.push("Secure");
+  }
+  appendSetCookie(res, clearParts.join("; "));
+  const rawCookie = req.cookies?.[GOOGLE_OAUTH_COOKIE_NAME];
+  if (typeof rawCookie !== "string" || !rawCookie) {
+    return null;
+  }
+  try {
+    const json = Buffer.from(rawCookie, "base64url").toString("utf8");
+    const parsed = JSON.parse(json);
+    if (typeof parsed.s === "string" && typeof parsed.v === "string" && parsed.s && parsed.v) {
+      return { state: parsed.s, codeVerifier: parsed.v };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function verifyOAuthState(expected, received) {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(received, "utf8");
+  if (a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  return crypto26.timingSafeEqual(a, b);
+}
+var schemaReadyByConn = /* @__PURE__ */ new WeakMap();
+function ensureAuthAndContactSchema(conn) {
+  const existing = schemaReadyByConn.get(conn);
+  if (existing) {
+    return existing;
+  }
+  const initPromise = (async () => {
+    const userCols = await conn.queryAll('PRAGMA table_info("users")');
+    const hasGoogleId = userCols.some((col) => String(col.name ?? "").toLowerCase() === "google_id");
+    if (!hasGoogleId) {
+      try {
+        await conn.execute('ALTER TABLE "users" ADD COLUMN "google_id" text');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (!/duplicate column name/i.test(msg)) {
+          throw err;
+        }
+      }
+    }
+    await conn.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "uq_users_google_id" ON "users" ("google_id") WHERE "google_id" IS NOT NULL'
+    );
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "contact_messages" (
+        "id" text PRIMARY KEY NOT NULL,
+        "user_id" text,
+        "name" text NOT NULL,
+        "email" text NOT NULL,
+        "subject" text NOT NULL,
+        "message" text NOT NULL,
+        "created_at" text DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,
+        FOREIGN KEY ("user_id") REFERENCES "users"("id") ON UPDATE no action ON DELETE set null
+      )
+    `);
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_contact_messages_created_at" ON "contact_messages" ("created_at")'
+    );
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_contact_messages_email" ON "contact_messages" ("email")'
+    );
+  })().catch((err) => {
+    schemaReadyByConn.delete(conn);
+    throw err;
+  });
+  schemaReadyByConn.set(conn, initPromise);
+  return initPromise;
 }
 
 // server.ts
@@ -43441,6 +44202,7 @@ async function createApiApp(conn, options) {
   const qrocBatchRateLimiter = new SlidingWindowRateLimiter(120, 5 * 60 * 1e3);
   const aiSolveRateLimiter = new SlidingWindowRateLimiter(30, 5 * 60 * 1e3);
   const reportSubmitRateLimiter = new SlidingWindowRateLimiter(20, 15 * 60 * 1e3);
+  const contactRateLimiter = new SlidingWindowRateLimiter(5, 15 * 60 * 1e3);
   const isDevDiagnosticsEnabled = process.env.NODE_ENV !== "production";
   const currentDbHostname = (() => {
     if (conn.config.provider !== "turso") return "local-sqlite";
@@ -43462,6 +44224,17 @@ async function createApiApp(conn, options) {
     next();
   });
   app.use("/api", verifyCsrfOrigin);
+  app.use(
+    "/api",
+    asyncRoute(async (req, _res, next) => {
+      if (req.path === "/health") {
+        next();
+        return;
+      }
+      await ensureAuthAndContactSchema(conn);
+      next();
+    })
+  );
   app.use("/api", attachCurrentUser(authService));
   app.use("/api/studio", createStudyStudioRouter(conn));
   app.get(
@@ -43534,6 +44307,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[claim-admin error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -43554,6 +44328,15 @@ async function createApiApp(conn, options) {
           ipAddress: req.ip ?? null
         });
         setSessionCookie(req, res, session.rawToken, session.expiresAt);
+        if (user.email) {
+          await sendWelcomeEmail({
+            to: user.email,
+            fullName: user.fullName,
+            locale: user.preferredLocale
+          }).catch((mailErr) => {
+            console.error("[register welcome email error]", mailErr instanceof Error ? mailErr.message : String(mailErr));
+          });
+        }
         res.status(201).json({ user });
       } catch (err) {
         if (err instanceof AuthError) {
@@ -43565,6 +44348,211 @@ async function createApiApp(conn, options) {
       }
     })
   );
+  app.get("/api/contact/info", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(getPublicSupportConfig(req));
+  });
+  app.post(
+    "/api/contact",
+    asyncRoute(async (req, res) => {
+      const limit = contactRateLimiter.check(`contact:${req.ip ?? "unknown"}`);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: "Too many contact requests. Please wait before trying again.",
+          code: "RATE_LIMITED"
+        });
+        return;
+      }
+      const parsed = contactMessageSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? "Invalid contact form input",
+          code: "VALIDATION_ERROR"
+        });
+        return;
+      }
+      await ensureAuthAndContactSchema(conn);
+      const id = `msg-${crypto27.randomUUID()}`;
+      const userId = req.currentUser?.id ?? null;
+      await conn.db.insert(contactMessages).values({
+        id,
+        userId,
+        name: parsed.data.name,
+        email: parsed.data.email,
+        subject: parsed.data.subject,
+        message: parsed.data.message
+      }).run();
+      const mailResult = await sendContactForwardEmail({
+        name: parsed.data.name,
+        email: parsed.data.email,
+        subject: parsed.data.subject,
+        message: parsed.data.message,
+        userId
+      });
+      res.status(201).json({
+        ok: true,
+        id,
+        emailSent: mailResult.sent
+      });
+    })
+  );
+  app.get("/api/auth/google", (req, res) => {
+    const config = getGoogleOAuthConfig(req);
+    if (!config) {
+      if (req.query.check === "1" || req.headers.accept?.includes("application/json")) {
+        const diag = getGoogleOAuthDiagnostics(req);
+        res.status(501).json({
+          error: "Google Sign-In is not configured on this server",
+          code: "GOOGLE_NOT_CONFIGURED",
+          missing: diag.missing
+        });
+        return;
+      }
+      res.redirect(302, "/?authError=google_not_configured");
+      return;
+    }
+    const { state, codeVerifier, codeChallenge } = createOAuthStateAndPkce();
+    setGoogleOAuthStateCookie(req, res, { state, codeVerifier });
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", config.clientId);
+    authUrl.searchParams.set("redirect_uri", config.redirectUri);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("scope", "openid email profile");
+    authUrl.searchParams.set("state", state);
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("prompt", "select_account");
+    res.redirect(302, authUrl.toString());
+  });
+  const handleGoogleOAuthCallback = asyncRoute(async (req, res) => {
+    const stored = readAndClearGoogleOAuthStateCookie(req, res);
+    const providerError = typeof req.query.error === "string" ? req.query.error : null;
+    if (providerError) {
+      res.redirect(302, "/?authError=google_cancelled");
+      return;
+    }
+    const config = getGoogleOAuthConfig(req);
+    if (!config) {
+      res.redirect(302, "/?authError=google_not_configured");
+      return;
+    }
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const state = typeof req.query.state === "string" ? req.query.state : "";
+    if (!stored || !state || !verifyOAuthState(stored.state, state)) {
+      res.redirect(302, "/?authError=google_state_invalid");
+      return;
+    }
+    if (!code) {
+      res.redirect(302, "/?authError=google_failed");
+      return;
+    }
+    const tokenAbort = new AbortController();
+    const tokenTimer = setTimeout(() => tokenAbort.abort(), 1e4);
+    let accessToken = "";
+    try {
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          code,
+          code_verifier: stored.codeVerifier,
+          grant_type: "authorization_code",
+          redirect_uri: config.redirectUri
+        }).toString(),
+        signal: tokenAbort.signal
+      });
+      if (!tokenRes.ok) {
+        console.error("[google oauth] token exchange failed with status", tokenRes.status);
+        res.redirect(302, "/?authError=google_failed");
+        return;
+      }
+      const tokenJson = await tokenRes.json();
+      if (typeof tokenJson.access_token !== "string" || !tokenJson.access_token) {
+        console.error("[google oauth] missing access_token in token response");
+        res.redirect(302, "/?authError=google_failed");
+        return;
+      }
+      accessToken = tokenJson.access_token;
+    } catch (err) {
+      console.error("[google oauth] token exchange error:", err instanceof Error ? err.message : String(err));
+      res.redirect(302, "/?authError=google_failed");
+      return;
+    } finally {
+      clearTimeout(tokenTimer);
+    }
+    const infoAbort = new AbortController();
+    const infoTimer = setTimeout(() => infoAbort.abort(), 1e4);
+    let profile = {};
+    try {
+      const infoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: infoAbort.signal
+      });
+      if (!infoRes.ok) {
+        console.error("[google oauth] userinfo failed with status", infoRes.status);
+        res.redirect(302, "/?authError=google_failed");
+        return;
+      }
+      profile = await infoRes.json();
+    } catch (err) {
+      console.error("[google oauth] userinfo error:", err instanceof Error ? err.message : String(err));
+      res.redirect(302, "/?authError=google_failed");
+      return;
+    } finally {
+      clearTimeout(infoTimer);
+    }
+    const googleId = typeof profile.sub === "string" ? profile.sub : "";
+    const email = typeof profile.email === "string" ? profile.email : "";
+    const emailVerified = profile.email_verified === true;
+    const fullName = typeof profile.name === "string" ? profile.name : null;
+    const preferredLocale = typeof profile.locale === "string" && profile.locale.toLowerCase().startsWith("ar") ? "ar" : "fr";
+    try {
+      const { user, isNewUser } = await authService.findOrCreateGoogleUser({
+        googleId,
+        email,
+        emailVerified,
+        fullName,
+        preferredLocale
+      });
+      const session = await authService.createSession(user.id, {
+        userAgent: req.headers["user-agent"] ?? null,
+        ipAddress: req.ip ?? null
+      });
+      setSessionCookie(req, res, session.rawToken, session.expiresAt);
+      if (isNewUser && user.email) {
+        await sendWelcomeEmail({
+          to: user.email,
+          fullName: user.fullName,
+          locale: user.preferredLocale
+        }).catch((mailErr) => {
+          console.error("[google oauth welcome email error]", mailErr instanceof Error ? mailErr.message : String(mailErr));
+        });
+      }
+      res.redirect(302, "/");
+    } catch (err) {
+      if (err instanceof AuthError) {
+        if (err.code === "ACCOUNT_INACTIVE") {
+          res.redirect(302, "/?authError=account_inactive");
+          return;
+        }
+        if (err.code === "GOOGLE_EMAIL_UNVERIFIED") {
+          res.redirect(302, "/?authError=google_email_unverified");
+          return;
+        }
+        if (err.code === "GOOGLE_ACCOUNT_MISMATCH") {
+          res.redirect(302, "/?authError=google_account_mismatch");
+          return;
+        }
+      }
+      console.error("[google oauth] user provisioning error:", err instanceof Error ? err.message : String(err));
+      res.redirect(302, "/?authError=google_failed");
+    }
+  });
+  app.get("/api/auth/google/callback", handleGoogleOAuthCallback);
+  app.get("/api/auth/google/callback/", handleGoogleOAuthCallback);
   app.post(
     "/api/auth/login",
     asyncRoute(async (req, res) => {
@@ -43690,6 +44678,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[login error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -43763,6 +44752,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[profile update error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -43780,6 +44770,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[account export error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -43797,6 +44788,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[account delete error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -44046,9 +45038,9 @@ async function createApiApp(conn, options) {
       res.json(result);
     })
   );
-  const aiSolveBodySchema = z23.object({
-    studentAttempt: z23.string().trim().max(4e3).optional().nullable(),
-    studentAttemptImageDataUrl: z23.string().trim().max(28e5).optional().nullable()
+  const aiSolveBodySchema = z24.object({
+    studentAttempt: z24.string().trim().max(4e3).optional().nullable(),
+    studentAttemptImageDataUrl: z24.string().trim().max(28e5).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-solve",
@@ -44087,16 +45079,16 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const aiChatBodySchema = z23.object({
-    message: z23.string().trim().min(1).max(2e3),
-    history: z23.array(
-      z23.object({
-        role: z23.enum(["user", "assistant"]),
-        content: z23.string().trim().min(1).max(2500)
+  const aiChatBodySchema = z24.object({
+    message: z24.string().trim().min(1).max(2e3),
+    history: z24.array(
+      z24.object({
+        role: z24.enum(["user", "assistant"]),
+        content: z24.string().trim().min(1).max(2500)
       })
     ).max(10).optional(),
-    canonicalSolution: z23.string().trim().max(8e3).optional().nullable(),
-    studentAttempt: z23.string().trim().max(4e3).optional().nullable()
+    canonicalSolution: z24.string().trim().max(8e3).optional().nullable(),
+    studentAttempt: z24.string().trim().max(4e3).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-chat",
@@ -46012,8 +47004,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const roleAssignSchema = z23.object({
-    role: z23.enum(["student", "moderator", "admin"])
+  const roleAssignSchema = z24.object({
+    role: z24.enum(["student", "moderator", "admin"])
   });
   app.patch(
     "/api/admin/users/:id/role",
@@ -46046,9 +47038,9 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userStatusSchema = z23.object({
-    isActive: z23.boolean(),
-    reason: z23.string().trim().max(300).optional()
+  const userStatusSchema = z24.object({
+    isActive: z24.boolean(),
+    reason: z24.string().trim().max(300).optional()
   });
   app.patch(
     "/api/admin/users/:id/status",
@@ -46082,8 +47074,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userPlanSchema = z23.object({
-    plan: z23.enum(["free", "pro"])
+  const userPlanSchema = z24.object({
+    plan: z24.enum(["free", "pro"])
   });
   app.patch(
     "/api/admin/users/:id/plan",
@@ -46112,6 +47104,7 @@ async function createApiApp(conn, options) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
+        console.error("[admin plan update error]", err);
         res.status(500).json({ error: "Internal server error" });
       }
     })
@@ -47377,6 +48370,19 @@ async function createApiApp(conn, options) {
     })
   );
   app.use((err, _req, res, _next) => {
+    const bodyErr = err;
+    if (bodyErr?.type === "entity.parse.failed") {
+      if (!res.headersSent) {
+        res.status(400).json({ error: "Invalid JSON request body", code: "INVALID_JSON" });
+      }
+      return;
+    }
+    if (bodyErr?.type === "entity.too.large" || bodyErr?.status === 413) {
+      if (!res.headersSent) {
+        res.status(413).json({ error: "Request payload is too large", code: "PAYLOAD_TOO_LARGE" });
+      }
+      return;
+    }
     console.error("Unhandled API route error:", err);
     if (!res.headersSent) {
       res.status(500).json({ error: "Internal server error" });
