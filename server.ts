@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
@@ -7,6 +8,7 @@ import { z } from 'zod';
 import { createDatabase, type DatabaseConnection } from './src/server/db/client';
 import { runMigrations } from './src/server/db/migrate';
 import { seedDatabase } from './src/server/db/seed';
+import { contactMessages } from './src/server/db/schema';
 import { AUTHORITATIVE_PLATFORM_PHASE } from './src/server/config/platform';
 import {
   attachCurrentUser,
@@ -116,6 +118,17 @@ import {
 } from './src/server/services/durable-job-service';
 import { SlidingWindowRateLimiter } from './src/server/services/rate-limit';
 import { createStudyStudioRouter } from './src/server/routes/study-studio-routes';
+import { sendContactForwardEmail, sendWelcomeEmail } from './src/server/services/mailer';
+import {
+  contactMessageSchema,
+  createOAuthStateAndPkce,
+  ensureAuthAndContactSchema,
+  getGoogleOAuthConfig,
+  getPublicSupportConfig,
+  readAndClearGoogleOAuthStateCookie,
+  setGoogleOAuthStateCookie,
+  verifyOAuthState,
+} from './src/server/services/google-oauth';
 
 dotenv.config();
 
@@ -220,6 +233,7 @@ export async function createApiApp(
   const qrocBatchRateLimiter = new SlidingWindowRateLimiter(120, 5 * 60 * 1000);
   const aiSolveRateLimiter = new SlidingWindowRateLimiter(30, 5 * 60 * 1000);
   const reportSubmitRateLimiter = new SlidingWindowRateLimiter(20, 15 * 60 * 1000);
+  const contactRateLimiter = new SlidingWindowRateLimiter(5, 15 * 60 * 1000);
   const isDevDiagnosticsEnabled = process.env.NODE_ENV !== 'production';
   const currentDbHostname = (() => {
     if (conn.config.provider !== 'turso') return 'local-sqlite';
@@ -256,6 +270,17 @@ export async function createApiApp(
     next();
   });
   app.use('/api', verifyCsrfOrigin);
+  app.use(
+    '/api',
+    asyncRoute(async (req: Request, _res: Response, next: NextFunction) => {
+      if (req.path === '/health') {
+        next();
+        return;
+      }
+      await ensureAuthAndContactSchema(conn);
+      next();
+    })
+  );
   app.use('/api', attachCurrentUser(authService));
   app.use('/api/studio', createStudyStudioRouter(conn));
 
@@ -362,6 +387,15 @@ export async function createApiApp(
           ipAddress: req.ip ?? null,
         });
         setSessionCookie(req, res, session.rawToken, session.expiresAt);
+        if (user.email) {
+          await sendWelcomeEmail({
+            to: user.email,
+            fullName: user.fullName,
+            locale: user.preferredLocale,
+          }).catch((mailErr) => {
+            console.error('[register welcome email error]', mailErr instanceof Error ? mailErr.message : String(mailErr));
+          });
+        }
         res.status(201).json({ user });
       } catch (err) {
         if (err instanceof AuthError) {
@@ -373,6 +407,250 @@ export async function createApiApp(
       }
     })
   );
+
+  // Public Contact / Support configuration (never exposes secrets)
+  app.get('/api/contact/info', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicSupportConfig());
+  });
+
+  // Contact / Support inquiry submission
+  app.post(
+    '/api/contact',
+    asyncRoute(async (req: Request, res: Response) => {
+      const limit = contactRateLimiter.check(`contact:${req.ip ?? 'unknown'}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: 'Too many contact requests. Please wait before trying again.',
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      const parsed = contactMessageSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid contact form input',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      await ensureAuthAndContactSchema(conn);
+      const id = `msg-${crypto.randomUUID()}`;
+      const userId = req.currentUser?.id ?? null;
+
+      await conn.db
+        .insert(contactMessages)
+        .values({
+          id,
+          userId,
+          name: parsed.data.name,
+          email: parsed.data.email,
+          subject: parsed.data.subject,
+          message: parsed.data.message,
+        })
+        .run();
+
+      const mailResult = await sendContactForwardEmail({
+        name: parsed.data.name,
+        email: parsed.data.email,
+        subject: parsed.data.subject,
+        message: parsed.data.message,
+        userId,
+      });
+
+      res.status(201).json({
+        ok: true,
+        id,
+        emailSent: mailResult.sent,
+      });
+    })
+  );
+
+  // Google Sign-In OAuth 2.0 (Authorization Code + PKCE, stateless HttpOnly state cookie for Vercel serverless)
+  app.get('/api/auth/google', (req: Request, res: Response) => {
+    const config = getGoogleOAuthConfig();
+    if (!config) {
+      if (req.query.check === '1' || req.headers.accept?.includes('application/json')) {
+        res.status(501).json({
+          error: 'Google Sign-In is not configured on this server',
+          code: 'GOOGLE_NOT_CONFIGURED',
+        });
+        return;
+      }
+      res.redirect(302, '/?authError=google_not_configured');
+      return;
+    }
+
+    const { state, codeVerifier, codeChallenge } = createOAuthStateAndPkce();
+    setGoogleOAuthStateCookie(req, res, { state, codeVerifier });
+
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authUrl.searchParams.set('client_id', config.clientId);
+    authUrl.searchParams.set('redirect_uri', config.redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', 'openid email profile');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    authUrl.searchParams.set('prompt', 'select_account');
+
+    res.redirect(302, authUrl.toString());
+  });
+
+  const handleGoogleOAuthCallback = asyncRoute(async (req: Request, res: Response) => {
+    const stored = readAndClearGoogleOAuthStateCookie(req, res);
+
+    const providerError = typeof req.query.error === 'string' ? req.query.error : null;
+    if (providerError) {
+      res.redirect(302, '/?authError=google_cancelled');
+      return;
+    }
+
+    const config = getGoogleOAuthConfig();
+    if (!config) {
+      res.redirect(302, '/?authError=google_not_configured');
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+    if (!stored || !state || !verifyOAuthState(stored.state, state)) {
+      res.redirect(302, '/?authError=google_state_invalid');
+      return;
+    }
+
+    if (!code) {
+      res.redirect(302, '/?authError=google_failed');
+      return;
+    }
+
+    const tokenAbort = new AbortController();
+    const tokenTimer = setTimeout(() => tokenAbort.abort(), 10_000);
+    let accessToken = '';
+    try {
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          code,
+          code_verifier: stored.codeVerifier,
+          grant_type: 'authorization_code',
+          redirect_uri: config.redirectUri,
+        }).toString(),
+        signal: tokenAbort.signal,
+      });
+
+      if (!tokenRes.ok) {
+        console.error('[google oauth] token exchange failed with status', tokenRes.status);
+        res.redirect(302, '/?authError=google_failed');
+        return;
+      }
+
+      const tokenJson = (await tokenRes.json()) as { access_token?: unknown };
+      if (typeof tokenJson.access_token !== 'string' || !tokenJson.access_token) {
+        console.error('[google oauth] missing access_token in token response');
+        res.redirect(302, '/?authError=google_failed');
+        return;
+      }
+      accessToken = tokenJson.access_token;
+    } catch (err) {
+      console.error('[google oauth] token exchange error:', err instanceof Error ? err.message : String(err));
+      res.redirect(302, '/?authError=google_failed');
+      return;
+    } finally {
+      clearTimeout(tokenTimer);
+    }
+
+    const infoAbort = new AbortController();
+    const infoTimer = setTimeout(() => infoAbort.abort(), 10_000);
+    let profile: {
+      sub?: unknown;
+      email?: unknown;
+      email_verified?: unknown;
+      name?: unknown;
+      locale?: unknown;
+    } = {};
+    try {
+      const infoRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: infoAbort.signal,
+      });
+      if (!infoRes.ok) {
+        console.error('[google oauth] userinfo failed with status', infoRes.status);
+        res.redirect(302, '/?authError=google_failed');
+        return;
+      }
+      profile = (await infoRes.json()) as typeof profile;
+    } catch (err) {
+      console.error('[google oauth] userinfo error:', err instanceof Error ? err.message : String(err));
+      res.redirect(302, '/?authError=google_failed');
+      return;
+    } finally {
+      clearTimeout(infoTimer);
+    }
+
+    const googleId = typeof profile.sub === 'string' ? profile.sub : '';
+    const email = typeof profile.email === 'string' ? profile.email : '';
+    const emailVerified = profile.email_verified === true;
+    const fullName = typeof profile.name === 'string' ? profile.name : null;
+    const preferredLocale: 'fr' | 'ar' =
+      typeof profile.locale === 'string' && profile.locale.toLowerCase().startsWith('ar')
+        ? 'ar'
+        : 'fr';
+
+    try {
+      const { user, isNewUser } = await authService.findOrCreateGoogleUser({
+        googleId,
+        email,
+        emailVerified,
+        fullName,
+        preferredLocale,
+      });
+      const session = await authService.createSession(user.id, {
+        userAgent: req.headers['user-agent'] ?? null,
+        ipAddress: req.ip ?? null,
+      });
+      setSessionCookie(req, res, session.rawToken, session.expiresAt);
+
+      if (isNewUser && user.email) {
+        await sendWelcomeEmail({
+          to: user.email,
+          fullName: user.fullName,
+          locale: user.preferredLocale,
+        }).catch((mailErr) => {
+          console.error('[google oauth welcome email error]', mailErr instanceof Error ? mailErr.message : String(mailErr));
+        });
+      }
+
+      res.redirect(302, '/');
+    } catch (err) {
+      if (err instanceof AuthError) {
+        if (err.code === 'ACCOUNT_INACTIVE') {
+          res.redirect(302, '/?authError=account_inactive');
+          return;
+        }
+        if (err.code === 'GOOGLE_EMAIL_UNVERIFIED') {
+          res.redirect(302, '/?authError=google_email_unverified');
+          return;
+        }
+        if (err.code === 'GOOGLE_ACCOUNT_MISMATCH') {
+          res.redirect(302, '/?authError=google_account_mismatch');
+          return;
+        }
+      }
+      console.error('[google oauth] user provisioning error:', err instanceof Error ? err.message : String(err));
+      res.redirect(302, '/?authError=google_failed');
+    }
+  });
+
+  app.get('/api/auth/google/callback', handleGoogleOAuthCallback);
+  app.get('/api/auth/google/callback/', handleGoogleOAuthCallback);
 
   app.post(
     '/api/auth/login',

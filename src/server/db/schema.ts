@@ -33,6 +33,7 @@ export const users = sqliteTable(
     id: text('id').primaryKey(),
     username: text('username').notNull().unique(),
     email: text('email').unique(),
+    googleId: text('google_id'),
     passwordHash: text('password_hash').notNull(),
     fullName: text('full_name').notNull(),
     role: text('role', { enum: ['student', 'moderator', 'admin'] })
@@ -60,6 +61,7 @@ export const users = sqliteTable(
   },
   (table) => [
     uniqueIndex('uq_users_username').on(table.username),
+    uniqueIndex('uq_users_google_id').on(table.googleId),
     index('idx_users_role').on(table.role),
     index('idx_users_study_year').on(table.studyYear),
     index('idx_users_active_role').on(table.isActive, table.role),
@@ -1576,4 +1578,26 @@ export const studyArtifacts = sqliteTable(
     index('idx_study_artifacts_source').on(table.sourceId),
   ]
 );
+
+// ============================================================================
+// CONTACT & SUPPORT MESSAGES
+// ============================================================================
+
+export const contactMessages = sqliteTable(
+  'contact_messages',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').references(() => users.id, { onDelete: 'set null' }),
+    name: text('name').notNull(),
+    email: text('email').notNull(),
+    subject: text('subject').notNull(),
+    message: text('message').notNull(),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    index('idx_contact_messages_created_at').on(table.createdAt),
+    index('idx_contact_messages_email').on(table.email),
+  ]
+);
+
 

@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
+import { LifeBuoy } from 'lucide-react';
 import { BrandMark, BrandWordmark } from './BrandMark';
+import { ContactSupportModal } from './ContactSupportModal';
 import {
   IconAnalytics,
   IconExams,
@@ -22,6 +24,78 @@ import {
   type UniversityItem,
 } from '../lib/api';
 
+function GoogleMark({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18A10.96 10.96 0 0 0 1 12c0 1.77.42 3.45 1.18 4.93l3.66-2.84Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53Z"
+      />
+    </svg>
+  );
+}
+
+function mapGoogleAuthError(code: string, locale: Locale): string {
+  const isAr = locale === 'ar';
+  const isEn = locale === 'en';
+  switch (code) {
+    case 'google_not_configured':
+      return isAr
+        ? 'تسجيل الدخول عبر Google غير مُفعّل حالياً على الخادم.'
+        : isEn
+          ? 'Google Sign-In is not configured on this server yet.'
+          : "La connexion avec Google n'est pas encore configurée sur ce serveur.";
+    case 'google_cancelled':
+      return isAr
+        ? 'تم إلغاء تسجيل الدخول عبر Google.'
+        : isEn
+          ? 'Google Sign-In was cancelled.'
+          : 'La connexion avec Google a été annulée.';
+    case 'google_state_invalid':
+      return isAr
+        ? 'انتهت صلاحية جلسة التحقق لـ Google. يرجى المحاولة مجدداً.'
+        : isEn
+          ? 'Google verification session expired. Please try again.'
+          : 'La vérification Google a expiré. Veuillez réessayer.';
+    case 'google_email_unverified':
+      return isAr
+        ? 'يجب أن يكون بريد Google الخاص بك مُفعّلاً.'
+        : isEn
+          ? 'Your Google email address must be verified.'
+          : 'Votre adresse e-mail Google doit être vérifiée.';
+    case 'google_account_mismatch':
+      return isAr
+        ? 'هذا البريد الإلكتروني مرتبط بحساب Google آخر.'
+        : isEn
+          ? 'This email is already linked to a different Google account.'
+          : 'Cet e-mail est déjà lié à un autre compte Google.';
+    case 'account_inactive':
+      return isAr
+        ? 'هذا الحساب معطّل. يرجى التواصل مع الدعم.'
+        : isEn
+          ? 'This account is deactivated. Please contact support.'
+          : 'Ce compte est désactivé. Veuillez contacter le support.';
+    default:
+      return isAr
+        ? 'تعذر تسجيل الدخول عبر Google. يرجى المحاولة مرة أخرى.'
+        : isEn
+          ? 'Unable to sign in with Google. Please try again.'
+          : 'Impossible de se connecter avec Google. Veuillez réessayer.';
+  }
+}
+
 interface AuthViewProps {
   adminClaimed: boolean;
   universities: UniversityItem[];
@@ -43,6 +117,7 @@ export function AuthView({
   const [tab, setTab] = useState<'login' | 'register' | 'claim'>('login');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [contactOpen, setContactOpen] = useState(false);
 
   // Login form
   const [loginUsername, setLoginUsername] = useState('');
@@ -93,6 +168,24 @@ export function AuthView({
       void refreshMeDiagnostics();
     }
   }, [isDevDiag]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const authError = params.get('authError');
+    if (authError) {
+      setErrorMsg(mapGoogleAuthError(authError, locale));
+      params.delete('authError');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [locale]);
+
+  function handleGoogleSignIn() {
+    setErrorMsg(null);
+    window.location.assign('/api/auth/google');
+  }
 
   async function verifyPersistedSession(fallbackUser: ApiUser): Promise<ApiUser> {
     const meRes = await apiFetch<{
@@ -355,7 +448,7 @@ export function AuthView({
                       required
                       value={loginUsername}
                       onChange={(e) => setLoginUsername(e.target.value)}
-                      placeholder="amina.pharm"
+                      placeholder="user.pharm"
                     />
                   </div>
                   <div>
@@ -375,6 +468,30 @@ export function AuthView({
                     {submitting ? t('common.loading') : t('auth.signInButton')}
                   </Button>
                 </form>
+                <div className="my-5 flex items-center gap-3">
+                  <div className="h-px flex-1 bg-[var(--ph-border)]" />
+                  <span className="text-xs uppercase tracking-wider text-[var(--ph-text-subtle)]">
+                    {locale === 'ar' ? 'أو' : locale === 'en' ? 'or' : 'ou'}
+                  </span>
+                  <div className="h-px flex-1 bg-[var(--ph-border)]" />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="lg"
+                  className="w-full gap-2.5"
+                  onClick={handleGoogleSignIn}
+                  disabled={submitting}
+                >
+                  <GoogleMark className="h-4 w-4 shrink-0" />
+                  <span>
+                    {locale === 'ar'
+                      ? 'المتابعة باستخدام Google'
+                      : locale === 'en'
+                        ? 'Continue with Google'
+                        : 'Continuer avec Google'}
+                  </span>
+                </Button>
               </TabsContent>
 
               <TabsContent value="register">
@@ -392,7 +509,7 @@ export function AuthView({
                         required
                         value={regUsername}
                         onChange={(e) => setRegUsername(e.target.value)}
-                        placeholder="amina.pharm"
+                        placeholder="user.pharm"
                       />
                     </div>
                     <div>
@@ -405,7 +522,7 @@ export function AuthView({
                         required
                         value={regFullName}
                         onChange={(e) => setRegFullName(e.target.value)}
-                        placeholder="Amina Benali"
+                        placeholder="User"
                       />
                     </div>
                   </div>
@@ -475,6 +592,30 @@ export function AuthView({
                     {submitting ? t('common.loading') : t('auth.registerButton')}
                   </Button>
                 </form>
+                <div className="my-5 flex items-center gap-3">
+                  <div className="h-px flex-1 bg-[var(--ph-border)]" />
+                  <span className="text-xs uppercase tracking-wider text-[var(--ph-text-subtle)]">
+                    {locale === 'ar' ? 'أو' : locale === 'en' ? 'or' : 'ou'}
+                  </span>
+                  <div className="h-px flex-1 bg-[var(--ph-border)]" />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="lg"
+                  className="w-full gap-2.5"
+                  onClick={handleGoogleSignIn}
+                  disabled={submitting}
+                >
+                  <GoogleMark className="h-4 w-4 shrink-0" />
+                  <span>
+                    {locale === 'ar'
+                      ? 'المتابعة باستخدام Google'
+                      : locale === 'en'
+                        ? 'Continue with Google'
+                        : 'Continuer avec Google'}
+                  </span>
+                </Button>
               </TabsContent>
 
               {!adminClaimed ? (
@@ -544,6 +685,17 @@ export function AuthView({
                 </TabsContent>
               ) : null}
             </Tabs>
+          </div>
+
+          <div className="mt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setContactOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+            >
+              <LifeBuoy className="h-3.5 w-3.5" />
+              <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
+            </button>
           </div>
 
           {isDevDiag ? (
@@ -723,6 +875,7 @@ export function AuthView({
           ) : null}
         </section>
       </main>
+      <ContactSupportModal open={contactOpen} onOpenChange={setContactOpen} />
     </div>
   );
 }

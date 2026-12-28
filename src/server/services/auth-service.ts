@@ -599,6 +599,145 @@ export class AuthService {
     };
   }
 
+  private async generateUniqueGoogleUsername(email: string): Promise<string> {
+    const localPart = email.split('@')[0] ?? 'student';
+    const base = localPart
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '.')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 22);
+    const seed = base.length >= 3 ? base : 'student';
+
+    const direct = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.username, seed))
+      .get();
+    if (!direct) {
+      return seed;
+    }
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const candidate = `${seed.slice(0, 25)}.${suffix}`;
+      const exists = await this.db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.username, candidate))
+        .get();
+      if (!exists) {
+        return candidate;
+      }
+    }
+
+    return `user.${crypto.randomBytes(6).toString('hex')}`;
+  }
+
+  async findOrCreateGoogleUser(params: {
+    googleId: string;
+    email: string;
+    emailVerified: boolean;
+    fullName?: string | null;
+    preferredLocale?: 'fr' | 'ar';
+  }): Promise<{ user: PublicUser; isNewUser: boolean }> {
+    const googleId = params.googleId.trim();
+    const normalizedEmail = params.email.trim().toLowerCase();
+
+    if (!googleId || !normalizedEmail || !normalizedEmail.includes('@')) {
+      throw new AuthError('Invalid Google profile payload', 400, 'INVALID_GOOGLE_PROFILE');
+    }
+    if (!params.emailVerified) {
+      throw new AuthError('Google email address must be verified', 401, 'GOOGLE_EMAIL_UNVERIFIED');
+    }
+
+    const byGoogleId = await this.db
+      .select()
+      .from(users)
+      .where(eq(users.googleId, googleId))
+      .get();
+    if (byGoogleId) {
+      if (!byGoogleId.isActive) {
+        throw new AuthError('Account is deactivated', 403, 'ACCOUNT_INACTIVE');
+      }
+      await this.recordAudit(byGoogleId.id, 'auth.login_google', 'user', byGoogleId.id, {});
+      return { user: toPublicUser(byGoogleId), isNewUser: false };
+    }
+
+    const byEmail = await this.db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .get();
+    if (byEmail) {
+      if (!byEmail.isActive) {
+        throw new AuthError('Account is deactivated', 403, 'ACCOUNT_INACTIVE');
+      }
+      if (byEmail.googleId && byEmail.googleId !== googleId) {
+        throw new AuthError('This email is linked to a different Google account', 409, 'GOOGLE_ACCOUNT_MISMATCH');
+      }
+      const nowIso = new Date().toISOString();
+      await this.db
+        .update(users)
+        .set({ googleId, updatedAt: nowIso })
+        .where(eq(users.id, byEmail.id))
+        .run();
+      await this.recordAudit(byEmail.id, 'auth.link_google', 'user', byEmail.id, {});
+      const updated = await this.db.select().from(users).where(eq(users.id, byEmail.id)).get();
+      return { user: toPublicUser(updated ?? { ...byEmail, googleId }), isNewUser: false };
+    }
+
+    const username = await this.generateUniqueGoogleUsername(normalizedEmail);
+    const fullNameRaw = (params.fullName ?? '').trim().slice(0, 80);
+    const fullName = fullNameRaw.length >= 2 ? fullNameRaw : username;
+    // Preserve password_hash NOT NULL by storing an unusable random Argon2id hash.
+    const unusablePasswordHash = await hashPassword(crypto.randomBytes(32).toString('base64url'));
+    const id = `usr-${crypto.randomUUID()}`;
+    const locale: 'fr' | 'ar' = params.preferredLocale === 'ar' ? 'ar' : 'fr';
+
+    try {
+      await this.db
+        .insert(users)
+        .values({
+          id,
+          username,
+          email: normalizedEmail,
+          googleId,
+          passwordHash: unusablePasswordHash,
+          fullName,
+          role: 'student',
+          studyYear: 2,
+          preferredLocale: locale,
+          preferredTheme: 'light',
+          isActive: true,
+        })
+        .run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+        const retryRow = await this.db
+          .select()
+          .from(users)
+          .where(or(eq(users.googleId, googleId), eq(users.email, normalizedEmail)))
+          .get();
+        if (retryRow) {
+          if (!retryRow.isActive) {
+            throw new AuthError('Account is deactivated', 403, 'ACCOUNT_INACTIVE');
+          }
+          return { user: toPublicUser(retryRow), isNewUser: false };
+        }
+      }
+      throw err;
+    }
+
+    await this.recordAudit(id, 'auth.register_google', 'user', id, { username, studyYear: 2 });
+    const created = await this.db.select().from(users).where(eq(users.id, id)).get();
+    if (!created) {
+      throw new AuthError('Google account creation failed', 500, 'INTERNAL_ERROR');
+    }
+    return { user: toPublicUser(created), isNewUser: true };
+  }
+
+
   async pruneExpiredSessions(nowIso = new Date().toISOString()): Promise<number> {
     const result = await this.db.delete(sessions).where(lte(sessions.expiresAt, nowIso)).run();
     this.lastSessionPruneAtMs = Date.now();

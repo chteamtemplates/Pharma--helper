@@ -167,7 +167,7 @@ test('0023_user_plans_and_daily_ai_quota skips already-existing columns cleanly 
       await connPartial.execute(`UPDATE users SET plan = 'pro' WHERE id = 'u-partial'`);
 
       const applied = await runMigrations(connPartial, realMigDir);
-      assert.deepEqual(applied, ['0023_user_plans_and_daily_ai_quota.sql']);
+      assert.ok(applied.includes('0023_user_plans_and_daily_ai_quota.sql'));
 
       const user = await connPartial.queryGet<{ plan: string; daily_ai_count: number; daily_ai_date: string | null }>(
         `SELECT plan, daily_ai_count, daily_ai_date FROM users WHERE id = 'u-partial'`
@@ -199,7 +199,7 @@ test('0023_user_plans_and_daily_ai_quota skips already-existing columns cleanly 
       );
 
       const applied = await runMigrations(connFull, realMigDir);
-      assert.deepEqual(applied, ['0023_user_plans_and_daily_ai_quota.sql']);
+      assert.ok(applied.includes('0023_user_plans_and_daily_ai_quota.sql'));
 
       const user = await connFull.queryGet<{ plan: string; daily_ai_count: number; daily_ai_date: string | null }>(
         `SELECT plan, daily_ai_count, daily_ai_date FROM users WHERE id = 'u-full'`

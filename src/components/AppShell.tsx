@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { CommandPalette } from './CommandPalette';
-import { Sparkles } from 'lucide-react';
+import { LifeBuoy, Sparkles } from 'lucide-react';
+import { ContactSupportModal } from './ContactSupportModal';
 import {
   IconAdmin,
   IconAnalytics,
@@ -58,6 +59,7 @@ export function AppShell({
   const { theme, toggleTheme } = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -319,6 +321,19 @@ export function AppShell({
                     </button>
                   ) : null}
 
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setContactOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm text-[var(--ph-text-muted)] transition-colors hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)] cursor-pointer"
+                  >
+                    <LifeBuoy className="h-4 w-4 shrink-0" />
+                    <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
+                  </button>
+
                   <div className="border-t border-[var(--ph-border)] pt-2 px-2 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs text-[var(--ph-text-muted)]">
@@ -391,6 +406,20 @@ export function AppShell({
         {children}
       </main>
 
+      <footer className="hidden md:block border-t border-[var(--ph-border)]/70 py-3 px-6">
+        <div className="mx-auto max-w-7xl flex items-center justify-between text-xs text-[var(--ph-text-subtle)]">
+          <span>Pharma-Helper</span>
+          <button
+            type="button"
+            onClick={() => setContactOpen(true)}
+            className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+          >
+            <LifeBuoy className="h-3.5 w-3.5" />
+            <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
+          </button>
+        </div>
+      </footer>
+
       {/* Mobile bottom tab navigation (exactly 5 core student destinations) */}
       <nav
         aria-label="Mobile navigation"
@@ -430,6 +459,12 @@ export function AppShell({
         isAdmin={user.role === 'admin'}
         onNavigate={onNavigate}
         onOpenPracticeTarget={onOpenPracticeTarget}
+      />
+
+      <ContactSupportModal
+        open={contactOpen}
+        onOpenChange={setContactOpen}
+        user={user}
       />
     </div>
   );
