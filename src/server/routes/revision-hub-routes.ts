@@ -82,6 +82,23 @@ export function createRevisionHubRouter(conn: DatabaseConnection): Router {
     })
   );
 
+  router.get(
+    '/revision/resources/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const includeUnpublished = req.currentUser!.role === 'admin';
+        const resource = await service.getResourceById(
+          String(req.params.id),
+          includeUnpublished
+        );
+        res.json(resource);
+      } catch (err) {
+        handleError(res, err, 'resource-detail');
+      }
+    })
+  );
+
   router.post(
     '/revision/progress',
     requireAuth,

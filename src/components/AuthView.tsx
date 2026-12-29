@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { LifeBuoy } from 'lucide-react';
+import { CheckCircle2, LifeBuoy, RotateCcw, Sparkles, XCircle } from 'lucide-react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { ContactSupportModal } from './ContactSupportModal';
 import {
@@ -118,6 +118,10 @@ export function AuthView({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [contactOpen, setContactOpen] = useState(false);
+
+  // Interactive landing preview QCM state
+  const [previewAnswer, setPreviewAnswer] = useState<'A' | 'B' | 'C' | 'D' | null>(null);
+  const [previewExpLang, setPreviewExpLang] = useState<'mix' | 'fr'>('mix');
 
   // Login form
   const [loginUsername, setLoginUsername] = useState('');
@@ -363,40 +367,203 @@ export function AuthView({
             </p>
           </div>
 
-          <ul className="space-y-3.5 max-w-md border-t border-[var(--ph-border)] pt-6">
-            <li className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                <IconPractice className="h-4 w-4" />
+          <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[var(--ph-border)] pt-5">
+            <li className="flex items-start gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconPractice className="h-3.5 w-3.5" />
               </span>
-              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
-                {t('practice.phase1Desc')}
-              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--ph-text)]">
+                  {t('landingPreview.pillarUbmaTitle')}
+                </p>
+                <p className="text-[11px] text-[var(--ph-text-muted)] leading-snug mt-0.5">
+                  {t('landingPreview.pillarUbmaDesc')}
+                </p>
+              </div>
             </li>
-            <li className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                <IconExams className="h-4 w-4" />
+            <li className="flex items-start gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconExams className="h-3.5 w-3.5" />
               </span>
-              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
-                {t('exams.subtitle')}
-              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--ph-text)]">
+                  {t('landingPreview.pillarExamTitle')}
+                </p>
+                <p className="text-[11px] text-[var(--ph-text-muted)] leading-snug mt-0.5">
+                  {t('landingPreview.pillarExamDesc')}
+                </p>
+              </div>
             </li>
-            <li className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                <IconRevise className="h-4 w-4" />
+            <li className="flex items-start gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconRevise className="h-3.5 w-3.5" />
               </span>
-              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
-                {t('revise.subtitle')}
-              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--ph-text)]">
+                  {t('landingPreview.pillarErrorsTitle')}
+                </p>
+                <p className="text-[11px] text-[var(--ph-text-muted)] leading-snug mt-0.5">
+                  {t('landingPreview.pillarErrorsDesc')}
+                </p>
+              </div>
             </li>
-            <li className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
-                <IconAnalytics className="h-4 w-4" />
+            <li className="flex items-start gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
+                <IconAnalytics className="h-3.5 w-3.5" />
               </span>
-              <span className="text-sm text-[var(--ph-text-muted)] leading-relaxed pt-1">
-                {t('auth.highlightsLine')}
-              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--ph-text)]">
+                  {t('landingPreview.pillarFreeTitle')}
+                </p>
+                <p className="text-[11px] text-[var(--ph-text-muted)] leading-snug mt-0.5">
+                  {t('landingPreview.pillarFreeDesc')}
+                </p>
+              </div>
             </li>
           </ul>
+
+          {/* Compact interactive 1-question pharmacy QCM preview */}
+          <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ph-primary-text)]">
+                <Sparkles className="h-3 w-3" />
+                <span>{t('landingPreview.cardBadge')}</span>
+              </span>
+              <span className="text-[11px] font-medium text-[var(--ph-text-subtle)]">
+                {t('landingPreview.cardModule')}
+              </span>
+            </div>
+
+            <p dir="auto" className="text-sm font-semibold text-[var(--ph-text)] leading-snug">
+              {t('landingPreview.cardQuestion')}
+            </p>
+
+            <div className="space-y-1.5">
+              {(
+                [
+                  { id: 'A' as const, label: t('landingPreview.optionA') },
+                  { id: 'B' as const, label: t('landingPreview.optionB') },
+                  { id: 'C' as const, label: t('landingPreview.optionC') },
+                  { id: 'D' as const, label: t('landingPreview.optionD') },
+                ] as const
+              ).map((opt) => {
+                const isSelected = previewAnswer === opt.id;
+                const isRight = opt.id === 'C';
+                let cls =
+                  'border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text)] hover:border-[var(--ph-primary-border)]';
+                if (previewAnswer) {
+                  if (isRight) {
+                    cls = 'border-[var(--ph-success)]/60 bg-[var(--ph-success)]/10 text-[var(--ph-text)]';
+                  } else if (isSelected) {
+                    cls = 'border-[var(--ph-danger)]/60 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]';
+                  } else {
+                    cls = 'border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text-muted)] opacity-75';
+                  }
+                }
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPreviewAnswer(opt.id)}
+                    className={`w-full flex items-start gap-2 rounded-lg border px-3 py-2 text-xs text-start transition-colors cursor-pointer ${cls}`}
+                  >
+                    <span dir="ltr" className="font-semibold shrink-0">
+                      {opt.id}.
+                    </span>
+                    <span className="flex-1 leading-snug">{opt.label}</span>
+                    {previewAnswer && isRight ? (
+                      <CheckCircle2 className="h-4 w-4 text-[var(--ph-success)] shrink-0 mt-0.5" />
+                    ) : previewAnswer && isSelected && !isRight ? (
+                      <XCircle className="h-4 w-4 text-[var(--ph-danger)] shrink-0 mt-0.5" />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            {previewAnswer ? (
+              <div className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className={`text-xs font-semibold ${
+                      previewAnswer === 'C'
+                        ? 'text-[var(--ph-success)]'
+                        : 'text-[var(--ph-danger)]'
+                    }`}
+                  >
+                    {previewAnswer === 'C'
+                      ? t('landingPreview.correctFeedback')
+                      : t('landingPreview.wrongFeedback')}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <div
+                      dir="ltr"
+                      translate="no"
+                      className="notranslate inline-flex rounded-md border border-[var(--ph-border)] bg-[var(--ph-surface)] p-0.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPreviewExpLang('mix')}
+                        className={`rounded px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                          previewExpLang === 'mix'
+                            ? 'bg-[var(--ph-primary)] text-white'
+                            : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                        }`}
+                      >
+                        {t('landingPreview.toggleMix')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewExpLang('fr')}
+                        className={`rounded px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                          previewExpLang === 'fr'
+                            ? 'bg-[var(--ph-primary)] text-white'
+                            : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                        }`}
+                      >
+                        {t('landingPreview.toggleFr')}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewAnswer(null)}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--ph-border)] bg-[var(--ph-surface)] px-2 py-0.5 text-[11px] text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
+                      aria-label={t('landingPreview.resetBtn')}
+                      title={t('landingPreview.resetBtn')}
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {previewExpLang === 'mix' ? (
+                  <p dir="rtl" className="text-xs leading-relaxed text-[var(--ph-text-muted)] text-start">
+                    {t('landingPreview.explanationMixLead')}
+                    <span dir="ltr" className="font-semibold text-[var(--ph-text)]">
+                      {t('landingPreview.explanationMixTerm1')}
+                    </span>
+                    {t('landingPreview.explanationMixMid1')}
+                    <span dir="ltr" className="font-semibold text-[var(--ph-text)]">
+                      {t('landingPreview.explanationMixTerm2')}
+                    </span>
+                    {t('landingPreview.explanationMixMid2')}
+                    <span dir="ltr" className="font-semibold text-[var(--ph-text)]">
+                      {t('landingPreview.explanationMixTerm3')}
+                    </span>
+                    {t('landingPreview.explanationMixMid3')}
+                    <span dir="ltr" className="font-semibold text-[var(--ph-text)]">
+                      {t('landingPreview.explanationMixTerm4')}
+                    </span>
+                    {t('landingPreview.explanationMixEnd')}
+                  </p>
+                ) : (
+                  <p dir="ltr" className="text-xs leading-relaxed text-[var(--ph-text-muted)] text-start">
+                    {t('landingPreview.explanationFr')}
+                  </p>
+                )}
+              </div>
+            ) : null}
+          </div>
         </section>
 
         <section className="lg:col-span-6">
@@ -471,7 +638,7 @@ export function AuthView({
                 <div className="my-5 flex items-center gap-3">
                   <div className="h-px flex-1 bg-[var(--ph-border)]" />
                   <span className="text-xs uppercase tracking-wider text-[var(--ph-text-subtle)]">
-                    {locale === 'ar' ? 'أو' : locale === 'en' ? 'or' : 'ou'}
+                    {t('landingPreview.orLabel')}
                   </span>
                   <div className="h-px flex-1 bg-[var(--ph-border)]" />
                 </div>
@@ -484,13 +651,7 @@ export function AuthView({
                   disabled={submitting}
                 >
                   <GoogleMark className="h-4 w-4 shrink-0" />
-                  <span>
-                    {locale === 'ar'
-                      ? 'المتابعة باستخدام Google'
-                      : locale === 'en'
-                        ? 'Continue with Google'
-                        : 'Continuer avec Google'}
-                  </span>
+                  <span>{t('landingPreview.googleBtn')}</span>
                 </Button>
               </TabsContent>
 
@@ -595,7 +756,7 @@ export function AuthView({
                 <div className="my-5 flex items-center gap-3">
                   <div className="h-px flex-1 bg-[var(--ph-border)]" />
                   <span className="text-xs uppercase tracking-wider text-[var(--ph-text-subtle)]">
-                    {locale === 'ar' ? 'أو' : locale === 'en' ? 'or' : 'ou'}
+                    {t('landingPreview.orLabel')}
                   </span>
                   <div className="h-px flex-1 bg-[var(--ph-border)]" />
                 </div>
@@ -608,13 +769,7 @@ export function AuthView({
                   disabled={submitting}
                 >
                   <GoogleMark className="h-4 w-4 shrink-0" />
-                  <span>
-                    {locale === 'ar'
-                      ? 'المتابعة باستخدام Google'
-                      : locale === 'en'
-                        ? 'Continue with Google'
-                        : 'Continuer avec Google'}
-                  </span>
+                  <span>{t('landingPreview.googleBtn')}</span>
                 </Button>
               </TabsContent>
 
@@ -694,7 +849,7 @@ export function AuthView({
               className="inline-flex items-center gap-1.5 text-xs text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] transition-colors cursor-pointer"
             >
               <LifeBuoy className="h-3.5 w-3.5" />
-              <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
+              <span>{t('landingPreview.contactLabel')}</span>
             </button>
           </div>
 

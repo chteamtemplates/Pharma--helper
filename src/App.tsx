@@ -41,7 +41,7 @@ const VALID_ROUTES = new Set<AppRoute>([
 function readRouteFromHash(): AppRoute {
   if (typeof window === 'undefined') return 'home';
   const raw = window.location.hash.replace(/^#\/?/, '').trim();
-  const base = raw.split('/')[0] as AppRoute;
+  const base = raw.split(/[/?]/)[0] as AppRoute;
   return VALID_ROUTES.has(base) ? base : 'home';
 }
 
@@ -83,7 +83,7 @@ function PharmaHelperRoot() {
   const [showClassicRevisionSrs, setShowClassicRevisionSrs] = useState(false);
 
   const navigate = useCallback(
-    (nextRoute: AppRoute, opts?: { libraryTab?: 'drive' | 'curriculum' }) => {
+    (nextRoute: AppRoute, opts?: { libraryTab?: 'drive' | 'curriculum'; resourceId?: string }) => {
       if (nextRoute === 'library' && opts?.libraryTab) {
         setLibraryTabRequest({ tab: opts.libraryTab, nonce: Date.now() });
       }
@@ -92,9 +92,12 @@ function PharmaHelperRoot() {
       }
       setActiveRoute(nextRoute);
       if (typeof window !== 'undefined') {
-        const targetHash = `#${nextRoute}`;
+        const targetHash =
+          nextRoute === 'studio' && opts?.resourceId
+            ? `#studio?resourceId=${encodeURIComponent(opts.resourceId)}`
+            : `#${nextRoute}`;
         if (window.location.hash !== targetHash) {
-          window.history.replaceState(null, '', targetHash);
+          window.history.pushState(null, '', targetHash);
         }
       }
     },

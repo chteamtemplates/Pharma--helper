@@ -1403,7 +1403,7 @@ var studyArtifacts = sqliteTable(
     id: text("id").primaryKey(),
     sourceId: text("source_id").notNull().references(() => studySources.id, { onDelete: "cascade" }),
     type: text("type", { enum: ["mindmap", "flashcards", "quiz", "summary"] }).notNull(),
-    language: text("language", { enum: ["fr", "ar", "en"] }).notNull().default("fr"),
+    language: text("language", { enum: ["fr", "ar", "en", "mix"] }).notNull().default("fr"),
     payloadJson: text("payload_json").notNull(),
     createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
   },
@@ -42350,17 +42350,29 @@ function getProviderOrder() {
 }
 var DEFAULT_ITEM_COUNT = 10;
 var MAX_FOCUS_TOPIC_CHARS = 200;
+var MAX_RESOURCE_SUMMARY_CHARS = 12e3;
 var textSourceSchema = z22.object({
   title: z22.string().trim().min(1).max(MAX_TITLE_CHARS),
   moduleName: z22.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
   text: z22.string().trim().min(1)
 });
+var resourceContextSchema = z22.object({
+  id: z22.string().trim().min(1).max(160),
+  title: z22.string().trim().min(1).max(240),
+  moduleName: z22.string().trim().max(160).optional().nullable(),
+  type: z22.string().trim().max(40).optional().nullable(),
+  fileFormat: z22.string().trim().max(20).optional().nullable(),
+  summaryMd: z22.string().max(MAX_RESOURCE_SUMMARY_CHARS).optional().nullable(),
+  isScanned: z22.boolean().optional()
+});
 var generateBodySchema = z22.object({
   type: z22.enum(["mindmap", "flashcards", "quiz", "summary"]),
-  language: z22.enum(["fr", "ar", "en"]).optional().default("fr"),
+  language: z22.enum(["mix", "fr", "ar", "en"]).optional(),
+  explanationLang: z22.enum(["mix", "fr", "ar", "en"]).optional(),
   count: z22.number().int().min(3).max(20).optional(),
   difficulty: z22.enum(["easy", "medium", "hard"]).optional().default("medium"),
   focusTopic: z22.string().trim().max(MAX_FOCUS_TOPIC_CHARS).optional(),
+  resourceContext: resourceContextSchema.optional(),
   regenerate: z22.boolean().optional().default(false)
 });
 var mindmapPayloadSchema = z22.object({
@@ -42949,17 +42961,24 @@ async function extractTextFromPdfBuffer(buffer) {
   }
 }
 function buildGenerationPrompt(type, language, sourceTitle, moduleName, sourceText, options = { difficulty: "medium" }) {
-  const langInstruction = language === "ar" ? 'Language rule: Write all content in clear Modern Standard Arabic. Keep established scientific, medical, pharmacological, and chemical terms in French parentheses or exact technical form only where standard in pharmacy education (e.g., "\u0627\u0644\u062A\u0648\u0627\u0641\u0631 \u0627\u0644\u062D\u064A\u0648\u064A (biodisponibilit\xE9)", "\u03B2-bloquant")\u2014never produce awkward half-translated sentences.' : language === "en" ? "Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source." : "Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.";
+  const langInstruction = language === "mix" ? `Language rule (BILINGUAL MIX MODE \u2014 default for Algerian pharmacy students): Write all explanations, reasoning, transitions, and stories in clear, warm, student-friendly Modern Standard Arabic. Keep ALL scientific, chemical, pharmacological, medical, and biological terms, drug classes, mechanisms, anatomical names, units, chemical formulas, and main headings in exact FRENCH (for example: "La biodisponibilit\xE9", "L'osmolarit\xE9", "Cycle de Krebs", "\u03B2-bloquant", "Effet de premier passage h\xE9patique"). Never translate scientific terminology into awkward Arabic.` : language === "ar" ? "Language rule: Write all explanations and prose in clear Modern Standard Arabic. Keep standard technical symbols, chemical formulas, and drug names accurate." : language === "en" ? "Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source." : "Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.";
   const sanitizedFocus = (options.focusTopic ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_FOCUS_TOPIC_CHARS);
   const focusInstruction = (type === "flashcards" || type === "quiz") && sanitizedFocus ? `Focus priority: Prioritize "${sanitizedFocus}" when selecting concepts and questions, while remaining strictly grounded in the source text. Do not invent facts outside the text.` : null;
   const targetCount = options.count ?? DEFAULT_ITEM_COUNT;
   const difficultyInstruction = options.difficulty === "easy" ? "Difficulty level: EASY \u2014 focus on direct foundational definitions, core concepts, main classifications, and straightforward recall with clearly distinct distractors." : options.difficulty === "hard" ? "Difficulty level: HARD \u2014 emphasize subtle exam traps (pi\xE8ges), nuanced mechanisms, exceptions, exact thresholds/conditions, comparisons between closely related concepts, and highly plausible distractors." : "Difficulty level: MEDIUM \u2014 balance direct factual recall, conceptual understanding, comparisons/exceptions, and realistic exam distractors.";
+  const resourceCtx = options.resourceContext;
+  const linkedResourceBlock = resourceCtx ? [
+    `Linked R\xE9vision Hub resource: "${resourceCtx.title}"${resourceCtx.moduleName ? ` (Module: ${resourceCtx.moduleName})` : ""}${resourceCtx.type ? ` [Type: ${resourceCtx.type}]` : ""}${resourceCtx.fileFormat ? ` [Format: ${resourceCtx.fileFormat}]` : ""}`,
+    resourceCtx.summaryMd?.trim() ? `Linked resource summary_md:
+${resourceCtx.summaryMd.trim().slice(0, MAX_RESOURCE_SUMMARY_CHARS)}` : resourceCtx.isScanned ? "Note: Linked Drive document is marked as scanned with no embedded summary text." : null
+  ].filter(Boolean).join("\n") : null;
   const contextHeader = [
     `Source title: ${sourceTitle}`,
     moduleName ? `Module: ${moduleName}` : null,
+    linkedResourceBlock,
     langInstruction,
     focusInstruction,
-    "Base ALL content strictly on the provided source text. Do not invent facts outside the text.",
+    "Base ALL content strictly on the provided source text (and linked resource summary if present). Do not invent facts outside the provided material.",
     "Return ONLY valid JSON matching the exact schema requested, with no markdown code fences or commentary."
   ].filter(Boolean).join("\n");
   let taskSpec;
@@ -43085,7 +43104,7 @@ function createTableInitializer(conn) {
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
             type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-            language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+            language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en', 'mix')),
             payload_json TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
@@ -43094,14 +43113,14 @@ function createTableInitializer(conn) {
           SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_artifacts'
         `);
         const createSql = tableMeta[0]?.sql ?? "";
-        if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'"))) {
+        if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'") || !createSql.includes("'mix'"))) {
           await conn.runWriteTransaction(async (tx) => {
             await tx.run(sql9`
               CREATE TABLE IF NOT EXISTS study_artifacts_new (
                 id TEXT PRIMARY KEY,
                 source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
                 type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en', 'mix')),
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
               )
@@ -43345,13 +43364,14 @@ function createStudyStudioRouter(conn) {
         const parsedBody = generateBodySchema.safeParse(req.body);
         if (!parsedBody.success) {
           res.status(400).json({
-            error: 'Invalid body. Expected { type: "mindmap"|"flashcards"|"quiz"|"summary", language?: "fr"|"ar"|"en", count?: 3..20, difficulty?: "easy"|"medium"|"hard", focusTopic?: string, regenerate?: boolean }.'
+            error: 'Invalid body. Expected { type: "mindmap"|"flashcards"|"quiz"|"summary", explanationLang?: "mix"|"fr"|"ar"|"en", language?: "mix"|"fr"|"ar"|"en", count?: 3..20, difficulty?: "easy"|"medium"|"hard", focusTopic?: string, resourceContext?: object, regenerate?: boolean }.'
           });
           return;
         }
-        const { type, language, count, difficulty, focusTopic, regenerate } = parsedBody.data;
+        const { type, count, difficulty, focusTopic, resourceContext, regenerate } = parsedBody.data;
+        const language = parsedBody.data.explanationLang ?? parsedBody.data.language ?? "mix";
         const normalizedFocus = focusTopic?.trim() || void 0;
-        const hasCustomSettings = (type === "flashcards" || type === "quiz") && (count !== void 0 && count !== DEFAULT_ITEM_COUNT || difficulty !== "medium" || Boolean(normalizedFocus));
+        const hasCustomSettings = Boolean(resourceContext?.summaryMd?.trim()) || (type === "flashcards" || type === "quiz") && (count !== void 0 && count !== DEFAULT_ITEM_COUNT || difficulty !== "medium" || Boolean(normalizedFocus));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
         const userRows = await withDbRetry(
           () => conn.db.select({
@@ -43415,6 +43435,7 @@ function createStudyStudioRouter(conn) {
                 sourceId,
                 type,
                 language,
+                explanationLang: language,
                 payload: parsedCached,
                 createdAt: cached.createdAt,
                 usage: initialQuota
@@ -43439,7 +43460,7 @@ function createStudyStudioRouter(conn) {
           source.title,
           source.moduleName,
           source.extractedText,
-          { count: targetCount, difficulty, focusTopic: normalizedFocus }
+          { count: targetCount, difficulty, focusTopic: normalizedFocus, resourceContext }
         );
         let validatedPayload = null;
         let succeededProvider = null;
@@ -43713,6 +43734,7 @@ function createStudyStudioRouter(conn) {
           sourceId,
           type,
           language,
+          explanationLang: language,
           payload: savedPayload,
           createdAt: savedCreatedAt,
           usage: updatedQuota
@@ -45571,6 +45593,66 @@ var RevisionHubService = class {
       }
     };
   }
+  async getResourceById(resourceId, includeUnpublished = false) {
+    await ensureRevisionHubSchema(this.conn);
+    const trimmed = resourceId.trim();
+    if (!trimmed) {
+      throw new RevisionHubError("Resource ID is required", 400, "INVALID_RESOURCE_ID");
+    }
+    const conditions = [eq27(revisionResources.id, trimmed)];
+    if (!includeUnpublished) {
+      conditions.push(eq27(revisionResources.isPublished, true));
+    }
+    const row = await this.conn.db.select({
+      id: revisionResources.id,
+      moduleId: revisionResources.moduleId,
+      moduleName: modules.titleFr,
+      moduleNameAr: modules.titleAr,
+      moduleCode: modules.code,
+      moduleSlug: modules.slug,
+      yearLevel: modules.studyYear,
+      type: revisionResources.type,
+      title: revisionResources.title,
+      summaryMd: revisionResources.summaryMd,
+      fileFormat: revisionResources.fileFormat,
+      fileSizeMb: revisionResources.fileSizeMb,
+      isScanned: revisionResources.isScanned,
+      previewUrl: revisionResources.previewUrl,
+      fileUrl: revisionResources.fileUrl,
+      downloadUrl: revisionResources.downloadUrl,
+      correctionUrl: revisionResources.correctionUrl,
+      chapterOrder: revisionResources.chapterOrder,
+      examYear: revisionResources.examYear,
+      sessionType: revisionResources.sessionType,
+      isPublished: revisionResources.isPublished
+    }).from(revisionResources).innerJoin(modules, eq27(revisionResources.moduleId, modules.id)).where(and18(...conditions)).get();
+    if (!row) {
+      throw new RevisionHubError("Resource not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    const moduleName = row.moduleName || row.moduleCode;
+    return {
+      id: row.id,
+      module_id: row.moduleId,
+      module_name: moduleName,
+      module_name_ar: row.moduleNameAr || moduleName,
+      module_slug: row.moduleSlug?.trim() || slugifyModuleName(row.moduleName || row.moduleCode || row.moduleId),
+      year_level: row.yearLevel,
+      type: row.type,
+      title: row.title,
+      summary_md: row.summaryMd ?? null,
+      file_format: row.fileFormat,
+      file_size_mb: row.fileSizeMb ?? null,
+      is_scanned: Boolean(row.isScanned),
+      preview_url: row.previewUrl ?? null,
+      view_url: row.fileUrl,
+      download_url: row.downloadUrl ?? null,
+      correction_url: row.correctionUrl ?? null,
+      chapter_order: row.chapterOrder,
+      exam_year: row.examYear ?? null,
+      session_type: row.sessionType ?? null,
+      is_published: Boolean(row.isPublished)
+    };
+  }
   async searchResources(query, yearLevel, includeUnpublished = false) {
     await ensureRevisionHubSchema(this.conn);
     const trimmed = query.trim();
@@ -46050,6 +46132,22 @@ function createRevisionHubRouter(conn) {
         res.json(detail);
       } catch (err) {
         handleError(res, err, "module-detail");
+      }
+    })
+  );
+  router.get(
+    "/revision/resources/:id",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        const includeUnpublished = req.currentUser.role === "admin";
+        const resource = await service.getResourceById(
+          String(req.params.id),
+          includeUnpublished
+        );
+        res.json(resource);
+      } catch (err) {
+        handleError(res, err, "resource-detail");
       }
     })
   );

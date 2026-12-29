@@ -180,16 +180,28 @@ function getProviderOrder(): AiProviderName[] {
 }
 
 type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
-type ArtifactLanguage = 'fr' | 'ar' | 'en';
+type ArtifactLanguage = 'mix' | 'fr' | 'ar' | 'en';
 type DifficultyLevel = 'easy' | 'medium' | 'hard';
 
 const DEFAULT_ITEM_COUNT = 10;
 const MAX_FOCUS_TOPIC_CHARS = 200;
+const MAX_RESOURCE_SUMMARY_CHARS = 12_000;
+
+interface LinkedResourcePromptContext {
+  id: string;
+  title: string;
+  moduleName?: string | null;
+  type?: string | null;
+  fileFormat?: string | null;
+  summaryMd?: string | null;
+  isScanned?: boolean;
+}
 
 interface GenerationOptions {
   count?: number;
   difficulty: DifficultyLevel;
   focusTopic?: string;
+  resourceContext?: LinkedResourcePromptContext;
 }
 
 const textSourceSchema = z.object({
@@ -198,12 +210,24 @@ const textSourceSchema = z.object({
   text: z.string().trim().min(1),
 });
 
+const resourceContextSchema = z.object({
+  id: z.string().trim().min(1).max(160),
+  title: z.string().trim().min(1).max(240),
+  moduleName: z.string().trim().max(160).optional().nullable(),
+  type: z.string().trim().max(40).optional().nullable(),
+  fileFormat: z.string().trim().max(20).optional().nullable(),
+  summaryMd: z.string().max(MAX_RESOURCE_SUMMARY_CHARS).optional().nullable(),
+  isScanned: z.boolean().optional(),
+});
+
 const generateBodySchema = z.object({
   type: z.enum(['mindmap', 'flashcards', 'quiz', 'summary']),
-  language: z.enum(['fr', 'ar', 'en']).optional().default('fr'),
+  language: z.enum(['mix', 'fr', 'ar', 'en']).optional(),
+  explanationLang: z.enum(['mix', 'fr', 'ar', 'en']).optional(),
   count: z.number().int().min(3).max(20).optional(),
   difficulty: z.enum(['easy', 'medium', 'hard']).optional().default('medium'),
   focusTopic: z.string().trim().max(MAX_FOCUS_TOPIC_CHARS).optional(),
+  resourceContext: resourceContextSchema.optional(),
   regenerate: z.boolean().optional().default(false),
 });
 
@@ -928,11 +952,13 @@ function buildGenerationPrompt(
   options: GenerationOptions = { difficulty: 'medium' }
 ): string {
   const langInstruction =
-    language === 'ar'
-      ? 'Language rule: Write all content in clear Modern Standard Arabic. Keep established scientific, medical, pharmacological, and chemical terms in French parentheses or exact technical form only where standard in pharmacy education (e.g., "التوافر الحيوي (biodisponibilité)", "β-bloquant")—never produce awkward half-translated sentences.'
-      : language === 'en'
-        ? 'Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source.'
-        : 'Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.';
+    language === 'mix'
+      ? 'Language rule (BILINGUAL MIX MODE — default for Algerian pharmacy students): Write all explanations, reasoning, transitions, and stories in clear, warm, student-friendly Modern Standard Arabic. Keep ALL scientific, chemical, pharmacological, medical, and biological terms, drug classes, mechanisms, anatomical names, units, chemical formulas, and main headings in exact FRENCH (for example: "La biodisponibilité", "L\'osmolarité", "Cycle de Krebs", "β-bloquant", "Effet de premier passage hépatique"). Never translate scientific terminology into awkward Arabic.'
+      : language === 'ar'
+        ? 'Language rule: Write all explanations and prose in clear Modern Standard Arabic. Keep standard technical symbols, chemical formulas, and drug names accurate.'
+        : language === 'en'
+          ? 'Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source.'
+          : 'Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.';
 
   const sanitizedFocus = (options.focusTopic ?? '')
     // eslint-disable-next-line no-control-regex
@@ -954,12 +980,27 @@ function buildGenerationPrompt(
         ? 'Difficulty level: HARD — emphasize subtle exam traps (pièges), nuanced mechanisms, exceptions, exact thresholds/conditions, comparisons between closely related concepts, and highly plausible distractors.'
         : 'Difficulty level: MEDIUM — balance direct factual recall, conceptual understanding, comparisons/exceptions, and realistic exam distractors.';
 
+  const resourceCtx = options.resourceContext;
+  const linkedResourceBlock = resourceCtx
+    ? [
+        `Linked Révision Hub resource: "${resourceCtx.title}"${resourceCtx.moduleName ? ` (Module: ${resourceCtx.moduleName})` : ''}${resourceCtx.type ? ` [Type: ${resourceCtx.type}]` : ''}${resourceCtx.fileFormat ? ` [Format: ${resourceCtx.fileFormat}]` : ''}`,
+        resourceCtx.summaryMd?.trim()
+          ? `Linked resource summary_md:\n${resourceCtx.summaryMd.trim().slice(0, MAX_RESOURCE_SUMMARY_CHARS)}`
+          : resourceCtx.isScanned
+            ? 'Note: Linked Drive document is marked as scanned with no embedded summary text.'
+            : null,
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : null;
+
   const contextHeader = [
     `Source title: ${sourceTitle}`,
     moduleName ? `Module: ${moduleName}` : null,
+    linkedResourceBlock,
     langInstruction,
     focusInstruction,
-    'Base ALL content strictly on the provided source text. Do not invent facts outside the text.',
+    'Base ALL content strictly on the provided source text (and linked resource summary if present). Do not invent facts outside the provided material.',
     'Return ONLY valid JSON matching the exact schema requested, with no markdown code fences or commentary.',
   ]
     .filter(Boolean)
@@ -1089,7 +1130,7 @@ function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
             type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-            language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+            language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en', 'mix')),
             payload_json TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
@@ -1099,14 +1140,19 @@ function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
           SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_artifacts'
         `);
         const createSql = tableMeta[0]?.sql ?? '';
-        if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'"))) {
+        if (
+          createSql &&
+          (!createSql.includes("'summary'") ||
+            !createSql.includes("'en'") ||
+            !createSql.includes("'mix'"))
+        ) {
           await conn.runWriteTransaction(async (tx) => {
             await tx.run(sql`
               CREATE TABLE IF NOT EXISTS study_artifacts_new (
                 id TEXT PRIMARY KEY,
                 source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
                 type TEXT NOT NULL CHECK (type IN ('mindmap', 'flashcards', 'quiz', 'summary')),
-                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en')),
+                language TEXT NOT NULL DEFAULT 'fr' CHECK (language IN ('fr', 'ar', 'en', 'mix')),
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
               )
@@ -1401,18 +1447,21 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
         const parsedBody = generateBodySchema.safeParse(req.body);
         if (!parsedBody.success) {
           res.status(400).json({
-            error: 'Invalid body. Expected { type: "mindmap"|"flashcards"|"quiz"|"summary", language?: "fr"|"ar"|"en", count?: 3..20, difficulty?: "easy"|"medium"|"hard", focusTopic?: string, regenerate?: boolean }.',
+            error: 'Invalid body. Expected { type: "mindmap"|"flashcards"|"quiz"|"summary", explanationLang?: "mix"|"fr"|"ar"|"en", language?: "mix"|"fr"|"ar"|"en", count?: 3..20, difficulty?: "easy"|"medium"|"hard", focusTopic?: string, resourceContext?: object, regenerate?: boolean }.',
           });
           return;
         }
 
-        const { type, language, count, difficulty, focusTopic, regenerate } = parsedBody.data;
+        const { type, count, difficulty, focusTopic, resourceContext, regenerate } = parsedBody.data;
+        const language: ArtifactLanguage =
+          parsedBody.data.explanationLang ?? parsedBody.data.language ?? 'mix';
         const normalizedFocus = focusTopic?.trim() || undefined;
         const hasCustomSettings =
-          (type === 'flashcards' || type === 'quiz') &&
-          ((count !== undefined && count !== DEFAULT_ITEM_COUNT) ||
-            difficulty !== 'medium' ||
-            Boolean(normalizedFocus));
+          Boolean(resourceContext?.summaryMd?.trim()) ||
+          ((type === 'flashcards' || type === 'quiz') &&
+            ((count !== undefined && count !== DEFAULT_ITEM_COUNT) ||
+              difficulty !== 'medium' ||
+              Boolean(normalizedFocus)));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
 
         const userRows = await withDbRetry(() =>
@@ -1496,6 +1545,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
                 sourceId,
                 type,
                 language,
+                explanationLang: language,
                 payload: parsedCached,
                 createdAt: cached.createdAt,
                 usage: initialQuota,
@@ -1523,7 +1573,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           source.title,
           source.moduleName,
           source.extractedText,
-          { count: targetCount, difficulty, focusTopic: normalizedFocus }
+          { count: targetCount, difficulty, focusTopic: normalizedFocus, resourceContext }
         );
 
         let validatedPayload: unknown = null;
@@ -1874,6 +1924,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           sourceId,
           type,
           language,
+          explanationLang: language,
           payload: savedPayload,
           createdAt: savedCreatedAt,
           usage: updatedQuota,

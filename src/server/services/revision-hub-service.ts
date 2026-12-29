@@ -694,6 +694,77 @@ export class RevisionHubService {
     };
   }
 
+  async getResourceById(resourceId: string, includeUnpublished = false) {
+    await ensureRevisionHubSchema(this.conn);
+    const trimmed = resourceId.trim();
+    if (!trimmed) {
+      throw new RevisionHubError('Resource ID is required', 400, 'INVALID_RESOURCE_ID');
+    }
+
+    const conditions = [eq(revisionResources.id, trimmed)];
+    if (!includeUnpublished) {
+      conditions.push(eq(revisionResources.isPublished, true));
+    }
+
+    const row = await this.conn.db
+      .select({
+        id: revisionResources.id,
+        moduleId: revisionResources.moduleId,
+        moduleName: modules.titleFr,
+        moduleNameAr: modules.titleAr,
+        moduleCode: modules.code,
+        moduleSlug: modules.slug,
+        yearLevel: modules.studyYear,
+        type: revisionResources.type,
+        title: revisionResources.title,
+        summaryMd: revisionResources.summaryMd,
+        fileFormat: revisionResources.fileFormat,
+        fileSizeMb: revisionResources.fileSizeMb,
+        isScanned: revisionResources.isScanned,
+        previewUrl: revisionResources.previewUrl,
+        fileUrl: revisionResources.fileUrl,
+        downloadUrl: revisionResources.downloadUrl,
+        correctionUrl: revisionResources.correctionUrl,
+        chapterOrder: revisionResources.chapterOrder,
+        examYear: revisionResources.examYear,
+        sessionType: revisionResources.sessionType,
+        isPublished: revisionResources.isPublished,
+      })
+      .from(revisionResources)
+      .innerJoin(modules, eq(revisionResources.moduleId, modules.id))
+      .where(and(...conditions))
+      .get();
+
+    if (!row) {
+      throw new RevisionHubError('Resource not found', 404, 'RESOURCE_NOT_FOUND');
+    }
+
+    const moduleName = row.moduleName || row.moduleCode;
+    return {
+      id: row.id,
+      module_id: row.moduleId,
+      module_name: moduleName,
+      module_name_ar: row.moduleNameAr || moduleName,
+      module_slug:
+        row.moduleSlug?.trim() || slugifyModuleName(row.moduleName || row.moduleCode || row.moduleId),
+      year_level: row.yearLevel,
+      type: row.type,
+      title: row.title,
+      summary_md: row.summaryMd ?? null,
+      file_format: row.fileFormat,
+      file_size_mb: row.fileSizeMb ?? null,
+      is_scanned: Boolean(row.isScanned),
+      preview_url: row.previewUrl ?? null,
+      view_url: row.fileUrl,
+      download_url: row.downloadUrl ?? null,
+      correction_url: row.correctionUrl ?? null,
+      chapter_order: row.chapterOrder,
+      exam_year: row.examYear ?? null,
+      session_type: row.sessionType ?? null,
+      is_published: Boolean(row.isPublished),
+    };
+  }
+
   async searchResources(query: string, yearLevel?: number, includeUnpublished = false) {
     await ensureRevisionHubSchema(this.conn);
     const trimmed = query.trim();

@@ -182,7 +182,7 @@ export function formatHoursLabel(
 
 export function formatAccuracyBadge(accuracyPct: number | null, locale: Locale): string {
   if (accuracyPct === null) {
-    if (locale === 'ar') return 'لم يُحاول بعد';
+    if (locale === 'ar') return 'لا توجد محاولات بعد';
     if (locale === 'en') return 'Not attempted yet';
     return 'Pas encore tenté';
   }

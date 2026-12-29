@@ -239,8 +239,25 @@ test('i18nFormat handles Pharmacy module names and pluralized counts', () => {
   assert.equal(formatShortErrorCount(1, 'en'), '1 error');
   assert.equal(formatViewedProgress(0, 29, 'en'), '0 / 29 viewed');
   assert.equal(formatAccuracyBadge(null, 'en'), 'Not attempted yet');
+  assert.equal(formatAccuracyBadge(null, 'ar'), 'لا توجد محاولات بعد');
   assert.equal(formatAccuracyBadge(82, 'ar'), '82% نجاح');
   assert.equal(formatHoursLabel('cours', 30, 'en'), '30h lectures');
   assert.equal(formatModuleQcmButton(12, 'en'), 'Lecture MCQs (12)');
   assert.equal(formatLinkedExamQcmButton(20, 'en'), 'Exam mode (20)');
+});
+
+test('studioPhase4 and landingPreview namespaces exist across fr, en, and ar', () => {
+  const fr = loadCatalog('fr');
+  const en = loadCatalog('en');
+  const ar = loadCatalog('ar');
+
+  const phase4Keys = Object.keys(fr).filter(
+    (k) => k.startsWith('studioPhase4.') || k.startsWith('landingPreview.')
+  );
+  assert.ok(phase4Keys.length >= 25, 'Expected studioPhase4 and landingPreview keys');
+
+  for (const key of phase4Keys) {
+    assert.ok(en[key]?.trim().length > 0, `Missing en.${key}`);
+    assert.ok(ar[key]?.trim().length > 0, `Missing ar.${key}`);
+  }
 });

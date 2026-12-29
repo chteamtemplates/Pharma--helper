@@ -1577,7 +1577,7 @@ export const studyArtifacts = sqliteTable(
       .notNull()
       .references(() => studySources.id, { onDelete: 'cascade' }),
     type: text('type', { enum: ['mindmap', 'flashcards', 'quiz', 'summary'] }).notNull(),
-    language: text('language', { enum: ['fr', 'ar', 'en'] }).notNull().default('fr'),
+    language: text('language', { enum: ['fr', 'ar', 'en', 'mix'] }).notNull().default('fr'),
     payloadJson: text('payload_json').notNull(),
     createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
   },

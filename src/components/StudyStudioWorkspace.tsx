@@ -10,9 +10,12 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Compass,
+  ExternalLink,
+  Eye,
   FileText,
   Layers,
   Lightbulb,
+  Link2,
   Loader2,
   Maximize2,
   Network,
@@ -23,15 +26,70 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
   XCircle,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { useI18n, type Locale } from '../i18n/I18nContext';
+import {
+  formatResourceFormatLabel,
+  formatSizeMb,
+  localizeModuleName,
+  localizeResourceType,
+} from '../lib/i18nFormat';
+import { Dialog, DialogContent } from './ui/dialog';
 
 type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
-type ArtifactLanguage = 'fr' | 'ar' | 'en';
+type ArtifactLanguage = 'mix' | 'fr' | 'ar' | 'en';
 type DifficultyLevel = 'easy' | 'medium' | 'hard';
+
+interface LinkedRevisionResource {
+  id: string;
+  module_id: string;
+  module_name: string;
+  module_name_ar: string;
+  module_slug: string;
+  year_level: number;
+  type: 'cours' | 'td' | 'tp' | 'exam' | 'qcm_bank';
+  title: string;
+  summary_md: string | null;
+  file_format: string;
+  file_size_mb: number | null;
+  is_scanned: boolean;
+  preview_url: string | null;
+  view_url: string;
+  download_url: string | null;
+}
+
+interface SourcePrefill {
+  title: string;
+  moduleName: string;
+  text: string;
+  nonce: number;
+}
+
+function readStudioResourceIdFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const hash = window.location.hash || '';
+  const qIdx = hash.indexOf('?');
+  if (hash.startsWith('#studio') && qIdx !== -1) {
+    const hashParams = new URLSearchParams(hash.slice(qIdx + 1));
+    const id = hashParams.get('resourceId')?.trim();
+    if (id) return id;
+  }
+  const searchParams = new URLSearchParams(window.location.search);
+  const fallback = searchParams.get('resourceId')?.trim();
+  return fallback || null;
+}
+
+function clearStudioResourceIdFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete('resourceId');
+  const nextHash = url.hash.startsWith('#studio?') ? '#studio' : url.hash;
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${nextHash}`);
+}
 
 interface StudyArtifactMeta {
   id: string;
@@ -1064,7 +1122,7 @@ const FlashcardsViewer = React.memo(function FlashcardsViewer({
         type="button"
         onClick={() => setFlipped((prev) => !prev)}
         aria-pressed={flipped}
-        dir={language === 'ar' ? 'rtl' : 'ltr'}
+        dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}
         className={`w-full min-h-[240px] rounded-[var(--ph-radius-card)] border p-6 sm:p-8 flex flex-col items-center justify-center text-center gap-4 transition-colors duration-200 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ph-primary)] ${
           flipped
             ? 'border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]'
@@ -1198,7 +1256,7 @@ const QuizRunner = React.memo(function QuizRunner({
         </button>
       </div>
 
-      <div className="space-y-4" dir={language === 'ar' ? 'rtl' : 'ltr'}>
+      <div className="space-y-4" dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}>
         {questions.map((q, qIdx) => {
           const selected = answers[qIdx];
           const isAnswered = selected !== undefined;
@@ -1307,7 +1365,7 @@ const SummaryViewer = React.memo(function SummaryViewer({
 }) {
   return (
     <article
-      dir={language === 'ar' ? 'rtl' : 'ltr'}
+      dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}
       className="space-y-4"
     >
       {/* Hook Title + Story Intro */}
@@ -1385,9 +1443,13 @@ const SummaryViewer = React.memo(function SummaryViewer({
 
 const SourceUploadForm = React.memo(function SourceUploadForm({
   copy,
+  prefill,
+  prefillNotice,
   onSourceSaved,
 }: {
   copy: StudioCopy;
+  prefill: SourcePrefill | null;
+  prefillNotice?: string;
   onSourceSaved: (sourceId: string) => Promise<void>;
 }) {
   const [inputMode, setInputMode] = useState<'pdf' | 'text'>('pdf');
@@ -1400,6 +1462,16 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setInputMode('text');
+    setTitleInput(prefill.title.slice(0, 200));
+    setModuleInput(prefill.moduleName.slice(0, 120));
+    setTextInput(prefill.text.slice(0, MAX_TEXT_CHARS));
+    setUploadError(null);
+    setUploadNotice(prefillNotice ?? null);
+  }, [prefill, prefillNotice]);
 
   const validateAndPickPdf = (file: File | null | undefined) => {
     if (!file) return;
@@ -1646,8 +1718,18 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
 });
 
 export function StudyStudioWorkspace() {
-  const { locale, dir } = useI18n();
+  const { locale, dir, t } = useI18n();
   const copy = COPY[locale] ?? COPY.fr;
+
+  // Linked Revision Hub resource state
+  const [linkedResourceId, setLinkedResourceId] = useState<string | null>(() =>
+    readStudioResourceIdFromUrl()
+  );
+  const [linkedResource, setLinkedResource] = useState<LinkedRevisionResource | null>(null);
+  const [loadingLinkedResource, setLoadingLinkedResource] = useState(false);
+  const [linkedResourceError, setLinkedResourceError] = useState<string | null>(null);
+  const [linkedPreviewOpen, setLinkedPreviewOpen] = useState(false);
+  const [sourcePrefill, setSourcePrefill] = useState<SourcePrefill | null>(null);
 
   // Sources state
   const [sources, setSources] = useState<StudySourceSummary[]>([]);
@@ -1655,11 +1737,9 @@ export function StudyStudioWorkspace() {
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
 
-  // Generation state
+  // Generation state (highlighted default: 'mix')
   const [activeTab, setActiveTab] = useState<ArtifactType>('mindmap');
-  const [genLanguage, setGenLanguage] = useState<ArtifactLanguage>(
-    locale === 'ar' ? 'ar' : locale === 'en' ? 'en' : 'fr'
-  );
+  const [genLanguage, setGenLanguage] = useState<ArtifactLanguage>('mix');
   const [genCount, setGenCount] = useState<number>(10);
   const [genDifficulty, setGenDifficulty] = useState<DifficultyLevel>('medium');
   const [genFocusTopic, setGenFocusTopic] = useState<string>('');
@@ -1750,12 +1830,90 @@ export function StudyStudioWorkspace() {
       ) {
         setActiveTab(saved.activeTab);
       }
-      if (saved.language === 'fr' || saved.language === 'ar' || saved.language === 'en') {
+      if (
+        saved.language === 'mix' ||
+        saved.language === 'fr' ||
+        saved.language === 'ar' ||
+        saved.language === 'en'
+      ) {
         setGenLanguage(saved.language);
       }
     }
     prefsHydratedRef.current = true;
   }, []);
+
+  useEffect(() => {
+    const onUrlChange = () => {
+      const nextId = readStudioResourceIdFromUrl();
+      setLinkedResourceId(nextId);
+    };
+    window.addEventListener('hashchange', onUrlChange);
+    window.addEventListener('popstate', onUrlChange);
+    return () => {
+      window.removeEventListener('hashchange', onUrlChange);
+      window.removeEventListener('popstate', onUrlChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!linkedResourceId) {
+      setLinkedResource(null);
+      setLinkedResourceError(null);
+      setLoadingLinkedResource(false);
+      return;
+    }
+    let active = true;
+    setLoadingLinkedResource(true);
+    setLinkedResourceError(null);
+    fetch(`/api/revision/resources/${encodeURIComponent(linkedResourceId)}`, {
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(t('studioPhase4.linkedSourceError'));
+        }
+        return (await res.json()) as LinkedRevisionResource;
+      })
+      .then((data) => {
+        if (!active) return;
+        setLinkedResource(data);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLinkedResource(null);
+        setLinkedResourceError(
+          err instanceof Error ? err.message : t('studioPhase4.linkedSourceError')
+        );
+      })
+      .finally(() => {
+        if (active) setLoadingLinkedResource(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [linkedResourceId, t]);
+
+  const handleUnlinkResource = useCallback(() => {
+    setLinkedResourceId(null);
+    setLinkedResource(null);
+    setLinkedResourceError(null);
+    setLinkedPreviewOpen(false);
+    clearStudioResourceIdFromUrl();
+  }, []);
+
+  const handleUseLinkedSummary = useCallback(() => {
+    if (!linkedResource || !linkedResource.summary_md?.trim()) return;
+    setSourcePrefill({
+      title: linkedResource.title,
+      moduleName: localizeModuleName(
+        linkedResource.module_name,
+        linkedResource.module_name_ar,
+        locale
+      ),
+      text: linkedResource.summary_md.trim(),
+      nonce: Date.now(),
+    });
+  }, [linkedResource, locale]);
 
   useEffect(() => {
     if (!prefsHydratedRef.current) return;
@@ -1885,7 +2043,22 @@ export function StudyStudioWorkspace() {
       return;
     }
 
-    const bodyPayload: Record<string, unknown> = { type, language };
+    const bodyPayload: Record<string, unknown> = {
+      type,
+      language,
+      explanationLang: language,
+    };
+    if (linkedResource) {
+      bodyPayload.resourceContext = {
+        id: linkedResource.id,
+        title: linkedResource.title,
+        moduleName: linkedResource.module_name,
+        type: linkedResource.type,
+        fileFormat: linkedResource.file_format,
+        summaryMd: linkedResource.summary_md?.slice(0, 12_000) ?? null,
+        isScanned: linkedResource.is_scanned,
+      };
+    }
     if (type === 'flashcards' || type === 'quiz') {
       bodyPayload.count = genCount;
       bodyPayload.difficulty = genDifficulty;
@@ -1983,11 +2156,145 @@ export function StudyStudioWorkspace() {
         </div>
       </section>
 
+      {/* Linked Revision Hub Resource Banner */}
+      {linkedResourceId ? (
+        <div className="ph-card p-4 sm:p-5 border-[var(--ph-primary-border)] bg-[var(--ph-surface)] space-y-3">
+          {loadingLinkedResource ? (
+            <div className="flex items-center gap-2 text-sm text-[var(--ph-text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>{t('studioPhase4.linkedSourceLoading')}</span>
+            </div>
+          ) : linkedResourceError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-[var(--ph-danger)]">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{linkedResourceError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleUnlinkResource}
+                className="inline-flex items-center gap-1 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-2.5 py-1 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>{t('studioPhase4.linkedUnlinkBtn')}</span>
+              </button>
+            </div>
+          ) : linkedResource ? (
+            <>
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                    <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2 py-0.5 text-[var(--ph-primary-text)]">
+                      <Link2 className="h-3 w-3" />
+                      <span>{t('studioPhase4.linkedSourceBadge')}</span>
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
+                      {localizeResourceType(linkedResource.type, locale)}
+                    </span>
+                    <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)] uppercase">
+                      {formatResourceFormatLabel(linkedResource.file_format, locale)}
+                    </span>
+                    {linkedResource.file_size_mb !== null ? (
+                      <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
+                        {formatSizeMb(linkedResource.file_size_mb, locale)}
+                      </span>
+                    ) : null}
+                    {linkedResource.is_scanned ? (
+                      <span className="rounded px-1.5 py-0.5 border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                        {t('studioPhase4.linkedScanBadge')}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-sm font-semibold text-[var(--ph-text)]">
+                    <span>
+                      {localizeModuleName(
+                        linkedResource.module_name,
+                        linkedResource.module_name_ar,
+                        locale
+                      )}
+                    </span>
+                    <span className="mx-1.5 text-[var(--ph-text-subtle)]">—</span>
+                    <span dir="auto">{linkedResource.title}</span>
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {linkedResource.preview_url ? (
+                    <button
+                      type="button"
+                      onClick={() => setLinkedPreviewOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 cursor-pointer"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>{t('studioPhase4.linkedPreviewBtn')}</span>
+                    </button>
+                  ) : null}
+                  <a
+                    href={linkedResource.view_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-2.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface)] transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>{t('studioPhase4.linkedOpenDriveBtn')}</span>
+                  </a>
+                  {linkedResource.summary_md?.trim() ? (
+                    <button
+                      type="button"
+                      onClick={handleUseLinkedSummary}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-2.5 text-xs font-medium text-white hover:opacity-95 cursor-pointer"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>{t('studioPhase4.linkedUseAsSourceBtn')}</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={handleUnlinkResource}
+                    className="inline-flex h-8 items-center gap-1 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-2.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
+                    aria-label={t('studioPhase4.linkedUnlinkBtn')}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>{t('studioPhase4.linkedUnlinkBtn')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {linkedResource.is_scanned || !linkedResource.summary_md?.trim() ? (
+                <div className="flex items-start gap-2 rounded-[var(--ph-radius-control)] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <p className="leading-relaxed">
+                    {t('studioPhase4.linkedScannedOrEmptyHint')}{' '}
+                    <a
+                      href={linkedResource.view_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-semibold"
+                    >
+                      {t('studioPhase4.linkedOpenDriveBtn')}
+                    </a>
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--ph-text-muted)]">
+                  {t('studioPhase4.linkedUsingContextHint')}
+                </p>
+              )}
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left column: Upload + Saved Sources */}
         <aside className="lg:col-span-4 space-y-5">
           {/* Upload Panel */}
-          <SourceUploadForm copy={copy} onSourceSaved={handleSourceSaved} />
+          <SourceUploadForm
+            copy={copy}
+            prefill={sourcePrefill}
+            prefillNotice={t('studioPhase4.prefillAppliedNotice')}
+            onSourceSaved={handleSourceSaved}
+          />
 
           {/* Saved Sources List */}
           <div className="ph-card p-5 space-y-3">
@@ -2114,49 +2421,65 @@ export function StudyStudioWorkspace() {
                   </p>
                 </div>
 
-                {/* Quota Badge + FR / AR / EN Toggle */}
-                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                  {quota ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border px-2.5 py-1 text-[11px] font-semibold tabular-nums ${
-                        isUnlimitedPlan
-                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                          : quota.dailyAiLimit !== null && quota.dailyAiUsed >= quota.dailyAiLimit
-                            ? 'border-[var(--ph-danger)]/40 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]'
-                            : 'border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text-muted)]'
-                      }`}
-                    >
-                      <Sparkles className="h-3 w-3 shrink-0" />
-                      <span>
-                        {isUnlimitedPlan
-                          ? copy.quotaProLabel
-                          : copy.quotaFreeLabel(quota.dailyAiUsed, quota.dailyAiLimit ?? 3)}
-                      </span>
-                    </span>
-                  ) : null}
-                  <span className="text-xs text-[var(--ph-text-muted)]">{copy.langToggleLabel}</span>
-                  <div
-                    translate="no"
-                    className="notranslate inline-flex rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] p-0.5"
-                  >
-                    {(['fr', 'ar', 'en'] as const).map((lang) => (
-                      <button
-                        key={lang}
-                        type="button"
-                        onClick={() => {
-                          setGenLanguage(lang);
-                          setGenerateError(null);
-                        }}
-                        className={`min-w-[36px] rounded-[var(--ph-radius-badge)] px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                          genLanguage === lang
-                            ? 'bg-[var(--ph-primary)] text-white'
-                            : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                {/* Quota Badge + Mix / FR / AR / EN Toggle */}
+                <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {quota ? (
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border px-2.5 py-1 text-[11px] font-semibold tabular-nums ${
+                          isUnlimitedPlan
+                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                            : quota.dailyAiLimit !== null && quota.dailyAiUsed >= quota.dailyAiLimit
+                              ? 'border-[var(--ph-danger)]/40 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]'
+                              : 'border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text-muted)]'
                         }`}
                       >
-                        {lang.toUpperCase()}
-                      </button>
-                    ))}
+                        <Sparkles className="h-3 w-3 shrink-0" />
+                        <span>
+                          {isUnlimitedPlan
+                            ? copy.quotaProLabel
+                            : copy.quotaFreeLabel(quota.dailyAiUsed, quota.dailyAiLimit ?? 3)}
+                        </span>
+                      </span>
+                    ) : null}
+                    <span className="text-xs text-[var(--ph-text-muted)]">{copy.langToggleLabel}</span>
+                    <div
+                      translate="no"
+                      dir="ltr"
+                      className="notranslate inline-flex rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] p-0.5"
+                    >
+                      {(['mix', 'fr', 'ar', 'en'] as const).map((lang) => (
+                        <button
+                          key={lang}
+                          type="button"
+                          onClick={() => {
+                            setGenLanguage(lang);
+                            setGenerateError(null);
+                          }}
+                          className={`min-w-[40px] rounded-[var(--ph-radius-badge)] px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                            genLanguage === lang
+                              ? lang === 'mix'
+                                ? 'bg-[var(--ph-primary)] text-white ring-1 ring-[var(--ph-primary)]/40'
+                                : 'bg-[var(--ph-primary)] text-white'
+                              : lang === 'mix'
+                                ? 'text-[var(--ph-primary-text)] bg-[var(--ph-primary-soft)]/60 hover:bg-[var(--ph-primary-soft)]'
+                                : 'text-[var(--ph-text-muted)] hover:text-[var(--ph-text)]'
+                          }`}
+                        >
+                          {lang === 'mix' ? t('studioPhase4.modeMixLabel') : lang.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+                  <p className="text-[11px] text-[var(--ph-text-subtle)]">
+                    {genLanguage === 'mix'
+                      ? t('studioPhase4.modeMixHint')
+                      : genLanguage === 'fr'
+                        ? t('studioPhase4.modeFrHint')
+                        : genLanguage === 'ar'
+                          ? t('studioPhase4.modeArHint')
+                          : t('studioPhase4.modeEnHint')}
+                  </p>
                 </div>
               </div>
 
@@ -2412,6 +2735,46 @@ export function StudyStudioWorkspace() {
           )}
         </section>
       </div>
+
+      {/* Linked Resource Preview Modal */}
+      <Dialog open={linkedPreviewOpen} onOpenChange={setLinkedPreviewOpen}>
+        <DialogContent
+          title={linkedResource?.title ?? t('studioPhase4.linkedPreviewFallbackTitle')}
+          className="max-w-5xl"
+        >
+          {linkedResource ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--ph-border)]">
+                <a
+                  href={linkedResource.view_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-95"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>{t('studioPhase4.linkedOpenDriveBtn')}</span>
+                </a>
+                <span className="text-[11px] text-[var(--ph-text-subtle)]">
+                  {t('studioPhase4.linkedPreviewMobileHint')}
+                </span>
+              </div>
+              {linkedResource.preview_url ? (
+                <iframe
+                  title={linkedResource.title}
+                  src={linkedResource.preview_url}
+                  className="w-full h-[68vh] rounded-lg border border-[var(--ph-border)] bg-white"
+                  sandbox="allow-scripts allow-same-origin allow-popups"
+                  allow="autoplay"
+                />
+              ) : (
+                <div className="rounded-lg border border-[var(--ph-border)] p-8 text-center text-sm text-[var(--ph-text-muted)]">
+                  {t('studioPhase4.linkedPreviewUnavailable')}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

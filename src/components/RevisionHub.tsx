@@ -108,7 +108,7 @@ interface SearchResourceHit {
 interface RevisionHubProps {
   user: ApiUser;
   defaultYear: number;
-  onNavigate: (route: AppRoute) => void;
+  onNavigate: (route: AppRoute, opts?: { resourceId?: string }) => void;
   onOpenPracticeTarget: (target: {
     studyYear: number;
     moduleId: string;
@@ -500,12 +500,7 @@ export function RevisionHub({
   }
 
   function handleOpenInStudio(resourceId: string) {
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('resourceId', resourceId);
-      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
-    }
-    onNavigate('studio');
+    onNavigate('studio', { resourceId });
   }
 
   function openResourceModal(resource: RevisionResourceItem) {
