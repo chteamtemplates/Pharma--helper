@@ -24,32 +24,109 @@ import { validateIanaTimeZone } from './analytics-math';
 export type UserRole = 'student' | 'moderator' | 'admin';
 export type UserPlan = 'free' | 'pro';
 
-export const FREE_DAILY_AI_LIMIT = 3;
+export const FREE_DAILY_AI_LIMIT = 10;
 export const FREE_MAX_SOURCES = 3;
 export const FREE_MAX_ITEMS = 10;
+export const QUOTA_TIMEZONE = 'Africa/Algiers';
 
-export function getTodayUtcDate(): string {
-  return new Date().toISOString().slice(0, 10);
+export function getTodayUtcDate(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 10);
 }
 
-export function computeUserQuota(row: {
-  role: string;
-  plan?: string | null;
-  dailyAiCount?: number | null;
-  dailyAiDate?: string | null;
-}): {
+/**
+ * Returns the calendar date (YYYY-MM-DD) in Africa/Algiers timezone (UTC+1, no DST).
+ */
+export function getAlgiersDateString(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: QUOTA_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Returns the UTC ISO timestamp for the next 00:00:00 boundary in Africa/Algiers (UTC+1).
+ */
+export function getNextAlgiersMidnightIso(now: Date = new Date()): string {
+  const algiersDate = getAlgiersDateString(now);
+  const [yStr, mStr, dStr] = algiersDate.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  // 00:00 Africa/Algiers (UTC+1) on (day + 1) equals 23:00 UTC on `day`
+  const nextMidnightUtcMs = Date.UTC(year, month - 1, day, 23, 0, 0, 0);
+  if (nextMidnightUtcMs <= now.getTime()) {
+    return new Date(Date.UTC(year, month - 1, day + 1, 23, 0, 0, 0)).toISOString();
+  }
+  return new Date(nextMidnightUtcMs).toISOString();
+}
+
+export interface ComputedQuotaStatus {
+  tier: UserPlan;
   plan: UserPlan;
-  dailyAiUsed: number;
+  rawPlanTier: UserPlan;
+  isPro: boolean;
+  isAdmin: boolean;
+  proExpiresAt: string | null;
+  proActivatedAt: string | null;
+  dailyLimit: number | null;
   dailyAiLimit: number | null;
+  usedToday: number;
+  dailyAiUsed: number;
   remainingToday: number | null;
-} {
-  const plan: UserPlan = row.plan === 'pro' ? 'pro' : 'free';
-  const isUnlimited = plan === 'pro' || row.role === 'admin';
-  const today = getTodayUtcDate();
-  const dailyAiUsed = row.dailyAiDate === today ? Number(row.dailyAiCount ?? 0) : 0;
-  const dailyAiLimit = isUnlimited ? null : FREE_DAILY_AI_LIMIT;
-  const remainingToday = isUnlimited ? null : Math.max(0, FREE_DAILY_AI_LIMIT - dailyAiUsed);
-  return { plan, dailyAiUsed, dailyAiLimit, remainingToday };
+  resetsAt: string;
+}
+
+export function computeUserQuota(
+  row: {
+    role: string;
+    plan?: string | null;
+    planTier?: string | null;
+    proExpiresAt?: string | null;
+    proActivatedAt?: string | null;
+    dailyAiCount?: number | null;
+    dailyAiDate?: string | null;
+  },
+  now: Date = new Date()
+): ComputedQuotaStatus {
+  const isAdmin = hasPermission(row.role as UserRole, 'admin:console');
+  const rawPlanTier: UserPlan =
+    row.planTier === 'pro' || (row.planTier == null && row.plan === 'pro') ? 'pro' : 'free';
+  const proExpiresAt = row.proExpiresAt ?? null;
+  const proActivatedAt = row.proActivatedAt ?? null;
+  const isProNotExpired =
+    proExpiresAt === null ||
+    (Number.isFinite(Date.parse(proExpiresAt)) && Date.parse(proExpiresAt) > now.getTime());
+  const isPro = rawPlanTier === 'pro' && isProNotExpired;
+  const tier: UserPlan = isPro ? 'pro' : 'free';
+  const isUnlimited = isAdmin || isPro;
+
+  const todayAlgiers = getAlgiersDateString(now);
+  const usedToday = row.dailyAiDate === todayAlgiers ? Number(row.dailyAiCount ?? 0) : 0;
+  const dailyLimit = isUnlimited ? null : FREE_DAILY_AI_LIMIT;
+  const remainingToday = isUnlimited ? null : Math.max(0, FREE_DAILY_AI_LIMIT - usedToday);
+  const resetsAt = getNextAlgiersMidnightIso(now);
+
+  return {
+    tier,
+    plan: tier,
+    rawPlanTier,
+    isPro,
+    isAdmin,
+    proExpiresAt,
+    proActivatedAt,
+    dailyLimit,
+    dailyAiLimit: dailyLimit,
+    usedToday,
+    dailyAiUsed: usedToday,
+    remainingToday,
+    resetsAt,
+  };
 }
 
 export type Permission =
@@ -182,9 +259,17 @@ export interface PublicUser {
   preferredTheme: 'light' | 'dark' | 'system';
   preferredTimezone: string | null;
   plan: UserPlan;
+  tier: UserPlan;
+  isPro: boolean;
+  isAdmin: boolean;
+  proExpiresAt: string | null;
+  proActivatedAt: string | null;
   dailyAiUsed: number;
+  usedToday: number;
   dailyAiLimit: number | null;
+  dailyLimit: number | null;
   remainingToday: number | null;
+  resetsAt: string;
   isActive: boolean;
   createdAt: string;
 }
@@ -236,9 +321,17 @@ export function toPublicUser(row: typeof users.$inferSelect): PublicUser {
     preferredTheme: (row.preferredTheme as 'light' | 'dark' | 'system') ?? 'light',
     preferredTimezone: row.preferredTimezone ?? null,
     plan: quota.plan,
+    tier: quota.tier,
+    isPro: quota.isPro,
+    isAdmin: quota.isAdmin,
+    proExpiresAt: quota.proExpiresAt,
+    proActivatedAt: quota.proActivatedAt,
     dailyAiUsed: quota.dailyAiUsed,
+    usedToday: quota.usedToday,
     dailyAiLimit: quota.dailyAiLimit,
+    dailyLimit: quota.dailyLimit,
     remainingToday: quota.remainingToday,
+    resetsAt: quota.resetsAt,
     isActive: Boolean(row.isActive),
     createdAt: row.createdAt,
   };

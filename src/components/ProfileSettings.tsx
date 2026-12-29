@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Download, Trash2 } from 'lucide-react';
+import { Crown, Download, Send, Sparkles, Trash2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Dialog, DialogContent } from './ui/dialog';
 import { Input, SelectField } from './ui/input';
+import { ProUpgradeModal } from './ProUpgradeModal';
 import { useI18n, type Locale } from '../i18n/I18nContext';
 import { useTheme, type ThemeMode } from './ThemeProvider';
 import { apiFetch, ApiClientError, getBrowserTimeZone, type ApiUser, type UniversityItem } from '../lib/api';
@@ -43,6 +44,12 @@ export function ProfileSettings({
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [proModalOpen, setProModalOpen] = useState(false);
+
+  const isPro = Boolean(user.isPro);
+  const isAdmin = Boolean(user.isAdmin || user.role === 'admin');
+  const usedToday = Number(user.usedToday ?? user.dailyAiUsed ?? 0);
+  const dailyLimit = user.dailyLimit ?? user.dailyAiLimit ?? (isPro || isAdmin ? null : 10);
 
   const detectedTz = getBrowserTimeZone();
   const timezoneOptions = Array.from(
@@ -288,6 +295,71 @@ export function ProfileSettings({
       </form>
 
       <section className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold flex items-center gap-2">
+              {isPro || isAdmin ? (
+                <Crown className="h-4 w-4 text-amber-500" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-[var(--ph-primary-text)]" />
+              )}
+              <span>{t('pro.accountPlanHeading')}</span>
+            </h2>
+            <p className="text-xs text-[var(--ph-text-muted)]">
+              {isAdmin
+                ? t('pro.accountPlanAdminDesc')
+                : isPro
+                  ? user.proExpiresAt
+                    ? t('pro.activeUntil').replace(
+                        '{date}',
+                        new Date(user.proExpiresAt).toLocaleDateString(
+                          locale === 'ar' ? 'ar-DZ' : locale === 'fr' ? 'fr-FR' : 'en-US',
+                          {
+                            year: 'numeric',
+                            month: 'long',
+                            day: 'numeric',
+                            timeZone: 'Africa/Algiers',
+                          }
+                        )
+                      )
+                    : t('pro.activeUnlimitedDesc')
+                  : t('pro.accountPlanFreeDesc')
+                      .replace('{used}', String(usedToday))
+                      .replace('{limit}', String(dailyLimit ?? 10))}
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border px-2.5 py-1 text-xs font-semibold ${
+              isPro || isAdmin
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                : 'border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]'
+            }`}
+          >
+            {isAdmin ? t('pro.badgeAdmin') : isPro ? t('pro.badgePro') : t('pro.planFreeTitle')}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {!isPro && !isAdmin ? (
+            <Button type="button" size="sm" onClick={() => setProModalOpen(true)}>
+              <Crown className="h-4 w-4" />
+              <span>{t('pro.upgradeCta')}</span>
+            </Button>
+          ) : null}
+          <a
+            href="https://t.me/Chahine00"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] transition-colors"
+          >
+            <Send className="h-3.5 w-3.5" />
+            <span>{t('contact.telegramLabel')}</span>
+            <span dir="ltr">@Chahine00</span>
+          </a>
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-6 space-y-4">
         <h2 className="text-base font-semibold">{t('profile.dataPrivacy')}</h2>
         <div className="flex flex-wrap items-center gap-3">
           <Button variant="outline" onClick={handleExport}>
@@ -300,6 +372,12 @@ export function ProfileSettings({
           </Button>
         </div>
       </section>
+
+      <ProUpgradeModal
+        open={proModalOpen}
+        onOpenChange={setProModalOpen}
+        user={user}
+      />
 
       <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <DialogContent

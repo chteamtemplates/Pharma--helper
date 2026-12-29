@@ -403,7 +403,7 @@ function PharmaHelperRoot() {
         )
       ) : null}
 
-      {activeRoute === 'studio' ? <StudyStudioWorkspace /> : null}
+      {activeRoute === 'studio' ? <StudyStudioWorkspace user={user} /> : null}
 
       {activeRoute === 'analytics' ? (
         <AnalyticsWorkspace

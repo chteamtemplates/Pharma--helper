@@ -132,6 +132,8 @@ import {
 } from './src/server/services/google-oauth';
 import { createRevisionHubRouter } from './src/server/routes/revision-hub-routes';
 import { ensureRevisionHubSchema } from './src/server/services/revision-hub-service';
+import { createSubscriptionRouter } from './src/server/routes/subscription-routes';
+import { ensureSubscriptionSchema } from './src/server/services/subscription-service';
 
 dotenv.config();
 
@@ -282,12 +284,14 @@ export async function createApiApp(
       }
       await ensureAuthAndContactSchema(conn);
       await ensureRevisionHubSchema(conn);
+      await ensureSubscriptionSchema(conn);
       next();
     })
   );
   app.use('/api', attachCurrentUser(authService));
-  app.use('/api/studio', createStudyStudioRouter(conn));
+  app.use('/api/studio', createStudyStudioRouter(conn, options?.nowProvider));
   app.use('/api', createRevisionHubRouter(conn));
+  app.use('/api', createSubscriptionRouter(conn, { nowProvider: options?.nowProvider }));
 
   app.get(
     '/api/health',

@@ -268,3 +268,127 @@ export async function sendContactForwardEmail(params: {
     return { sent: false, error: details.message };
   }
 }
+
+export async function sendProActivatedEmail(params: {
+  to: string;
+  fullName: string;
+  referenceCode: string;
+  proExpiresAt: string | null;
+  adminNote?: string | null;
+  locale?: 'fr' | 'ar' | 'en';
+}): Promise<MailResult> {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true, error: 'GMAIL_NOT_CONFIGURED' };
+  }
+
+  const recipient = stripHeaderNewlines(params.to);
+  if (!recipient || !recipient.includes('@')) {
+    console.error('[mailer] Pro activation email skipped: invalid recipient email');
+    return { sent: false, skipped: true, error: 'INVALID_RECIPIENT' };
+  }
+
+  const safeName = escapeHtml(params.fullName.trim() || 'Étudiant');
+  const safeRef = escapeHtml(params.referenceCode.trim());
+  const expiryFr = params.proExpiresAt
+    ? new Date(params.proExpiresAt).toLocaleDateString('fr-FR', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        timeZone: 'Africa/Algiers',
+      })
+    : 'Sans date d’expiration';
+  const expiryAr = params.proExpiresAt
+    ? new Date(params.proExpiresAt).toLocaleDateString('ar-DZ', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        timeZone: 'Africa/Algiers',
+      })
+    : 'بدون تاريخ انتهاء';
+  const noteBlockFr = params.adminNote?.trim()
+    ? `<p style="margin:12px 0 0;font-size:13px;color:#374151;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;"><strong>Note :</strong> ${escapeHtml(params.adminNote.trim())}</p>`
+    : '';
+  const appUrl = getSafeAppUrl();
+  const ctaHtml = appUrl
+    ? `<div style="margin:26px 0 8px;text-align:center;">
+         <a href="${escapeHtml(appUrl)}#studio" style="display:inline-block;background:#801831;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 26px;border-radius:8px;">
+           Ouvrir Study Studio
+         </a>
+       </div>`
+    : '';
+
+  const html = `<!DOCTYPE html>
+<html lang="${params.locale === 'ar' ? 'ar' : params.locale === 'en' ? 'en' : 'fr'}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Accès Pro activé — Pharma-Helper</title>
+</head>
+<body style="margin:0;padding:0;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F3F4F6;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:#801831;padding:22px 28px;color:#FFFFFF;">
+              <div style="font-size:18px;font-weight:700;">Pharma-Helper · Pro</div>
+              <div style="font-size:12px;opacity:0.88;margin-top:4px;">Votre accès illimité est désormais actif</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#111827;">Félicitations, ${safeName}&nbsp;!</h1>
+              <p style="margin:0 0 12px;font-size:14px;line-height:1.65;color:#374151;">
+                Votre demande <strong dir="ltr">${safeRef}</strong> a été approuvée. Votre compte dispose désormais de l'<strong>accès Pro illimité</strong> à Study Studio (sans plafond quotidien).
+              </p>
+              <p style="margin:0 0 10px;font-size:13px;color:#374151;">
+                <strong>Validité :</strong> ${escapeHtml(expiryFr)}
+              </p>
+              ${noteBlockFr}
+              <hr style="border:none;border-top:1px solid #E5E7EB;margin:22px 0;" />
+              <div dir="rtl" style="text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;">
+                <h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:#111827;">تم تفعيل حسابك Pro بنجاح</h2>
+                <p style="margin:0 0 10px;font-size:14px;line-height:1.8;color:#374151;">
+                  تمت الموافقة على طلبك رقم <strong dir="ltr">${safeRef}</strong>. يمكنك الآن الاستفادة من <strong>الوصول غير المحدود</strong> إلى Study Studio.
+                </p>
+                <p style="margin:0;font-size:13px;color:#374151;">
+                  <strong>الصلاحية:</strong> ${escapeHtml(expiryAr)}
+                </p>
+              </div>
+              ${ctaHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 28px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:11px;color:#6B7280;text-align:center;">
+              Pharma-Helper · Support : <span dir="ltr">@Chahine00</span>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const text = `Félicitations ${params.fullName.trim() || 'Étudiant'} !\nVotre demande ${params.referenceCode} a été approuvée. Votre accès Pharma-Helper Pro est actif.\nValidité : ${expiryFr}${params.adminNote?.trim() ? `\nNote : ${params.adminNote.trim()}` : ''}\n\nتم تفعيل حسابك Pro بنجاح (الطلب: ${params.referenceCode}). الصلاحية: ${expiryAr}\n${appUrl ? `${appUrl}#studio\n` : ''}`;
+
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    const info = await transporter.sendMail({
+      from: `"Pharma-Helper" <${creds.user}>`,
+      to: recipient,
+      subject: `Pharma-Helper Pro activé (${stripHeaderNewlines(params.referenceCode)})`,
+      text,
+      html,
+    });
+    console.info('[mailer] Pro activation email sent:', {
+      messageId: info.messageId ?? null,
+    });
+    return { sent: true };
+  } catch (err) {
+    const details = safeErrorDetails(err, creds.pass);
+    console.error('[mailer] Pro activation email failed:', details);
+    return { sent: false, error: details.message };
+  }
+}

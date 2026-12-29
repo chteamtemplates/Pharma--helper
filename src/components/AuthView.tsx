@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, LifeBuoy, RotateCcw, Sparkles, XCircle } from 'lucide-react';
+import { CheckCircle2, LifeBuoy, RotateCcw, Send, Sparkles, XCircle } from 'lucide-react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { ContactSupportModal } from './ContactSupportModal';
 import {
@@ -842,11 +842,20 @@ export function AuthView({
             </Tabs>
           </div>
 
-          <div className="mt-4 flex justify-center">
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-4 text-xs text-[var(--ph-text-muted)]">
+            <a
+              href="https://t.me/Chahine00"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span dir="ltr">@Chahine00</span>
+            </a>
             <button
               type="button"
               onClick={() => setContactOpen(true)}
-              className="inline-flex items-center gap-1.5 text-xs text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors cursor-pointer"
             >
               <LifeBuoy className="h-3.5 w-3.5" />
               <span>{t('landingPreview.contactLabel')}</span>

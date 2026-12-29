@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { CommandPalette } from './CommandPalette';
-import { LifeBuoy, Sparkles } from 'lucide-react';
+import { LifeBuoy, Send, Sparkles } from 'lucide-react';
 import { ContactSupportModal } from './ContactSupportModal';
 import {
   IconAdmin,
@@ -331,8 +331,25 @@ export function AppShell({
                     className="w-full flex items-center gap-2.5 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm text-[var(--ph-text-muted)] transition-colors hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)] cursor-pointer"
                   >
                     <LifeBuoy className="h-4 w-4 shrink-0" />
-                    <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
+                    <span>{t('landingPreview.contactLabel')}</span>
                   </button>
+
+                  <a
+                    href="https://t.me/Chahine00"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    role="menuitem"
+                    onClick={() => setMenuOpen(false)}
+                    className="w-full flex items-center justify-between gap-2 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm text-[var(--ph-text-muted)] transition-colors hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)]"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Send className="h-4 w-4 shrink-0" />
+                      <span>{t('contact.telegramLabel')}</span>
+                    </span>
+                    <span dir="ltr" className="text-xs text-[var(--ph-text-subtle)]">
+                      @Chahine00
+                    </span>
+                  </a>
 
                   <div className="border-t border-[var(--ph-border)] pt-2 px-2 space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -407,16 +424,27 @@ export function AppShell({
       </main>
 
       <footer className="hidden md:block border-t border-[var(--ph-border)]/70 py-3 px-6">
-        <div className="mx-auto max-w-7xl flex items-center justify-between text-xs text-[var(--ph-text-subtle)]">
+        <div className="mx-auto max-w-7xl flex items-center justify-between gap-4 text-xs text-[var(--ph-text-subtle)]">
           <span>Pharma-Helper</span>
-          <button
-            type="button"
-            onClick={() => setContactOpen(true)}
-            className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors cursor-pointer"
-          >
-            <LifeBuoy className="h-3.5 w-3.5" />
-            <span>{locale === 'ar' ? 'التواصل والدعم' : 'Contact & Support'}</span>
-          </button>
+          <div className="flex items-center gap-4">
+            <a
+              href="https://t.me/Chahine00"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span dir="ltr">@Chahine00</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => setContactOpen(true)}
+              className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+            >
+              <LifeBuoy className="h-3.5 w-3.5" />
+              <span>{t('landingPreview.contactLabel')}</span>
+            </button>
+          </div>
         </div>
       </footer>
 

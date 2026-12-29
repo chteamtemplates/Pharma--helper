@@ -69,10 +69,70 @@ export interface ApiUser {
   preferredTheme: 'light' | 'dark' | 'system';
   preferredTimezone?: string | null;
   plan?: UserPlan;
+  tier?: UserPlan;
+  isPro?: boolean;
+  isAdmin?: boolean;
+  proExpiresAt?: string | null;
+  proActivatedAt?: string | null;
   dailyAiUsed?: number;
+  usedToday?: number;
   dailyAiLimit?: number | null;
+  dailyLimit?: number | null;
   remainingToday?: number | null;
+  resetsAt?: string;
   isActive: boolean;
+  createdAt: string;
+}
+
+export interface SubscriptionRequestItem {
+  id: string;
+  referenceCode: string;
+  userId: string;
+  contactChannel: 'telegram' | 'email' | 'phone' | 'other';
+  contactHandle: string;
+  requestedDuration: string | null;
+  message: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  adminNote: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionStatusResponse {
+  tier: UserPlan;
+  isPro: boolean;
+  isAdmin: boolean;
+  proExpiresAt: string | null;
+  proActivatedAt: string | null;
+  dailyLimit: number | null;
+  usedToday: number;
+  remainingToday: number | null;
+  resetsAt: string;
+  pendingRequest: SubscriptionRequestItem | null;
+  latestRequest: SubscriptionRequestItem | null;
+}
+
+export interface AdminSubscriptionRequestItem extends SubscriptionRequestItem {
+  username: string;
+  email: string | null;
+  fullName: string;
+  planTier: UserPlan;
+  proExpiresAt: string | null;
+}
+
+export interface AdminUserPlanItem {
+  id: string;
+  username: string;
+  email: string | null;
+  fullName: string;
+  role: string;
+  planTier: UserPlan;
+  isPro: boolean;
+  proExpiresAt: string | null;
+  proActivatedAt: string | null;
+  proNotes: string | null;
   createdAt: string;
 }
 

@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookOpen,
   ClipboardCheck,
+  Crown,
   DatabaseBackup,
   FileCheck2,
   FileText,
@@ -23,6 +24,7 @@ import { AdminAnalyticsTab } from './AdminAnalyticsTab';
 import { OfficialDecksManager } from './OfficialDecksManager';
 import { AdminGovernancePanel } from './AdminGovernancePanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
+import { AdminSubscriptionsPanel } from './AdminSubscriptionsPanel';
 import { AdminReportsPanel } from './AdminReportsPanel';
 import { AdminAuditLogPanel } from './AdminAuditLogPanel';
 import { AdminBackupsPanel } from './AdminBackupsPanel';
@@ -57,6 +59,7 @@ type ControlSectionId =
   | 'qroc'
   | 'exams'
   | 'officialDecks'
+  | 'subscriptions'
   | 'users'
   | 'audit'
   | 'backups'
@@ -170,6 +173,7 @@ export function AdminConsole({
         id: 'security',
         heading: t('admin.navSectionSecurity'),
         items: [
+          { id: 'subscriptions', label: t('admin.tabSubscriptions'), icon: Crown },
           { id: 'users', label: t('admin.tabUsers'), icon: Users },
           { id: 'audit', label: t('admin.tabAudit'), icon: ScrollText },
           { id: 'backups', label: t('admin.tabBackups'), icon: DatabaseBackup },
@@ -377,6 +381,10 @@ export function AdminConsole({
           ) : null}
 
           {activeSection === 'officialDecks' ? <OfficialDecksManager modules={modules} /> : null}
+
+          {isAdmin && activeSection === 'subscriptions' ? (
+            <AdminSubscriptionsPanel onDataChanged={() => void loadSummary()} />
+          ) : null}
 
           {isAdmin && activeSection === 'users' ? (
             <AdminUsersPanel currentUser={user} onDataChanged={() => void loadSummary()} />

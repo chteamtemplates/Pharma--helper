@@ -18,8 +18,12 @@ export interface PublicSupportConfig {
   contactEmail: string | null;
   whatsappUrl: string | null;
   telegramUrl: string | null;
+  telegramHandle?: string | null;
   instagramUrl: string | null;
 }
+
+const DEFAULT_TELEGRAM_URL = 'https://t.me/Chahine00';
+const DEFAULT_TELEGRAM_HANDLE = '@Chahine00';
 
 interface ContactSupportModalProps {
   open: boolean;
@@ -172,7 +176,18 @@ export function ContactSupportModal({
     }
   }
 
+  const telegramUrl = config?.telegramUrl ?? DEFAULT_TELEGRAM_URL;
+  const telegramHandle = config?.telegramHandle ?? DEFAULT_TELEGRAM_HANDLE;
+
   const channels = [
+    {
+      id: 'telegram',
+      label: copy.telegramLabel,
+      value: telegramHandle,
+      href: telegramUrl,
+      icon: Send,
+      external: true,
+    },
     config?.contactEmail
       ? {
           id: 'email',
@@ -190,16 +205,6 @@ export function ContactSupportModal({
           value: 'WhatsApp',
           href: config.whatsappUrl,
           icon: MessageCircle,
-          external: true,
-        }
-      : null,
-    config?.telegramUrl
-      ? {
-          id: 'telegram',
-          label: copy.telegramLabel,
-          value: 'Telegram',
-          href: config.telegramUrl,
-          icon: Send,
           external: true,
         }
       : null,
@@ -242,7 +247,7 @@ export function ContactSupportModal({
                             {ch.label}
                           </span>
                           <span
-                            dir={ch.id === 'email' ? 'ltr' : undefined}
+                            dir={ch.id === 'email' || ch.id === 'telegram' ? 'ltr' : undefined}
                             className="block truncate text-xs text-[var(--ph-text-muted)]"
                           >
                             {ch.value}

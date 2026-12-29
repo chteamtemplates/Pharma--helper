@@ -5,13 +5,13 @@ var __export = (target, all) => {
 };
 
 // server.ts
-import crypto29 from "node:crypto";
+import crypto30 from "node:crypto";
 import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
-import express2 from "express";
+import express3 from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
-import { z as z26 } from "zod";
+import { z as z27 } from "zod";
 
 // src/server/db/client.ts
 import fs from "node:fs";
@@ -73,6 +73,7 @@ __export(schema_exports, {
   sources: () => sources,
   studyArtifacts: () => studyArtifacts,
   studySources: () => studySources,
+  subscriptionRequests: () => subscriptionRequests,
   tags: () => tags,
   topicMastery: () => topicMastery,
   universities: () => universities,
@@ -123,6 +124,10 @@ var users = sqliteTable(
     preferredTheme: text("preferred_theme", { enum: ["light", "dark", "system"] }).notNull().default("light"),
     preferredTimezone: text("preferred_timezone"),
     plan: text("plan", { enum: ["free", "pro"] }).notNull().default("free"),
+    planTier: text("plan_tier", { enum: ["free", "pro"] }).notNull().default("free"),
+    proExpiresAt: text("pro_expires_at"),
+    proActivatedAt: text("pro_activated_at"),
+    proNotes: text("pro_notes"),
     dailyAiCount: integer("daily_ai_count").notNull().default(0),
     dailyAiDate: text("daily_ai_date"),
     isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
@@ -1490,6 +1495,32 @@ var userQuestionState = sqliteTable(
     index("idx_user_question_state_user_bookmarked").on(table.userId, table.isBookmarked)
   ]
 );
+var subscriptionRequests = sqliteTable(
+  "subscription_requests",
+  {
+    id: text("id").primaryKey(),
+    referenceCode: text("reference_code").notNull().unique(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    contactChannel: text("contact_channel", {
+      enum: ["telegram", "email", "phone", "other"]
+    }).notNull(),
+    contactHandle: text("contact_handle").notNull(),
+    requestedDuration: text("requested_duration"),
+    message: text("message"),
+    status: text("status", {
+      enum: ["pending", "approved", "rejected", "cancelled"]
+    }).notNull().default("pending"),
+    adminNote: text("admin_note"),
+    reviewedBy: text("reviewed_by"),
+    reviewedAt: text("reviewed_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull()
+  },
+  (table) => [
+    index("idx_subscription_requests_user_status").on(table.userId, table.status),
+    index("idx_subscription_requests_status_created").on(table.status, table.createdAt)
+  ]
+);
 
 // src/server/db/turso-adapter.ts
 import path from "node:path";
@@ -1871,22 +1902,22 @@ var ALTER_ADD_COLUMN_RE = new RegExp(
 function pickIdentifier(match, startIndex) {
   return match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? match[startIndex + 3];
 }
-function splitSqlStatements(sql11) {
+function splitSqlStatements(sql12) {
   const statements = [];
   let start = 0;
   let i = 0;
-  const len = sql11.length;
+  const len = sql12.length;
   while (i < len) {
-    const ch = sql11[i];
-    const next = sql11[i + 1];
+    const ch = sql12[i];
+    const next = sql12[i + 1];
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < len && sql11[i] !== "\n") i += 1;
+      while (i < len && sql12[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < len && !(sql11[i] === "*" && sql11[i + 1] === "/")) i += 1;
+      while (i < len && !(sql12[i] === "*" && sql12[i + 1] === "/")) i += 1;
       i += 2;
       continue;
     }
@@ -1894,8 +1925,8 @@ function splitSqlStatements(sql11) {
       const quote = ch;
       i += 1;
       while (i < len) {
-        if (sql11[i] === quote) {
-          if (sql11[i + 1] === quote) {
+        if (sql12[i] === quote) {
+          if (sql12[i + 1] === quote) {
             i += 2;
             continue;
           }
@@ -1908,18 +1939,18 @@ function splitSqlStatements(sql11) {
     }
     if (ch === "[") {
       i += 1;
-      while (i < len && sql11[i] !== "]") i += 1;
+      while (i < len && sql12[i] !== "]") i += 1;
       i += 1;
       continue;
     }
     if (ch === ";") {
-      statements.push(sql11.slice(start, i + 1));
+      statements.push(sql12.slice(start, i + 1));
       start = i + 1;
     }
     i += 1;
   }
   if (start < len) {
-    statements.push(sql11.slice(start));
+    statements.push(sql12.slice(start));
   }
   return statements;
 }
@@ -2054,7 +2085,7 @@ async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
     const filtered = await conn.runWriteTransaction(async (_txDb, rawTx) => {
       const result = await filterExistingAddColumnStatements(
         sqlContent,
-        (sql11) => rawTx.execute(sql11),
+        (sql12) => rawTx.execute(sql12),
         tableColumnsCache
       );
       if (result.hasStatements && result.sql.trim().length > 0) {
@@ -2867,20 +2898,63 @@ function computeModuleReadiness(params) {
 }
 
 // src/server/services/auth-service.ts
-var FREE_DAILY_AI_LIMIT = 3;
+var FREE_DAILY_AI_LIMIT = 10;
 var FREE_MAX_SOURCES = 3;
 var FREE_MAX_ITEMS = 10;
-function getTodayUtcDate() {
-  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+var QUOTA_TIMEZONE = "Africa/Algiers";
+function getAlgiersDateString(now = /* @__PURE__ */ new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: QUOTA_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const month = parts.find((p) => p.type === "month")?.value ?? "01";
+  const day = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${year}-${month}-${day}`;
 }
-function computeUserQuota(row) {
-  const plan = row.plan === "pro" ? "pro" : "free";
-  const isUnlimited = plan === "pro" || row.role === "admin";
-  const today = getTodayUtcDate();
-  const dailyAiUsed = row.dailyAiDate === today ? Number(row.dailyAiCount ?? 0) : 0;
-  const dailyAiLimit = isUnlimited ? null : FREE_DAILY_AI_LIMIT;
-  const remainingToday = isUnlimited ? null : Math.max(0, FREE_DAILY_AI_LIMIT - dailyAiUsed);
-  return { plan, dailyAiUsed, dailyAiLimit, remainingToday };
+function getNextAlgiersMidnightIso(now = /* @__PURE__ */ new Date()) {
+  const algiersDate = getAlgiersDateString(now);
+  const [yStr, mStr, dStr] = algiersDate.split("-");
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const nextMidnightUtcMs = Date.UTC(year, month - 1, day, 23, 0, 0, 0);
+  if (nextMidnightUtcMs <= now.getTime()) {
+    return new Date(Date.UTC(year, month - 1, day + 1, 23, 0, 0, 0)).toISOString();
+  }
+  return new Date(nextMidnightUtcMs).toISOString();
+}
+function computeUserQuota(row, now = /* @__PURE__ */ new Date()) {
+  const isAdmin = hasPermission(row.role, "admin:console");
+  const rawPlanTier = row.planTier === "pro" || row.planTier == null && row.plan === "pro" ? "pro" : "free";
+  const proExpiresAt = row.proExpiresAt ?? null;
+  const proActivatedAt = row.proActivatedAt ?? null;
+  const isProNotExpired = proExpiresAt === null || Number.isFinite(Date.parse(proExpiresAt)) && Date.parse(proExpiresAt) > now.getTime();
+  const isPro = rawPlanTier === "pro" && isProNotExpired;
+  const tier = isPro ? "pro" : "free";
+  const isUnlimited = isAdmin || isPro;
+  const todayAlgiers = getAlgiersDateString(now);
+  const usedToday = row.dailyAiDate === todayAlgiers ? Number(row.dailyAiCount ?? 0) : 0;
+  const dailyLimit = isUnlimited ? null : FREE_DAILY_AI_LIMIT;
+  const remainingToday = isUnlimited ? null : Math.max(0, FREE_DAILY_AI_LIMIT - usedToday);
+  const resetsAt = getNextAlgiersMidnightIso(now);
+  return {
+    tier,
+    plan: tier,
+    rawPlanTier,
+    isPro,
+    isAdmin,
+    proExpiresAt,
+    proActivatedAt,
+    dailyLimit,
+    dailyAiLimit: dailyLimit,
+    usedToday,
+    dailyAiUsed: usedToday,
+    remainingToday,
+    resetsAt
+  };
 }
 var ROLE_PERMISSIONS = {
   student: /* @__PURE__ */ new Set([
@@ -2993,9 +3067,17 @@ function toPublicUser(row) {
     preferredTheme: row.preferredTheme ?? "light",
     preferredTimezone: row.preferredTimezone ?? null,
     plan: quota.plan,
+    tier: quota.tier,
+    isPro: quota.isPro,
+    isAdmin: quota.isAdmin,
+    proExpiresAt: quota.proExpiresAt,
+    proActivatedAt: quota.proActivatedAt,
     dailyAiUsed: quota.dailyAiUsed,
+    usedToday: quota.usedToday,
     dailyAiLimit: quota.dailyAiLimit,
+    dailyLimit: quota.dailyLimit,
     remainingToday: quota.remainingToday,
+    resetsAt: quota.resetsAt,
     isActive: Boolean(row.isActive),
     createdAt: row.createdAt
   };
@@ -42226,10 +42308,891 @@ var SlidingWindowRateLimiter = class {
 import { createHash, randomUUID } from "node:crypto";
 import path7 from "node:path";
 import { GoogleGenAI as GoogleGenAI3 } from "@google/genai";
-import { and as and17, desc as desc17, eq as eq26, inArray as inArray19, sql as sql9 } from "drizzle-orm";
+import { and as and18, desc as desc18, eq as eq27, inArray as inArray19, sql as sql10 } from "drizzle-orm";
 import express from "express";
 import multer, { MulterError } from "multer";
+import { z as z23 } from "zod";
+
+// src/server/services/subscription-service.ts
+import crypto26 from "node:crypto";
+import { and as and17, desc as desc17, eq as eq26, like as like4, or as or6, sql as sql9 } from "drizzle-orm";
 import { z as z22 } from "zod";
+
+// src/server/services/mailer.ts
+import nodemailer from "nodemailer";
+var DEFAULT_PRODUCTION_APP_URL = "https://pharma-helper.vercel.app";
+function cleanEnvValue(raw) {
+  if (!raw) return "";
+  let value = raw.trim();
+  if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+function getGmailCredentials() {
+  const user = cleanEnvValue(process.env.GMAIL_USER);
+  const pass = cleanEnvValue(process.env.GMAIL_APP_PASSWORD).replace(/\s+/g, "");
+  if (!user || !pass) {
+    console.error("[mailer] Gmail SMTP not configured:", {
+      hasGmailUser: Boolean(user),
+      hasGmailAppPassword: Boolean(pass),
+      vercelEnv: process.env.VERCEL_ENV ?? null
+    });
+    return null;
+  }
+  return { user, pass };
+}
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function stripHeaderNewlines(value) {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+function safeErrorDetails(err, pass) {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
+  const redacted = pass ? raw.split(pass).join("[REDACTED]") : raw;
+  const errObj = err && typeof err === "object" ? err : {};
+  return {
+    message: redacted.slice(0, 300),
+    code: typeof errObj.code === "string" ? errObj.code : null,
+    responseCode: typeof errObj.responseCode === "number" ? errObj.responseCode : null,
+    command: typeof errObj.command === "string" ? errObj.command : null
+  };
+}
+function createTransporter(user, pass) {
+  return nodemailer.createTransport({
+    host: "smtp.gmail.com",
+    port: 465,
+    secure: true,
+    auth: { user, pass },
+    connectionTimeout: 8e3,
+    greetingTimeout: 8e3,
+    socketTimeout: 1e4
+  });
+}
+function normalizeOrigin(raw) {
+  const cleaned = cleanEnvValue(raw).replace(/\/+$/, "");
+  if (!cleaned) return null;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function getSafeAppUrl() {
+  return normalizeOrigin(process.env.APP_URL) ?? normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL) ?? normalizeOrigin(process.env.VERCEL_URL) ?? (process.env.VERCEL === "1" || process.env.VERCEL_ENV === "production" ? DEFAULT_PRODUCTION_APP_URL : null);
+}
+async function sendWelcomeEmail(params) {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
+  }
+  const recipient = stripHeaderNewlines(params.to);
+  if (!recipient || !recipient.includes("@")) {
+    console.error("[mailer] Welcome email skipped: invalid recipient email");
+    return { sent: false, skipped: true, error: "INVALID_RECIPIENT" };
+  }
+  const safeName = escapeHtml(params.fullName.trim() || "\xC9tudiant");
+  const appUrl = getSafeAppUrl();
+  const ctaHtml = appUrl ? `<div style="margin:28px 0 12px;text-align:center;">
+         <a href="${escapeHtml(appUrl)}" style="display:inline-block;background:#801831;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 26px;border-radius:8px;">
+           Acc\xE9der \xE0 Pharma-Helper
+         </a>
+       </div>` : "";
+  const html = `<!DOCTYPE html>
+<html lang="${params.locale === "ar" ? "ar" : "fr"}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bienvenue sur Pharma-Helper</title>
+</head>
+<body style="margin:0;padding:0;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F3F4F6;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:#801831;padding:22px 28px;color:#FFFFFF;">
+              <div style="font-size:18px;font-weight:700;letter-spacing:-0.01em;">Pharma-Helper</div>
+              <div style="font-size:12px;opacity:0.88;margin-top:4px;">Plateforme acad\xE9mique de r\xE9vision en pharmacie</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#111827;">Bienvenue, ${safeName}&nbsp;!</h1>
+              <p style="margin:0 0 14px;font-size:14px;line-height:1.65;color:#374151;">
+                Votre compte <strong>Pharma-Helper</strong> est pr\xEAt. Vous pouvez d\xE8s maintenant r\xE9viser vos modules par ann\xE9e, vous entra\xEEner sur les QCM et QROC, simuler vos examens et g\xE9n\xE9rer des fiches d'\xE9tude avec Study Studio.
+              </p>
+              <hr style="border:none;border-top:1px solid #E5E7EB;margin:22px 0;" />
+              <div dir="rtl" style="text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;">
+                <h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:#111827;">\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643\u060C ${safeName}</h2>
+                <p style="margin:0 0 12px;font-size:14px;line-height:1.8;color:#374151;">
+                  \u062D\u0633\u0627\u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 <strong>Pharma-Helper</strong> \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646. \u064A\u0645\u0643\u0646\u0643 \u0627\u0644\u0628\u062F\u0621 \u0641\u064A \u0645\u0631\u0627\u062C\u0639\u0629 \u0627\u0644\u062F\u0631\u0648\u0633\u060C \u0627\u0644\u062A\u062F\u0631\u0628 \u0639\u0644\u0649 \u0623\u0633\u0626\u0644\u0629 QCM \u0648 QROC\u060C \u0645\u062D\u0627\u0643\u0627\u0629 \u0627\u0644\u0627\u0645\u062A\u062D\u0627\u0646\u0627\u062A\u060C \u0648\u0625\u0646\u0634\u0627\u0621 \u0645\u0644\u062E\u0635\u0627\u062A\u0643 \u0627\u0644\u062F\u0631\u0627\u0633\u064A\u0629 \u0639\u0628\u0631 Study Studio.
+                </p>
+              </div>
+              ${ctaHtml}
+              <p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#6B7280;">
+                Si vous n'\xEAtes pas \xE0 l'origine de cette inscription, vous pouvez ignorer cet e-mail en toute s\xE9curit\xE9.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 28px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:11px;color:#6B7280;text-align:center;">
+              Pharma-Helper \xB7 Bon courage dans vos \xE9tudes
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+  const text2 = `Bienvenue, ${params.fullName.trim() || "\xC9tudiant"} !
+
+Votre compte Pharma-Helper est pr\xEAt.
+\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 Pharma-Helper\u060C \u062D\u0633\u0627\u0628\u0643 \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646.${appUrl ? `
+
+${appUrl}` : ""}
+`;
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    const info = await transporter.sendMail({
+      from: `"Pharma-Helper" <${creds.user}>`,
+      to: recipient,
+      subject: "Bienvenue sur Pharma-Helper \u2014 \u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643",
+      text: text2,
+      html
+    });
+    console.info("[mailer] Welcome email sent:", {
+      messageId: info.messageId ?? null,
+      acceptedCount: Array.isArray(info.accepted) ? info.accepted.length : 0
+    });
+    return { sent: true };
+  } catch (err) {
+    const details = safeErrorDetails(err, creds.pass);
+    console.error("[mailer] Welcome email failed:", details);
+    return { sent: false, error: details.message };
+  }
+}
+async function sendContactForwardEmail(params) {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
+  }
+  const safeSubject = stripHeaderNewlines(params.subject).slice(0, 140) || "Support";
+  const safeReplyTo = stripHeaderNewlines(params.email);
+  const safeNameHtml = escapeHtml(params.name);
+  const safeEmailHtml = escapeHtml(params.email);
+  const safeSubjectHtml = escapeHtml(safeSubject);
+  const safeMessageHtml = escapeHtml(params.message).replace(/\r?\n/g, "<br />");
+  const safeUserHtml = params.userId ? escapeHtml(params.userId) : "Visiteur non connect\xE9";
+  const html = `<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
+  <div style="max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;overflow:hidden;">
+    <div style="background:#801831;color:#FFFFFF;padding:16px 22px;font-weight:700;">Nouveau message Contact \u2014 Pharma-Helper</div>
+    <div style="padding:22px;font-size:14px;line-height:1.6;">
+      <p style="margin:0 0 8px;"><strong>Nom :</strong> ${safeNameHtml}</p>
+      <p style="margin:0 0 8px;"><strong>E-mail :</strong> ${safeEmailHtml}</p>
+      <p style="margin:0 0 8px;"><strong>Sujet :</strong> ${safeSubjectHtml}</p>
+      <p style="margin:0 0 14px;"><strong>Compte :</strong> ${safeUserHtml}</p>
+      <div style="padding:14px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;color:#1F2937;">
+        ${safeMessageHtml}
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+  const text2 = `Nom: ${params.name}
+Email: ${params.email}
+Sujet: ${safeSubject}
+Compte: ${params.userId ?? "Visiteur"}
+
+${params.message}
+`;
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    const info = await transporter.sendMail({
+      from: `"Pharma-Helper Support" <${creds.user}>`,
+      to: creds.user,
+      replyTo: safeReplyTo,
+      subject: `[Contact] ${safeSubject}`,
+      text: text2,
+      html
+    });
+    console.info("[mailer] Contact email sent:", {
+      messageId: info.messageId ?? null
+    });
+    return { sent: true };
+  } catch (err) {
+    const details = safeErrorDetails(err, creds.pass);
+    console.error("[mailer] Contact forward email failed:", details);
+    return { sent: false, error: details.message };
+  }
+}
+async function sendProActivatedEmail(params) {
+  const creds = getGmailCredentials();
+  if (!creds) {
+    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
+  }
+  const recipient = stripHeaderNewlines(params.to);
+  if (!recipient || !recipient.includes("@")) {
+    console.error("[mailer] Pro activation email skipped: invalid recipient email");
+    return { sent: false, skipped: true, error: "INVALID_RECIPIENT" };
+  }
+  const safeName = escapeHtml(params.fullName.trim() || "\xC9tudiant");
+  const safeRef = escapeHtml(params.referenceCode.trim());
+  const expiryFr = params.proExpiresAt ? new Date(params.proExpiresAt).toLocaleDateString("fr-FR", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "Africa/Algiers"
+  }) : "Sans date d\u2019expiration";
+  const expiryAr = params.proExpiresAt ? new Date(params.proExpiresAt).toLocaleDateString("ar-DZ", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "Africa/Algiers"
+  }) : "\u0628\u062F\u0648\u0646 \u062A\u0627\u0631\u064A\u062E \u0627\u0646\u062A\u0647\u0627\u0621";
+  const noteBlockFr = params.adminNote?.trim() ? `<p style="margin:12px 0 0;font-size:13px;color:#374151;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;padding:10px 12px;"><strong>Note :</strong> ${escapeHtml(params.adminNote.trim())}</p>` : "";
+  const appUrl = getSafeAppUrl();
+  const ctaHtml = appUrl ? `<div style="margin:26px 0 8px;text-align:center;">
+         <a href="${escapeHtml(appUrl)}#studio" style="display:inline-block;background:#801831;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 26px;border-radius:8px;">
+           Ouvrir Study Studio
+         </a>
+       </div>` : "";
+  const html = `<!DOCTYPE html>
+<html lang="${params.locale === "ar" ? "ar" : params.locale === "en" ? "en" : "fr"}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Acc\xE8s Pro activ\xE9 \u2014 Pharma-Helper</title>
+</head>
+<body style="margin:0;padding:0;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F3F4F6;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:#801831;padding:22px 28px;color:#FFFFFF;">
+              <div style="font-size:18px;font-weight:700;">Pharma-Helper \xB7 Pro</div>
+              <div style="font-size:12px;opacity:0.88;margin-top:4px;">Votre acc\xE8s illimit\xE9 est d\xE9sormais actif</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#111827;">F\xE9licitations, ${safeName}&nbsp;!</h1>
+              <p style="margin:0 0 12px;font-size:14px;line-height:1.65;color:#374151;">
+                Votre demande <strong dir="ltr">${safeRef}</strong> a \xE9t\xE9 approuv\xE9e. Votre compte dispose d\xE9sormais de l'<strong>acc\xE8s Pro illimit\xE9</strong> \xE0 Study Studio (sans plafond quotidien).
+              </p>
+              <p style="margin:0 0 10px;font-size:13px;color:#374151;">
+                <strong>Validit\xE9 :</strong> ${escapeHtml(expiryFr)}
+              </p>
+              ${noteBlockFr}
+              <hr style="border:none;border-top:1px solid #E5E7EB;margin:22px 0;" />
+              <div dir="rtl" style="text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;">
+                <h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:#111827;">\u062A\u0645 \u062A\u0641\u0639\u064A\u0644 \u062D\u0633\u0627\u0628\u0643 Pro \u0628\u0646\u062C\u0627\u062D</h2>
+                <p style="margin:0 0 10px;font-size:14px;line-height:1.8;color:#374151;">
+                  \u062A\u0645\u062A \u0627\u0644\u0645\u0648\u0627\u0641\u0642\u0629 \u0639\u0644\u0649 \u0637\u0644\u0628\u0643 \u0631\u0642\u0645 <strong dir="ltr">${safeRef}</strong>. \u064A\u0645\u0643\u0646\u0643 \u0627\u0644\u0622\u0646 \u0627\u0644\u0627\u0633\u062A\u0641\u0627\u062F\u0629 \u0645\u0646 <strong>\u0627\u0644\u0648\u0635\u0648\u0644 \u063A\u064A\u0631 \u0627\u0644\u0645\u062D\u062F\u0648\u062F</strong> \u0625\u0644\u0649 Study Studio.
+                </p>
+                <p style="margin:0;font-size:13px;color:#374151;">
+                  <strong>\u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0629:</strong> ${escapeHtml(expiryAr)}
+                </p>
+              </div>
+              ${ctaHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 28px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:11px;color:#6B7280;text-align:center;">
+              Pharma-Helper \xB7 Support : <span dir="ltr">@Chahine00</span>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+  const text2 = `F\xE9licitations ${params.fullName.trim() || "\xC9tudiant"} !
+Votre demande ${params.referenceCode} a \xE9t\xE9 approuv\xE9e. Votre acc\xE8s Pharma-Helper Pro est actif.
+Validit\xE9 : ${expiryFr}${params.adminNote?.trim() ? `
+Note : ${params.adminNote.trim()}` : ""}
+
+\u062A\u0645 \u062A\u0641\u0639\u064A\u0644 \u062D\u0633\u0627\u0628\u0643 Pro \u0628\u0646\u062C\u0627\u062D (\u0627\u0644\u0637\u0644\u0628: ${params.referenceCode}). \u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0629: ${expiryAr}
+${appUrl ? `${appUrl}#studio
+` : ""}`;
+  try {
+    const transporter = createTransporter(creds.user, creds.pass);
+    const info = await transporter.sendMail({
+      from: `"Pharma-Helper" <${creds.user}>`,
+      to: recipient,
+      subject: `Pharma-Helper Pro activ\xE9 (${stripHeaderNewlines(params.referenceCode)})`,
+      text: text2,
+      html
+    });
+    console.info("[mailer] Pro activation email sent:", {
+      messageId: info.messageId ?? null
+    });
+    return { sent: true };
+  } catch (err) {
+    const details = safeErrorDetails(err, creds.pass);
+    console.error("[mailer] Pro activation email failed:", details);
+    return { sent: false, error: details.message };
+  }
+}
+
+// src/server/services/subscription-service.ts
+var CONTACT_CHANNELS = ["telegram", "email", "phone", "other"];
+var REQUESTED_DURATIONS = ["1m", "3m", "semester", "year", "custom"];
+var createSubscriptionRequestSchema = z22.object({
+  contactChannel: z22.enum(CONTACT_CHANNELS).default("telegram"),
+  contactHandle: z22.string().trim().min(2, "Veuillez indiquer votre contact (Telegram, e-mail ou t\xE9l\xE9phone).").max(160, "Le contact est trop long."),
+  requestedDuration: z22.enum(REQUESTED_DURATIONS).optional().nullable(),
+  message: z22.string().trim().max(1e3, "Le message est trop long.").optional().nullable()
+});
+var approveSubscriptionSchema = z22.object({
+  durationDays: z22.number().int().min(1).max(3650).nullable(),
+  adminNote: z22.string().trim().max(500).optional().nullable()
+});
+var rejectSubscriptionSchema = z22.object({
+  adminNote: z22.string().trim().max(500).optional().nullable()
+});
+var directUserPlanSchema = z22.object({
+  planTier: z22.enum(["free", "pro"]),
+  durationDays: z22.number().int().min(1).max(3650).nullable().optional(),
+  proNotes: z22.string().trim().max(500).optional().nullable()
+});
+var SubscriptionError = class extends Error {
+  constructor(message, statusCode = 400, code = "SUBSCRIPTION_ERROR") {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+};
+var REF_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generateReferenceCode() {
+  let code = "";
+  for (let i = 0; i < 4; i += 1) {
+    code += REF_CODE_ALPHABET[crypto26.randomInt(0, REF_CODE_ALPHABET.length)];
+  }
+  return `PH-${code}`;
+}
+function computeExtendedProExpiry(currentExpiresAt, durationDays, now = /* @__PURE__ */ new Date()) {
+  if (durationDays === null) {
+    return null;
+  }
+  const existingMs = currentExpiresAt ? Date.parse(currentExpiresAt) : Number.NaN;
+  const baseMs = Number.isFinite(existingMs) && existingMs > now.getTime() ? existingMs : now.getTime();
+  return new Date(baseMs + durationDays * 24 * 60 * 60 * 1e3).toISOString();
+}
+var schemaReadyByConn = /* @__PURE__ */ new WeakMap();
+function ensureSubscriptionSchema(conn) {
+  const existing = schemaReadyByConn.get(conn);
+  if (existing) {
+    return existing;
+  }
+  const initPromise = (async () => {
+    const userCols = await conn.queryAll('PRAGMA table_info("users")');
+    const colNames = new Set(userCols.map((c) => String(c.name ?? "").toLowerCase()));
+    const additions = [
+      [
+        "plan_tier",
+        `ALTER TABLE "users" ADD COLUMN "plan_tier" text NOT NULL DEFAULT 'free' CHECK ("plan_tier" IN ('free', 'pro'))`
+      ],
+      ["pro_expires_at", 'ALTER TABLE "users" ADD COLUMN "pro_expires_at" text'],
+      ["pro_activated_at", 'ALTER TABLE "users" ADD COLUMN "pro_activated_at" text'],
+      ["pro_notes", 'ALTER TABLE "users" ADD COLUMN "pro_notes" text']
+    ];
+    let addedPlanTier = false;
+    for (const [colName, ddl] of additions) {
+      if (!colNames.has(colName)) {
+        try {
+          await conn.execute(ddl);
+          if (colName === "plan_tier") {
+            addedPlanTier = true;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          if (!/duplicate column name/i.test(msg)) {
+            throw err;
+          }
+        }
+      }
+    }
+    if (addedPlanTier) {
+      await conn.execute(
+        `UPDATE "users" SET "plan_tier" = 'pro' WHERE "plan" = 'pro' AND "plan_tier" = 'free'`
+      );
+    }
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "subscription_requests" (
+        "id" text PRIMARY KEY NOT NULL,
+        "reference_code" text NOT NULL UNIQUE,
+        "user_id" text NOT NULL,
+        "contact_channel" text NOT NULL CHECK ("contact_channel" IN ('telegram', 'email', 'phone', 'other')),
+        "contact_handle" text NOT NULL,
+        "requested_duration" text,
+        "message" text,
+        "status" text NOT NULL DEFAULT 'pending' CHECK ("status" IN ('pending', 'approved', 'rejected', 'cancelled')),
+        "admin_note" text,
+        "reviewed_by" text,
+        "reviewed_at" text,
+        "created_at" text NOT NULL,
+        "updated_at" text NOT NULL,
+        FOREIGN KEY ("user_id") REFERENCES "users"("id") ON UPDATE no action ON DELETE cascade
+      )
+    `);
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_subscription_requests_user_status" ON "subscription_requests" ("user_id", "status")'
+    );
+    await conn.execute(
+      'CREATE INDEX IF NOT EXISTS "idx_subscription_requests_status_created" ON "subscription_requests" ("status", "created_at" DESC)'
+    );
+  })().catch((err) => {
+    schemaReadyByConn.delete(conn);
+    throw err;
+  });
+  schemaReadyByConn.set(conn, initPromise);
+  return initPromise;
+}
+function toRequestDTO(row) {
+  return {
+    id: row.id,
+    referenceCode: row.referenceCode,
+    userId: row.userId,
+    contactChannel: row.contactChannel,
+    contactHandle: row.contactHandle,
+    requestedDuration: row.requestedDuration ?? null,
+    message: row.message ?? null,
+    status: row.status,
+    adminNote: row.adminNote ?? null,
+    reviewedBy: row.reviewedBy ?? null,
+    reviewedAt: row.reviewedAt ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt
+  };
+}
+var SubscriptionService = class {
+  constructor(conn, nowProvider = () => /* @__PURE__ */ new Date()) {
+    this.conn = conn;
+    this.nowProvider = nowProvider;
+  }
+  async getUserStatus(userId) {
+    await ensureSubscriptionSchema(this.conn);
+    const now = this.nowProvider();
+    const userRow = await withDbRetry(
+      () => this.conn.db.select({
+        id: users.id,
+        role: users.role,
+        plan: users.plan,
+        planTier: users.planTier,
+        proExpiresAt: users.proExpiresAt,
+        proActivatedAt: users.proActivatedAt,
+        dailyAiCount: users.dailyAiCount,
+        dailyAiDate: users.dailyAiDate
+      }).from(users).where(eq26(users.id, userId)).get()
+    );
+    if (!userRow) {
+      throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
+    }
+    const quota = computeUserQuota(userRow, now);
+    const pendingRow = await withDbRetry(
+      () => this.conn.db.select().from(subscriptionRequests).where(
+        and17(
+          eq26(subscriptionRequests.userId, userId),
+          eq26(subscriptionRequests.status, "pending")
+        )
+      ).orderBy(desc17(subscriptionRequests.createdAt)).get()
+    );
+    const latestRow = pendingRow ? pendingRow : await withDbRetry(
+      () => this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.userId, userId)).orderBy(desc17(subscriptionRequests.createdAt)).get()
+    );
+    return {
+      ...quota,
+      pendingRequest: pendingRow ? toRequestDTO(pendingRow) : null,
+      latestRequest: latestRow ? toRequestDTO(latestRow) : null
+    };
+  }
+  async createOrUpdatePendingRequest(userId, rawInput) {
+    await ensureSubscriptionSchema(this.conn);
+    const parsed = createSubscriptionRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new SubscriptionError(
+        parsed.error.issues[0]?.message ?? "Invalid subscription request data",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const nowIso = this.nowProvider().toISOString();
+    const { contactChannel, contactHandle, requestedDuration, message } = parsed.data;
+    const cleanedMessage = message && message.length > 0 ? message : null;
+    const existingPending = await withDbRetry(
+      () => this.conn.db.select().from(subscriptionRequests).where(
+        and17(
+          eq26(subscriptionRequests.userId, userId),
+          eq26(subscriptionRequests.status, "pending")
+        )
+      ).orderBy(desc17(subscriptionRequests.createdAt)).get()
+    );
+    if (existingPending) {
+      await withDbRetry(
+        () => this.conn.db.update(subscriptionRequests).set({
+          contactChannel,
+          contactHandle,
+          requestedDuration: requestedDuration ?? existingPending.requestedDuration ?? null,
+          message: cleanedMessage,
+          updatedAt: nowIso
+        }).where(
+          and17(
+            eq26(subscriptionRequests.id, existingPending.id),
+            eq26(subscriptionRequests.userId, userId)
+          )
+        ).run()
+      );
+      const refreshed = await withDbRetry(
+        () => this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, existingPending.id)).get()
+      );
+      return {
+        request: toRequestDTO(refreshed ?? { ...existingPending, updatedAt: nowIso }),
+        updatedExisting: true
+      };
+    }
+    const id = `subreq-${crypto26.randomUUID()}`;
+    let created;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const referenceCode = generateReferenceCode();
+      try {
+        await this.conn.db.insert(subscriptionRequests).values({
+          id,
+          referenceCode,
+          userId,
+          contactChannel,
+          contactHandle,
+          requestedDuration: requestedDuration ?? null,
+          message: cleanedMessage,
+          status: "pending",
+          createdAt: nowIso,
+          updatedAt: nowIso
+        }).run();
+        created = await this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, id)).get();
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!created) {
+      throw new SubscriptionError(
+        "Could not generate a unique reference code. Please retry.",
+        500,
+        "REFERENCE_CODE_COLLISION"
+      );
+    }
+    return {
+      request: toRequestDTO(created),
+      updatedExisting: false
+    };
+  }
+  async listAdminRequests(statusFilter = "all") {
+    await ensureSubscriptionSchema(this.conn);
+    const baseQuery = this.conn.db.select({
+      req: subscriptionRequests,
+      username: users.username,
+      email: users.email,
+      fullName: users.fullName,
+      planTier: users.planTier,
+      plan: users.plan,
+      proExpiresAt: users.proExpiresAt
+    }).from(subscriptionRequests).innerJoin(users, eq26(subscriptionRequests.userId, users.id));
+    const rows = statusFilter === "all" ? await withDbRetry(() => baseQuery.orderBy(desc17(subscriptionRequests.createdAt)).limit(200)) : await withDbRetry(
+      () => baseQuery.where(eq26(subscriptionRequests.status, statusFilter)).orderBy(desc17(subscriptionRequests.createdAt)).limit(200)
+    );
+    return rows.map(({ req, username, email, fullName, planTier, plan, proExpiresAt }) => ({
+      ...toRequestDTO(req),
+      username,
+      email: email ?? null,
+      fullName,
+      planTier: planTier === "pro" || plan === "pro" ? "pro" : "free",
+      proExpiresAt: proExpiresAt ?? null
+    }));
+  }
+  async approveRequest(requestId, adminUserId, rawInput) {
+    await ensureSubscriptionSchema(this.conn);
+    const parsed = approveSubscriptionSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new SubscriptionError(
+        parsed.error.issues[0]?.message ?? "Invalid approval payload",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const now = this.nowProvider();
+    const nowIso = now.toISOString();
+    const adminNote = parsed.data.adminNote?.trim() || null;
+    const txResult = await this.conn.runWriteTransaction(async (tx) => {
+      const reqRow = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      if (!reqRow) {
+        throw new SubscriptionError("Subscription request not found", 404, "REQUEST_NOT_FOUND");
+      }
+      if (reqRow.status !== "pending") {
+        throw new SubscriptionError(
+          `Request has already been ${reqRow.status}`,
+          409,
+          "REQUEST_ALREADY_REVIEWED"
+        );
+      }
+      const targetUser = await tx.select().from(users).where(eq26(users.id, reqRow.userId)).get();
+      if (!targetUser) {
+        throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
+      }
+      const newExpiry = computeExtendedProExpiry(
+        targetUser.proExpiresAt,
+        parsed.data.durationDays,
+        now
+      );
+      const updatedNotes = adminNote ?? targetUser.proNotes ?? null;
+      await tx.update(subscriptionRequests).set({
+        status: "approved",
+        adminNote,
+        reviewedBy: adminUserId,
+        reviewedAt: nowIso,
+        updatedAt: nowIso
+      }).where(eq26(subscriptionRequests.id, requestId)).run();
+      await tx.update(users).set({
+        plan: "pro",
+        planTier: "pro",
+        proActivatedAt: nowIso,
+        proExpiresAt: newExpiry,
+        proNotes: updatedNotes,
+        updatedAt: nowIso
+      }).where(eq26(users.id, targetUser.id)).run();
+      await tx.insert(auditLog).values({
+        id: `aud-${crypto26.randomUUID()}`,
+        actorUserId: adminUserId,
+        action: "subscription.request_approved",
+        targetType: "subscription_request",
+        targetId: requestId,
+        metadataJson: JSON.stringify({
+          userId: targetUser.id,
+          referenceCode: reqRow.referenceCode,
+          durationDays: parsed.data.durationDays,
+          proExpiresAt: newExpiry
+        })
+      }).run();
+      const updatedReq = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      return {
+        reqRow: updatedReq,
+        targetUser,
+        newExpiry
+      };
+    });
+    let emailSent = false;
+    if (txResult.targetUser.email) {
+      try {
+        const mailRes = await sendProActivatedEmail({
+          to: txResult.targetUser.email,
+          fullName: txResult.targetUser.fullName,
+          referenceCode: txResult.reqRow.referenceCode,
+          proExpiresAt: txResult.newExpiry,
+          adminNote,
+          locale: txResult.targetUser.preferredLocale === "ar" ? "ar" : "fr"
+        });
+        emailSent = mailRes.sent;
+        if (!mailRes.sent) {
+          console.error("[subscription] Pro activation email not sent:", {
+            requestId,
+            skipped: Boolean(mailRes.skipped),
+            error: mailRes.error ?? "unknown"
+          });
+        }
+      } catch (err) {
+        console.error(
+          "[subscription] Pro activation email error:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+    return {
+      request: {
+        ...toRequestDTO(txResult.reqRow),
+        username: txResult.targetUser.username,
+        email: txResult.targetUser.email ?? null,
+        fullName: txResult.targetUser.fullName,
+        planTier: "pro",
+        proExpiresAt: txResult.newExpiry
+      },
+      emailSent,
+      user: {
+        id: txResult.targetUser.id,
+        planTier: "pro",
+        proExpiresAt: txResult.newExpiry
+      }
+    };
+  }
+  async rejectRequest(requestId, adminUserId, rawInput) {
+    await ensureSubscriptionSchema(this.conn);
+    const parsed = rejectSubscriptionSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new SubscriptionError(
+        parsed.error.issues[0]?.message ?? "Invalid rejection payload",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const nowIso = this.nowProvider().toISOString();
+    const adminNote = parsed.data.adminNote?.trim() || null;
+    return this.conn.runWriteTransaction(async (tx) => {
+      const reqRow = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      if (!reqRow) {
+        throw new SubscriptionError("Subscription request not found", 404, "REQUEST_NOT_FOUND");
+      }
+      if (reqRow.status !== "pending") {
+        throw new SubscriptionError(
+          `Request has already been ${reqRow.status}`,
+          409,
+          "REQUEST_ALREADY_REVIEWED"
+        );
+      }
+      await tx.update(subscriptionRequests).set({
+        status: "rejected",
+        adminNote,
+        reviewedBy: adminUserId,
+        reviewedAt: nowIso,
+        updatedAt: nowIso
+      }).where(eq26(subscriptionRequests.id, requestId)).run();
+      await tx.insert(auditLog).values({
+        id: `aud-${crypto26.randomUUID()}`,
+        actorUserId: adminUserId,
+        action: "subscription.request_rejected",
+        targetType: "subscription_request",
+        targetId: requestId,
+        metadataJson: JSON.stringify({
+          userId: reqRow.userId,
+          referenceCode: reqRow.referenceCode
+        })
+      }).run();
+      const targetUser = await tx.select({
+        username: users.username,
+        email: users.email,
+        fullName: users.fullName,
+        planTier: users.planTier,
+        plan: users.plan,
+        proExpiresAt: users.proExpiresAt
+      }).from(users).where(eq26(users.id, reqRow.userId)).get();
+      const updatedReq = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      return {
+        ...toRequestDTO(updatedReq),
+        username: targetUser?.username ?? "unknown",
+        email: targetUser?.email ?? null,
+        fullName: targetUser?.fullName ?? "Unknown",
+        planTier: targetUser?.planTier === "pro" || targetUser?.plan === "pro" ? "pro" : "free",
+        proExpiresAt: targetUser?.proExpiresAt ?? null
+      };
+    });
+  }
+  async setUserPlanDirect(targetUserId, adminUserId, rawInput) {
+    await ensureSubscriptionSchema(this.conn);
+    const parsed = directUserPlanSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new SubscriptionError(
+        parsed.error.issues[0]?.message ?? "Invalid plan payload",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const now = this.nowProvider();
+    const nowIso = now.toISOString();
+    return this.conn.runWriteTransaction(async (tx) => {
+      const targetUser = await tx.select().from(users).where(eq26(users.id, targetUserId)).get();
+      if (!targetUser) {
+        throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
+      }
+      const isSettingPro = parsed.data.planTier === "pro";
+      const durationDays = parsed.data.durationDays === void 0 ? null : parsed.data.durationDays;
+      const newExpiry = isSettingPro ? durationDays === null ? null : computeExtendedProExpiry(null, durationDays, now) : null;
+      const proActivatedAt = isSettingPro ? nowIso : null;
+      const proNotes = parsed.data.proNotes !== void 0 ? parsed.data.proNotes?.trim() || null : isSettingPro ? targetUser.proNotes ?? null : null;
+      await tx.update(users).set({
+        plan: parsed.data.planTier,
+        planTier: parsed.data.planTier,
+        proActivatedAt,
+        proExpiresAt: newExpiry,
+        proNotes,
+        updatedAt: nowIso
+      }).where(eq26(users.id, targetUserId)).run();
+      await tx.insert(auditLog).values({
+        id: `aud-${crypto26.randomUUID()}`,
+        actorUserId: adminUserId,
+        action: "subscription.user_plan_updated",
+        targetType: "user",
+        targetId: targetUserId,
+        metadataJson: JSON.stringify({
+          planTier: parsed.data.planTier,
+          durationDays,
+          proExpiresAt: newExpiry
+        })
+      }).run();
+      const updated = await tx.select().from(users).where(eq26(users.id, targetUserId)).get();
+      const quota = computeUserQuota(updated, now);
+      return {
+        id: updated.id,
+        username: updated.username,
+        email: updated.email ?? null,
+        fullName: updated.fullName,
+        role: updated.role,
+        planTier: quota.rawPlanTier,
+        isPro: quota.isPro,
+        proExpiresAt: quota.proExpiresAt,
+        proActivatedAt: quota.proActivatedAt,
+        proNotes: updated.proNotes ?? null,
+        createdAt: updated.createdAt
+      };
+    });
+  }
+  async searchUsersForPlanAdmin(search) {
+    await ensureSubscriptionSchema(this.conn);
+    const now = this.nowProvider();
+    const cleaned = search.trim().toLowerCase();
+    const rows = cleaned ? await withDbRetry(
+      () => this.conn.db.select().from(users).where(
+        or6(
+          like4(sql9`lower(${users.username})`, `%${cleaned}%`),
+          like4(sql9`lower(coalesce(${users.email}, ''))`, `%${cleaned}%`),
+          like4(sql9`lower(${users.fullName})`, `%${cleaned}%`)
+        )
+      ).orderBy(desc17(users.createdAt)).limit(40)
+    ) : await withDbRetry(
+      () => this.conn.db.select().from(users).orderBy(desc17(users.createdAt)).limit(40)
+    );
+    return rows.map((row) => {
+      const quota = computeUserQuota(row, now);
+      return {
+        id: row.id,
+        username: row.username,
+        email: row.email ?? null,
+        fullName: row.fullName,
+        role: row.role,
+        planTier: quota.rawPlanTier,
+        isPro: quota.isPro,
+        proExpiresAt: quota.proExpiresAt,
+        proActivatedAt: quota.proActivatedAt,
+        proNotes: row.proNotes ?? null,
+        createdAt: row.createdAt
+      };
+    });
+  }
+};
+
+// src/server/routes/study-studio-routes.ts
 var MAX_PDF_BYTES = 10 * 1024 * 1024;
 var MAX_TEXT_CHARS = 6e4;
 var MAX_TITLE_CHARS = 200;
@@ -42351,50 +43314,50 @@ function getProviderOrder() {
 var DEFAULT_ITEM_COUNT = 10;
 var MAX_FOCUS_TOPIC_CHARS = 200;
 var MAX_RESOURCE_SUMMARY_CHARS = 12e3;
-var textSourceSchema = z22.object({
-  title: z22.string().trim().min(1).max(MAX_TITLE_CHARS),
-  moduleName: z22.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
-  text: z22.string().trim().min(1)
+var textSourceSchema = z23.object({
+  title: z23.string().trim().min(1).max(MAX_TITLE_CHARS),
+  moduleName: z23.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
+  text: z23.string().trim().min(1)
 });
-var resourceContextSchema = z22.object({
-  id: z22.string().trim().min(1).max(160),
-  title: z22.string().trim().min(1).max(240),
-  moduleName: z22.string().trim().max(160).optional().nullable(),
-  type: z22.string().trim().max(40).optional().nullable(),
-  fileFormat: z22.string().trim().max(20).optional().nullable(),
-  summaryMd: z22.string().max(MAX_RESOURCE_SUMMARY_CHARS).optional().nullable(),
-  isScanned: z22.boolean().optional()
+var resourceContextSchema = z23.object({
+  id: z23.string().trim().min(1).max(160),
+  title: z23.string().trim().min(1).max(240),
+  moduleName: z23.string().trim().max(160).optional().nullable(),
+  type: z23.string().trim().max(40).optional().nullable(),
+  fileFormat: z23.string().trim().max(20).optional().nullable(),
+  summaryMd: z23.string().max(MAX_RESOURCE_SUMMARY_CHARS).optional().nullable(),
+  isScanned: z23.boolean().optional()
 });
-var generateBodySchema = z22.object({
-  type: z22.enum(["mindmap", "flashcards", "quiz", "summary"]),
-  language: z22.enum(["mix", "fr", "ar", "en"]).optional(),
-  explanationLang: z22.enum(["mix", "fr", "ar", "en"]).optional(),
-  count: z22.number().int().min(3).max(20).optional(),
-  difficulty: z22.enum(["easy", "medium", "hard"]).optional().default("medium"),
-  focusTopic: z22.string().trim().max(MAX_FOCUS_TOPIC_CHARS).optional(),
+var generateBodySchema = z23.object({
+  type: z23.enum(["mindmap", "flashcards", "quiz", "summary"]),
+  language: z23.enum(["mix", "fr", "ar", "en"]).optional(),
+  explanationLang: z23.enum(["mix", "fr", "ar", "en"]).optional(),
+  count: z23.number().int().min(3).max(20).optional(),
+  difficulty: z23.enum(["easy", "medium", "hard"]).optional().default("medium"),
+  focusTopic: z23.string().trim().max(MAX_FOCUS_TOPIC_CHARS).optional(),
   resourceContext: resourceContextSchema.optional(),
-  regenerate: z22.boolean().optional().default(false)
+  regenerate: z23.boolean().optional().default(false)
 });
-var mindmapPayloadSchema = z22.object({
-  title: z22.string().trim().min(1),
-  markdown: z22.string().trim().min(1)
+var mindmapPayloadSchema = z23.object({
+  title: z23.string().trim().min(1),
+  markdown: z23.string().trim().min(1)
 });
-var summaryPayloadSchema = z22.object({
-  hookTitle: z22.string().trim().min(1),
-  storyIntro: z22.string().trim().min(1),
-  bigPicture: z22.string().trim().min(1),
-  keyTakeaways: z22.array(z22.string().trim().min(1)).min(3).max(6),
-  whyItMatters: z22.string().trim().min(1)
+var summaryPayloadSchema = z23.object({
+  hookTitle: z23.string().trim().min(1),
+  storyIntro: z23.string().trim().min(1),
+  bigPicture: z23.string().trim().min(1),
+  keyTakeaways: z23.array(z23.string().trim().min(1)).min(3).max(6),
+  whyItMatters: z23.string().trim().min(1)
 });
 function createFlashcardsPayloadSchema(targetCount) {
   const minCards = targetCount !== void 0 ? Math.max(3, targetCount - 2) : 10;
   const maxCards = targetCount !== void 0 ? Math.min(25, targetCount + 2) : 15;
-  return z22.object({
-    cards: z22.array(
-      z22.object({
-        front: z22.string().trim().min(1),
-        back: z22.string().trim().min(1),
-        tag: z22.string().trim().min(1)
+  return z23.object({
+    cards: z23.array(
+      z23.object({
+        front: z23.string().trim().min(1),
+        back: z23.string().trim().min(1),
+        tag: z23.string().trim().min(1)
       })
     ).min(minCards).max(maxCards)
   });
@@ -42402,14 +43365,14 @@ function createFlashcardsPayloadSchema(targetCount) {
 function createQuizPayloadSchema(targetCount) {
   const minQuestions = targetCount !== void 0 ? Math.max(3, targetCount - 2) : 8;
   const maxQuestions = targetCount !== void 0 ? Math.min(25, targetCount + 2) : 10;
-  return z22.object({
-    questions: z22.array(
-      z22.object({
-        question: z22.string().trim().min(1),
-        options: z22.array(z22.string().trim().min(1)).length(4),
-        correctIndex: z22.number().int().min(0).max(3),
-        explanation: z22.string().trim().min(1),
-        sourceQuote: z22.string().trim().min(1)
+  return z23.object({
+    questions: z23.array(
+      z23.object({
+        question: z23.string().trim().min(1),
+        options: z23.array(z23.string().trim().min(1)).length(4),
+        correctIndex: z23.number().int().min(0).max(3),
+        explanation: z23.string().trim().min(1),
+        sourceQuote: z23.string().trim().min(1)
       })
     ).min(minQuestions).max(maxQuestions)
   });
@@ -42456,7 +43419,7 @@ function getErrorStatus(err) {
   return void 0;
 }
 function isTransientGenerationError(err) {
-  if (err instanceof z22.ZodError || err instanceof SyntaxError) {
+  if (err instanceof z23.ZodError || err instanceof SyntaxError) {
     return false;
   }
   const status = getErrorStatus(err);
@@ -42472,7 +43435,7 @@ function isTransientGenerationError(err) {
   );
 }
 function formatFallbackReason(err, timeoutMs = EXTERNAL_PROVIDER_TIMEOUT_MS) {
-  if (err instanceof z22.ZodError) {
+  if (err instanceof z23.ZodError) {
     const summary = err.issues.slice(0, 3).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ");
     return `schema validation failed (${summary})`;
   }
@@ -42861,14 +43824,14 @@ function ensurePdfCanvasPolyfills() {
   }
   if (typeof g.DOMPoint === "undefined") {
     g.DOMPoint = class DOMPoint {
-      constructor(x = 0, y = 0, z27 = 0, w = 1) {
+      constructor(x = 0, y = 0, z28 = 0, w = 1) {
         this.x = 0;
         this.y = 0;
         this.z = 0;
         this.w = 1;
         this.x = x;
         this.y = y;
-        this.z = z27;
+        this.z = z28;
         this.w = w;
       }
     };
@@ -43080,7 +44043,7 @@ function createTableInitializer(conn) {
   return () => {
     if (!initPromise) {
       initPromise = (async () => {
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE TABLE IF NOT EXISTS study_sources (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -43091,15 +44054,15 @@ function createTableInitializer(conn) {
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
         `);
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_sources_user_hash
           ON study_sources (user_id, source_hash)
         `);
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE INDEX IF NOT EXISTS idx_study_sources_user_created
           ON study_sources (user_id, created_at)
         `);
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE TABLE IF NOT EXISTS study_artifacts (
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
@@ -43109,13 +44072,13 @@ function createTableInitializer(conn) {
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
         `);
-        const tableMeta = await conn.db.all(sql9`
+        const tableMeta = await conn.db.all(sql10`
           SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_artifacts'
         `);
         const createSql = tableMeta[0]?.sql ?? "";
         if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'") || !createSql.includes("'mix'"))) {
           await conn.runWriteTransaction(async (tx) => {
-            await tx.run(sql9`
+            await tx.run(sql10`
               CREATE TABLE IF NOT EXISTS study_artifacts_new (
                 id TEXT PRIMARY KEY,
                 source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
@@ -43125,19 +44088,19 @@ function createTableInitializer(conn) {
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
               )
             `);
-            await tx.run(sql9`
+            await tx.run(sql10`
               INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
               SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
             `);
-            await tx.run(sql9`DROP TABLE study_artifacts`);
-            await tx.run(sql9`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+            await tx.run(sql10`DROP TABLE study_artifacts`);
+            await tx.run(sql10`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
           });
         }
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_artifacts_source_type_lang
           ON study_artifacts (source_id, type, language)
         `);
-        await conn.db.run(sql9`
+        await conn.db.run(sql10`
           CREATE INDEX IF NOT EXISTS idx_study_artifacts_source
           ON study_artifacts (source_id)
         `);
@@ -43149,9 +44112,10 @@ function createTableInitializer(conn) {
     return initPromise;
   };
 }
-function createStudyStudioRouter(conn) {
+function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new Date()) {
   const router = express.Router();
   const ensureTables = createTableInitializer(conn);
+  const burstRateLimiter = new SlidingWindowRateLimiter(12, 60 * 1e3);
   router.use(requireAuth);
   router.use((_req, res, next) => {
     ensureTables().then(
@@ -43211,7 +44175,7 @@ function createStudyStudioRouter(conn) {
           sourceHash: studySources.sourceHash,
           createdAt: studySources.createdAt,
           extractedText: studySources.extractedText
-        }).from(studySources).where(and17(eq26(studySources.userId, userId), eq26(studySources.sourceHash, sourceHash))).limit(1);
+        }).from(studySources).where(and18(eq27(studySources.userId, userId), eq27(studySources.sourceHash, sourceHash))).limit(1);
         if (existingRows.length > 0) {
           const existing = existingRows[0];
           res.status(200).json({
@@ -43227,9 +44191,9 @@ function createStudyStudioRouter(conn) {
           });
           return;
         }
-        const isUnlimitedSourceUser = req.currentUser.plan === "pro" || req.currentUser.role === "admin";
+        const isUnlimitedSourceUser = Boolean(req.currentUser.isPro) || Boolean(req.currentUser.isAdmin);
         if (!isUnlimitedSourceUser) {
-          const countRows = await conn.db.select({ count: sql9`count(*)` }).from(studySources).where(eq26(studySources.userId, userId));
+          const countRows = await conn.db.select({ count: sql10`count(*)` }).from(studySources).where(eq27(studySources.userId, userId));
           const currentCount = Number(countRows[0]?.count ?? 0);
           if (currentCount >= FREE_MAX_SOURCES) {
             res.status(403).json({
@@ -43260,7 +44224,7 @@ function createStudyStudioRouter(conn) {
             sourceHash: studySources.sourceHash,
             createdAt: studySources.createdAt,
             extractedText: studySources.extractedText
-          }).from(studySources).where(and17(eq26(studySources.userId, userId), eq26(studySources.sourceHash, sourceHash))).limit(1)
+          }).from(studySources).where(and18(eq27(studySources.userId, userId), eq27(studySources.sourceHash, sourceHash))).limit(1)
         );
         const stored = storedRows[0];
         if (stored && stored.id !== id) {
@@ -43302,9 +44266,9 @@ function createStudyStudioRouter(conn) {
         title: studySources.title,
         moduleName: studySources.moduleName,
         sourceHash: studySources.sourceHash,
-        textLength: sql9`length(${studySources.extractedText})`,
+        textLength: sql10`length(${studySources.extractedText})`,
         createdAt: studySources.createdAt
-      }).from(studySources).where(eq26(studySources.userId, userId)).orderBy(desc17(studySources.createdAt));
+      }).from(studySources).where(eq27(studySources.userId, userId)).orderBy(desc18(studySources.createdAt));
       if (rows.length === 0) {
         res.json({ sources: [] });
         return;
@@ -43373,22 +44337,26 @@ function createStudyStudioRouter(conn) {
         const normalizedFocus = focusTopic?.trim() || void 0;
         const hasCustomSettings = Boolean(resourceContext?.summaryMd?.trim()) || (type === "flashcards" || type === "quiz") && (count !== void 0 && count !== DEFAULT_ITEM_COUNT || difficulty !== "medium" || Boolean(normalizedFocus));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
+        await ensureSubscriptionSchema(conn);
         const userRows = await withDbRetry(
           () => conn.db.select({
             id: users.id,
             role: users.role,
             plan: users.plan,
+            planTier: users.planTier,
+            proExpiresAt: users.proExpiresAt,
+            proActivatedAt: users.proActivatedAt,
             dailyAiCount: users.dailyAiCount,
             dailyAiDate: users.dailyAiDate
-          }).from(users).where(eq26(users.id, userId)).limit(1)
+          }).from(users).where(eq27(users.id, userId)).limit(1)
         );
         const dbUser = userRows[0];
         if (!dbUser) {
           res.status(401).json({ error: "Authentication required." });
           return;
         }
-        const initialQuota = computeUserQuota(dbUser);
-        const isUnlimitedUser = initialQuota.plan === "pro" || dbUser.role === "admin";
+        const initialQuota = computeUserQuota(dbUser, nowProvider());
+        const isUnlimitedUser = initialQuota.isPro || initialQuota.isAdmin;
         if (!isUnlimitedUser && (type === "flashcards" || type === "quiz") && count !== void 0 && count > FREE_MAX_ITEMS) {
           res.status(403).json({
             error: `Le plan Gratuit est limit\xE9 \xE0 ${FREE_MAX_ITEMS} \xE9l\xE9ments par g\xE9n\xE9ration. Passez en Pro pour g\xE9n\xE9rer jusqu\u2019\xE0 20 \xE9l\xE9ments.`,
@@ -43403,7 +44371,7 @@ function createStudyStudioRouter(conn) {
             title: studySources.title,
             moduleName: studySources.moduleName,
             extractedText: studySources.extractedText
-          }).from(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId))).limit(1)
+          }).from(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId))).limit(1)
         );
         if (sourceRows.length === 0) {
           res.status(404).json({ error: "Study source not found." });
@@ -43418,10 +44386,10 @@ function createStudyStudioRouter(conn) {
               payloadJson: studyArtifacts.payloadJson,
               createdAt: studyArtifacts.createdAt
             }).from(studyArtifacts).where(
-              and17(
-                eq26(studyArtifacts.sourceId, sourceId),
-                eq26(studyArtifacts.type, type),
-                eq26(studyArtifacts.language, language)
+              and18(
+                eq27(studyArtifacts.sourceId, sourceId),
+                eq27(studyArtifacts.type, type),
+                eq27(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -43445,10 +44413,19 @@ function createStudyStudioRouter(conn) {
             corruptedCacheFound = true;
           }
         }
-        if (!isUnlimitedUser && initialQuota.dailyAiUsed >= FREE_DAILY_AI_LIMIT) {
+        const burst = burstRateLimiter.check(`studio-gen:${userId}`);
+        if (!burst.allowed) {
+          res.setHeader("Retry-After", String(burst.retryAfterSeconds));
+          res.status(429).json({
+            error: "Trop de requ\xEAtes en peu de temps. Veuillez patienter quelques secondes.",
+            code: "STUDIO_BURST_RATE_LIMITED"
+          });
+          return;
+        }
+        if (!isUnlimitedUser && initialQuota.usedToday >= FREE_DAILY_AI_LIMIT) {
           res.status(429).json({
             error: `Limite quotidienne atteinte (${FREE_DAILY_AI_LIMIT}/${FREE_DAILY_AI_LIMIT} g\xE9n\xE9rations IA aujourd\u2019hui). Revenez demain ou activez le plan Pro pour un acc\xE8s illimit\xE9.`,
-            code: "FREE_DAILY_AI_LIMIT_REACHED",
+            code: "STUDIO_DAILY_QUOTA_REACHED",
             usage: initialQuota
           });
           return;
@@ -43591,7 +44568,7 @@ function createStudyStudioRouter(conn) {
             });
             return;
           }
-          if (lastError instanceof z22.ZodError) {
+          if (lastError instanceof z23.ZodError) {
             const summary = lastError.issues.slice(0, 3).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ");
             console.error(`[study-studio] AI output schema validation failed: ${summary}`);
             res.status(502).json({
@@ -43618,10 +44595,10 @@ function createStudyStudioRouter(conn) {
         if (shouldBypassCache || corruptedCacheFound) {
           const existingRows = await withDbRetry(
             () => conn.db.select({ id: studyArtifacts.id }).from(studyArtifacts).where(
-              and17(
-                eq26(studyArtifacts.sourceId, sourceId),
-                eq26(studyArtifacts.type, type),
-                eq26(studyArtifacts.language, language)
+              and18(
+                eq27(studyArtifacts.sourceId, sourceId),
+                eq27(studyArtifacts.type, type),
+                eq27(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -43631,7 +44608,7 @@ function createStudyStudioRouter(conn) {
               () => conn.db.update(studyArtifacts).set({
                 payloadJson,
                 createdAt
-              }).where(and17(eq26(studyArtifacts.id, savedId), eq26(studyArtifacts.sourceId, sourceId)))
+              }).where(and18(eq27(studyArtifacts.id, savedId), eq27(studyArtifacts.sourceId, sourceId)))
             );
             responseStatus = 200;
             responseCached = false;
@@ -43652,10 +44629,10 @@ function createStudyStudioRouter(conn) {
                 payloadJson: studyArtifacts.payloadJson,
                 createdAt: studyArtifacts.createdAt
               }).from(studyArtifacts).where(
-                and17(
-                  eq26(studyArtifacts.sourceId, sourceId),
-                  eq26(studyArtifacts.type, type),
-                  eq26(studyArtifacts.language, language)
+                and18(
+                  eq27(studyArtifacts.sourceId, sourceId),
+                  eq27(studyArtifacts.type, type),
+                  eq27(studyArtifacts.language, language)
                 )
               ).limit(1)
             );
@@ -43665,7 +44642,7 @@ function createStudyStudioRouter(conn) {
               savedCreatedAt = stored.createdAt;
               if (stored.id !== artifactId) {
                 await withDbRetry(
-                  () => conn.db.update(studyArtifacts).set({ payloadJson, createdAt }).where(and17(eq26(studyArtifacts.id, stored.id), eq26(studyArtifacts.sourceId, sourceId)))
+                  () => conn.db.update(studyArtifacts).set({ payloadJson, createdAt }).where(and18(eq27(studyArtifacts.id, stored.id), eq27(studyArtifacts.sourceId, sourceId)))
                 );
                 savedCreatedAt = createdAt;
                 responseStatus = 200;
@@ -43689,10 +44666,10 @@ function createStudyStudioRouter(conn) {
               payloadJson: studyArtifacts.payloadJson,
               createdAt: studyArtifacts.createdAt
             }).from(studyArtifacts).where(
-              and17(
-                eq26(studyArtifacts.sourceId, sourceId),
-                eq26(studyArtifacts.type, type),
-                eq26(studyArtifacts.language, language)
+              and18(
+                eq27(studyArtifacts.sourceId, sourceId),
+                eq27(studyArtifacts.type, type),
+                eq27(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -43709,24 +44686,30 @@ function createStudyStudioRouter(conn) {
         }
         let updatedQuota = initialQuota;
         if (shouldIncrementQuota) {
-          const today = getTodayUtcDate();
+          const today = getAlgiersDateString(nowProvider());
           const updatedUsers = await withDbRetry(
             () => conn.db.update(users).set({
-              dailyAiCount: sql9`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
+              dailyAiCount: sql10`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
               dailyAiDate: today,
               updatedAt: createdAt
-            }).where(eq26(users.id, userId)).returning({
+            }).where(eq27(users.id, userId)).returning({
               dailyAiCount: users.dailyAiCount,
               dailyAiDate: users.dailyAiDate
             })
           );
           const updatedRow = updatedUsers[0];
-          updatedQuota = computeUserQuota({
-            role: dbUser.role,
-            plan: dbUser.plan,
-            dailyAiCount: updatedRow ? Number(updatedRow.dailyAiCount ?? 0) : dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1,
-            dailyAiDate: updatedRow?.dailyAiDate ?? today
-          });
+          updatedQuota = computeUserQuota(
+            {
+              role: dbUser.role,
+              plan: dbUser.plan,
+              planTier: dbUser.planTier,
+              proExpiresAt: dbUser.proExpiresAt,
+              proActivatedAt: dbUser.proActivatedAt,
+              dailyAiCount: updatedRow ? Number(updatedRow.dailyAiCount ?? 0) : dbUser.dailyAiDate === today ? Number(dbUser.dailyAiCount ?? 0) + 1 : 1,
+              dailyAiDate: updatedRow?.dailyAiDate ?? today
+            },
+            nowProvider()
+          );
         }
         res.status(responseStatus).json({
           cached: responseCached,
@@ -43760,13 +44743,13 @@ function createStudyStudioRouter(conn) {
         res.status(400).json({ error: "Invalid source ID." });
         return;
       }
-      const existing = await conn.db.select({ id: studySources.id }).from(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId))).limit(1);
+      const existing = await conn.db.select({ id: studySources.id }).from(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId))).limit(1);
       if (existing.length === 0) {
         res.status(404).json({ error: "Study source not found." });
         return;
       }
-      await conn.db.delete(studyArtifacts).where(eq26(studyArtifacts.sourceId, sourceId));
-      await conn.db.delete(studySources).where(and17(eq26(studySources.id, sourceId), eq26(studySources.userId, userId)));
+      await conn.db.delete(studyArtifacts).where(eq27(studyArtifacts.sourceId, sourceId));
+      await conn.db.delete(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId)));
       res.json({ ok: true, id: sourceId });
     } catch (err) {
       console.error("[study-studio] Failed to delete study source:", err);
@@ -43776,228 +44759,9 @@ function createStudyStudioRouter(conn) {
   return router;
 }
 
-// src/server/services/mailer.ts
-import nodemailer from "nodemailer";
-var DEFAULT_PRODUCTION_APP_URL = "https://pharma-helper.vercel.app";
-function cleanEnvValue(raw) {
-  if (!raw) return "";
-  let value = raw.trim();
-  if (value.length >= 2 && (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'"))) {
-    value = value.slice(1, -1).trim();
-  }
-  return value;
-}
-function getGmailCredentials() {
-  const user = cleanEnvValue(process.env.GMAIL_USER);
-  const pass = cleanEnvValue(process.env.GMAIL_APP_PASSWORD).replace(/\s+/g, "");
-  if (!user || !pass) {
-    console.error("[mailer] Gmail SMTP not configured:", {
-      hasGmailUser: Boolean(user),
-      hasGmailAppPassword: Boolean(pass),
-      vercelEnv: process.env.VERCEL_ENV ?? null
-    });
-    return null;
-  }
-  return { user, pass };
-}
-function escapeHtml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function stripHeaderNewlines(value) {
-  return value.replace(/[\r\n]+/g, " ").trim();
-}
-function safeErrorDetails(err, pass) {
-  const raw = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
-  const redacted = pass ? raw.split(pass).join("[REDACTED]") : raw;
-  const errObj = err && typeof err === "object" ? err : {};
-  return {
-    message: redacted.slice(0, 300),
-    code: typeof errObj.code === "string" ? errObj.code : null,
-    responseCode: typeof errObj.responseCode === "number" ? errObj.responseCode : null,
-    command: typeof errObj.command === "string" ? errObj.command : null
-  };
-}
-function createTransporter(user, pass) {
-  return nodemailer.createTransport({
-    host: "smtp.gmail.com",
-    port: 465,
-    secure: true,
-    auth: { user, pass },
-    connectionTimeout: 8e3,
-    greetingTimeout: 8e3,
-    socketTimeout: 1e4
-  });
-}
-function normalizeOrigin(raw) {
-  const cleaned = cleanEnvValue(raw).replace(/\/+$/, "");
-  if (!cleaned) return null;
-  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
-  try {
-    const parsed = new URL(withScheme);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.origin;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-function getSafeAppUrl() {
-  return normalizeOrigin(process.env.APP_URL) ?? normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL) ?? normalizeOrigin(process.env.VERCEL_URL) ?? (process.env.VERCEL === "1" || process.env.VERCEL_ENV === "production" ? DEFAULT_PRODUCTION_APP_URL : null);
-}
-async function sendWelcomeEmail(params) {
-  const creds = getGmailCredentials();
-  if (!creds) {
-    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
-  }
-  const recipient = stripHeaderNewlines(params.to);
-  if (!recipient || !recipient.includes("@")) {
-    console.error("[mailer] Welcome email skipped: invalid recipient email");
-    return { sent: false, skipped: true, error: "INVALID_RECIPIENT" };
-  }
-  const safeName = escapeHtml(params.fullName.trim() || "\xC9tudiant");
-  const appUrl = getSafeAppUrl();
-  const ctaHtml = appUrl ? `<div style="margin:28px 0 12px;text-align:center;">
-         <a href="${escapeHtml(appUrl)}" style="display:inline-block;background:#801831;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 26px;border-radius:8px;">
-           Acc\xE9der \xE0 Pharma-Helper
-         </a>
-       </div>` : "";
-  const html = `<!DOCTYPE html>
-<html lang="${params.locale === "ar" ? "ar" : "fr"}">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Bienvenue sur Pharma-Helper</title>
-</head>
-<body style="margin:0;padding:0;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F3F4F6;padding:32px 16px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:12px;overflow:hidden;">
-          <tr>
-            <td style="background:#801831;padding:22px 28px;color:#FFFFFF;">
-              <div style="font-size:18px;font-weight:700;letter-spacing:-0.01em;">Pharma-Helper</div>
-              <div style="font-size:12px;opacity:0.88;margin-top:4px;">Plateforme acad\xE9mique de r\xE9vision en pharmacie</div>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:28px;">
-              <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#111827;">Bienvenue, ${safeName}&nbsp;!</h1>
-              <p style="margin:0 0 14px;font-size:14px;line-height:1.65;color:#374151;">
-                Votre compte <strong>Pharma-Helper</strong> est pr\xEAt. Vous pouvez d\xE8s maintenant r\xE9viser vos modules par ann\xE9e, vous entra\xEEner sur les QCM et QROC, simuler vos examens et g\xE9n\xE9rer des fiches d'\xE9tude avec Study Studio.
-              </p>
-              <hr style="border:none;border-top:1px solid #E5E7EB;margin:22px 0;" />
-              <div dir="rtl" style="text-align:right;font-family:Tahoma,'Segoe UI',Arial,sans-serif;">
-                <h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:#111827;">\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643\u060C ${safeName}</h2>
-                <p style="margin:0 0 12px;font-size:14px;line-height:1.8;color:#374151;">
-                  \u062D\u0633\u0627\u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 <strong>Pharma-Helper</strong> \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646. \u064A\u0645\u0643\u0646\u0643 \u0627\u0644\u0628\u062F\u0621 \u0641\u064A \u0645\u0631\u0627\u062C\u0639\u0629 \u0627\u0644\u062F\u0631\u0648\u0633\u060C \u0627\u0644\u062A\u062F\u0631\u0628 \u0639\u0644\u0649 \u0623\u0633\u0626\u0644\u0629 QCM \u0648 QROC\u060C \u0645\u062D\u0627\u0643\u0627\u0629 \u0627\u0644\u0627\u0645\u062A\u062D\u0627\u0646\u0627\u062A\u060C \u0648\u0625\u0646\u0634\u0627\u0621 \u0645\u0644\u062E\u0635\u0627\u062A\u0643 \u0627\u0644\u062F\u0631\u0627\u0633\u064A\u0629 \u0639\u0628\u0631 Study Studio.
-                </p>
-              </div>
-              ${ctaHtml}
-              <p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#6B7280;">
-                Si vous n'\xEAtes pas \xE0 l'origine de cette inscription, vous pouvez ignorer cet e-mail en toute s\xE9curit\xE9.
-              </p>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:14px 28px;background:#F9FAFB;border-top:1px solid #E5E7EB;font-size:11px;color:#6B7280;text-align:center;">
-              Pharma-Helper \xB7 Bon courage dans vos \xE9tudes
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
-  const text2 = `Bienvenue, ${params.fullName.trim() || "\xC9tudiant"} !
-
-Votre compte Pharma-Helper est pr\xEAt.
-\u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643 \u0639\u0644\u0649 \u0645\u0646\u0635\u0629 Pharma-Helper\u060C \u062D\u0633\u0627\u0628\u0643 \u062C\u0627\u0647\u0632 \u0627\u0644\u0622\u0646.${appUrl ? `
-
-${appUrl}` : ""}
-`;
-  try {
-    const transporter = createTransporter(creds.user, creds.pass);
-    const info = await transporter.sendMail({
-      from: `"Pharma-Helper" <${creds.user}>`,
-      to: recipient,
-      subject: "Bienvenue sur Pharma-Helper \u2014 \u0645\u0631\u062D\u0628\u0627\u064B \u0628\u0643",
-      text: text2,
-      html
-    });
-    console.info("[mailer] Welcome email sent:", {
-      messageId: info.messageId ?? null,
-      acceptedCount: Array.isArray(info.accepted) ? info.accepted.length : 0
-    });
-    return { sent: true };
-  } catch (err) {
-    const details = safeErrorDetails(err, creds.pass);
-    console.error("[mailer] Welcome email failed:", details);
-    return { sent: false, error: details.message };
-  }
-}
-async function sendContactForwardEmail(params) {
-  const creds = getGmailCredentials();
-  if (!creds) {
-    return { sent: false, skipped: true, error: "GMAIL_NOT_CONFIGURED" };
-  }
-  const safeSubject = stripHeaderNewlines(params.subject).slice(0, 140) || "Support";
-  const safeReplyTo = stripHeaderNewlines(params.email);
-  const safeNameHtml = escapeHtml(params.name);
-  const safeEmailHtml = escapeHtml(params.email);
-  const safeSubjectHtml = escapeHtml(safeSubject);
-  const safeMessageHtml = escapeHtml(params.message).replace(/\r?\n/g, "<br />");
-  const safeUserHtml = params.userId ? escapeHtml(params.userId) : "Visiteur non connect\xE9";
-  const html = `<!DOCTYPE html>
-<html lang="fr">
-<head><meta charset="utf-8" /></head>
-<body style="margin:0;padding:24px;background:#F3F4F6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
-  <div style="max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;overflow:hidden;">
-    <div style="background:#801831;color:#FFFFFF;padding:16px 22px;font-weight:700;">Nouveau message Contact \u2014 Pharma-Helper</div>
-    <div style="padding:22px;font-size:14px;line-height:1.6;">
-      <p style="margin:0 0 8px;"><strong>Nom :</strong> ${safeNameHtml}</p>
-      <p style="margin:0 0 8px;"><strong>E-mail :</strong> ${safeEmailHtml}</p>
-      <p style="margin:0 0 8px;"><strong>Sujet :</strong> ${safeSubjectHtml}</p>
-      <p style="margin:0 0 14px;"><strong>Compte :</strong> ${safeUserHtml}</p>
-      <div style="padding:14px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;color:#1F2937;">
-        ${safeMessageHtml}
-      </div>
-    </div>
-  </div>
-</body>
-</html>`;
-  const text2 = `Nom: ${params.name}
-Email: ${params.email}
-Sujet: ${safeSubject}
-Compte: ${params.userId ?? "Visiteur"}
-
-${params.message}
-`;
-  try {
-    const transporter = createTransporter(creds.user, creds.pass);
-    const info = await transporter.sendMail({
-      from: `"Pharma-Helper Support" <${creds.user}>`,
-      to: creds.user,
-      replyTo: safeReplyTo,
-      subject: `[Contact] ${safeSubject}`,
-      text: text2,
-      html
-    });
-    console.info("[mailer] Contact email sent:", {
-      messageId: info.messageId ?? null
-    });
-    return { sent: true };
-  } catch (err) {
-    const details = safeErrorDetails(err, creds.pass);
-    console.error("[mailer] Contact forward email failed:", details);
-    return { sent: false, error: details.message };
-  }
-}
-
 // src/server/services/google-oauth.ts
-import crypto26 from "node:crypto";
-import { z as z23 } from "zod";
+import crypto27 from "node:crypto";
+import { z as z24 } from "zod";
 var GOOGLE_OAUTH_COOKIE_NAME = "ph_google_oauth";
 var DEFAULT_PRODUCTION_APP_URL2 = "https://pharma-helper.vercel.app";
 function cleanEnvValue2(raw) {
@@ -44127,25 +44891,42 @@ function sanitizePublicEmail(raw) {
   }
   return trimmed.slice(0, 160);
 }
+var DEFAULT_TELEGRAM_URL = "https://t.me/Chahine00";
+var DEFAULT_TELEGRAM_HANDLE = "@Chahine00";
 function getPublicSupportConfig(req) {
+  const configuredTelegramUrl = sanitizePublicExternalUrl(process.env.CONTACT_TELEGRAM_URL);
+  const telegramUrl = configuredTelegramUrl ?? DEFAULT_TELEGRAM_URL;
+  let telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+  if (configuredTelegramUrl) {
+    try {
+      const parsed = new URL(configuredTelegramUrl);
+      const seg = parsed.pathname.replace(/^\/+|\/+$/g, "").split("/")[0];
+      if (seg && /^[A-Za-z0-9_]{3,64}$/.test(seg)) {
+        telegramHandle = `@${seg}`;
+      }
+    } catch {
+      telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+    }
+  }
   return {
     googleEnabled: isGoogleOAuthConfigured(req),
-    contactEmail: sanitizePublicEmail(process.env.CONTACT_EMAIL) ?? sanitizePublicEmail(process.env.GMAIL_USER),
+    contactEmail: sanitizePublicEmail(process.env.PUBLIC_CONTACT_EMAIL) ?? sanitizePublicEmail(process.env.CONTACT_EMAIL) ?? sanitizePublicEmail(process.env.GMAIL_USER),
     whatsappUrl: sanitizePublicExternalUrl(process.env.CONTACT_WHATSAPP_URL),
-    telegramUrl: sanitizePublicExternalUrl(process.env.CONTACT_TELEGRAM_URL),
+    telegramUrl,
+    telegramHandle,
     instagramUrl: sanitizePublicExternalUrl(process.env.CONTACT_INSTAGRAM_URL)
   };
 }
-var contactMessageSchema = z23.object({
-  name: z23.string().trim().min(2, "Name is required").max(100, "Name is too long"),
-  email: z23.string().trim().email("Invalid email address").max(160, "Email is too long"),
-  subject: z23.string().trim().min(2, "Subject is required").max(140, "Subject is too long"),
-  message: z23.string().trim().min(10, "Message must be at least 10 characters").max(3e3, "Message is too long")
+var contactMessageSchema = z24.object({
+  name: z24.string().trim().min(2, "Name is required").max(100, "Name is too long"),
+  email: z24.string().trim().email("Invalid email address").max(160, "Email is too long"),
+  subject: z24.string().trim().min(2, "Subject is required").max(140, "Subject is too long"),
+  message: z24.string().trim().min(10, "Message must be at least 10 characters").max(3e3, "Message is too long")
 });
 function createOAuthStateAndPkce() {
-  const state = crypto26.randomBytes(24).toString("base64url");
-  const codeVerifier = crypto26.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = crypto27.randomBytes(24).toString("base64url");
+  const codeVerifier = crypto27.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto27.createHash("sha256").update(codeVerifier).digest("base64url");
   return { state, codeVerifier, codeChallenge };
 }
 function appendSetCookie(res, cookieValue) {
@@ -44212,11 +44993,11 @@ function verifyOAuthState(expected, received) {
   if (a.length === 0 || a.length !== b.length) {
     return false;
   }
-  return crypto26.timingSafeEqual(a, b);
+  return crypto27.timingSafeEqual(a, b);
 }
-var schemaReadyByConn = /* @__PURE__ */ new WeakMap();
+var schemaReadyByConn2 = /* @__PURE__ */ new WeakMap();
 function ensureAuthAndContactSchema(conn) {
-  const existing = schemaReadyByConn.get(conn);
+  const existing = schemaReadyByConn2.get(conn);
   if (existing) {
     return existing;
   }
@@ -44255,21 +45036,21 @@ function ensureAuthAndContactSchema(conn) {
       'CREATE INDEX IF NOT EXISTS "idx_contact_messages_email" ON "contact_messages" ("email")'
     );
   })().catch((err) => {
-    schemaReadyByConn.delete(conn);
+    schemaReadyByConn2.delete(conn);
     throw err;
   });
-  schemaReadyByConn.set(conn, initPromise);
+  schemaReadyByConn2.set(conn, initPromise);
   return initPromise;
 }
 
 // src/server/routes/revision-hub-routes.ts
 import { Router } from "express";
-import { z as z25 } from "zod";
+import { z as z26 } from "zod";
 
 // src/server/services/revision-hub-service.ts
-import crypto28 from "node:crypto";
-import { and as and18, asc as asc12, desc as desc18, eq as eq27, inArray as inArray20, or as or6, sql as sql10 } from "drizzle-orm";
-import { z as z24 } from "zod";
+import crypto29 from "node:crypto";
+import { and as and19, asc as asc12, desc as desc19, eq as eq28, inArray as inArray20, or as or7, sql as sql11 } from "drizzle-orm";
+import { z as z25 } from "zod";
 
 // src/lib/googleDriveUrl.ts
 var DRIVE_FILE_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
@@ -44446,7 +45227,7 @@ function sortRevisionResourcesByTab(items, tab) {
 }
 
 // src/server/services/revision-hub-sync.ts
-import crypto27 from "node:crypto";
+import crypto28 from "node:crypto";
 function normalizeTitleKey(raw) {
   return normalizeForClassification(
     String(raw ?? "").replace(/\.(pdf|pptx?|docx?|html?)$/i, "")
@@ -44686,7 +45467,7 @@ async function syncExistingContentToRevisionHub(conn, opts) {
     const { examYear, sessionType } = detectExamMeta(candidate.type, candidate.examText ?? title);
     const extractedNum = extractNumericOrder(candidate.examText ?? title, candidate.type).groupNum;
     const chapterOrder = extractedNum !== null ? extractedNum : Math.max(0, Math.floor(candidate.chapterOrder ?? 0));
-    const id = `rr-${crypto27.randomUUID()}`;
+    const id = `rr-${crypto28.randomUUID()}`;
     await conn.execute(
       `INSERT INTO "revision_resources" (
         "id", "module_id", "type", "title", "chapter_order",
@@ -45122,54 +45903,54 @@ var RevisionHubError = class extends Error {
     this.code = code;
   }
 };
-var revisionResourceTypeSchema = z24.enum(["cours", "td", "tp", "exam", "qcm_bank"]);
-var revisionSessionTypeSchema = z24.enum(["normale", "rattrapage"]);
-var revisionFileFormatSchema = z24.enum(["pdf", "pptx", "docx", "html", "other"]);
-var revisionSemesterSchema = z24.enum(["S1", "S2", "annual"]);
-var revisionProgressStatusSchema = z24.enum(["todo", "done"]);
-var revisionQuestionModeSchema = z24.enum(["all", "errors", "bookmarks"]);
-var progressUpsertSchema = z24.object({
-  resourceId: z24.string().trim().min(1).max(160),
+var revisionResourceTypeSchema = z25.enum(["cours", "td", "tp", "exam", "qcm_bank"]);
+var revisionSessionTypeSchema = z25.enum(["normale", "rattrapage"]);
+var revisionFileFormatSchema = z25.enum(["pdf", "pptx", "docx", "html", "other"]);
+var revisionSemesterSchema = z25.enum(["S1", "S2", "annual"]);
+var revisionProgressStatusSchema = z25.enum(["todo", "done"]);
+var revisionQuestionModeSchema = z25.enum(["all", "errors", "bookmarks"]);
+var progressUpsertSchema = z25.object({
+  resourceId: z25.string().trim().min(1).max(160),
   status: revisionProgressStatusSchema
 });
-var adminCreateModuleSchema = z24.object({
-  slug: z24.string().trim().min(2).max(80).regex(/^[a-z0-9-]+$/, "Slug may only contain lowercase letters, numbers, and hyphens"),
-  name: z24.string().trim().min(2).max(160),
-  nameAr: z24.string().trim().max(160).optional(),
-  code: z24.string().trim().min(2).max(40).optional(),
-  yearLevel: z24.coerce.number().int().min(1).max(6),
+var adminCreateModuleSchema = z25.object({
+  slug: z25.string().trim().min(2).max(80).regex(/^[a-z0-9-]+$/, "Slug may only contain lowercase letters, numbers, and hyphens"),
+  name: z25.string().trim().min(2).max(160),
+  nameAr: z25.string().trim().max(160).optional(),
+  code: z25.string().trim().min(2).max(40).optional(),
+  yearLevel: z25.coerce.number().int().min(1).max(6),
   semester: revisionSemesterSchema.default("S1"),
-  coefficient: z24.coerce.number().min(0).max(50).nullable().optional(),
-  hoursCours: z24.coerce.number().int().min(0).max(1e3).nullable().optional(),
-  hoursTd: z24.coerce.number().int().min(0).max(1e3).nullable().optional(),
-  sortOrder: z24.coerce.number().int().min(0).max(1e4).default(0)
+  coefficient: z25.coerce.number().min(0).max(50).nullable().optional(),
+  hoursCours: z25.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  hoursTd: z25.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  sortOrder: z25.coerce.number().int().min(0).max(1e4).default(0)
 });
 var adminUpdateModuleSchema = adminCreateModuleSchema.partial().refine(
   (data) => Object.keys(data).length > 0,
   "At least one field must be provided"
 );
-var adminCreateResourceSchema = z24.object({
-  moduleId: z24.string().trim().min(1).max(160),
+var adminCreateResourceSchema = z25.object({
+  moduleId: z25.string().trim().min(1).max(160),
   type: revisionResourceTypeSchema,
-  title: z24.string().trim().min(2).max(240),
-  chapterOrder: z24.coerce.number().int().min(0).max(1e4).default(0),
-  examYear: z24.coerce.number().int().min(1980).max(2100).nullable().optional(),
+  title: z25.string().trim().min(2).max(240),
+  chapterOrder: z25.coerce.number().int().min(0).max(1e4).default(0),
+  examYear: z25.coerce.number().int().min(1980).max(2100).nullable().optional(),
   sessionType: revisionSessionTypeSchema.nullable().optional(),
-  fileUrl: z24.string().trim().min(1).max(2048),
-  correctionUrl: z24.string().trim().max(2048).nullable().optional().or(z24.literal("")),
+  fileUrl: z25.string().trim().min(1).max(2048),
+  correctionUrl: z25.string().trim().max(2048).nullable().optional().or(z25.literal("")),
   fileFormat: revisionFileFormatSchema.default("pdf"),
-  fileSizeMb: z24.coerce.number().min(0).max(5e3).nullable().optional(),
-  isScanned: z24.boolean().default(false),
-  isExternalShared: z24.boolean().default(false),
-  summaryMd: z24.string().max(1e5).nullable().optional(),
-  isPublished: z24.boolean().default(true)
+  fileSizeMb: z25.coerce.number().min(0).max(5e3).nullable().optional(),
+  isScanned: z25.boolean().default(false),
+  isExternalShared: z25.boolean().default(false),
+  summaryMd: z25.string().max(1e5).nullable().optional(),
+  isPublished: z25.boolean().default(true)
 });
-var adminUpdateResourceSchema = adminCreateResourceSchema.omit({ moduleId: true }).partial().extend({ moduleId: z24.string().trim().min(1).max(160).optional() }).refine((data) => Object.keys(data).length > 0, "At least one field must be provided");
-var revisionQuestionsQuerySchema = z24.object({
-  moduleId: z24.string().trim().min(1).max(160).optional(),
-  resourceId: z24.string().trim().min(1).max(160).optional(),
+var adminUpdateResourceSchema = adminCreateResourceSchema.omit({ moduleId: true }).partial().extend({ moduleId: z25.string().trim().min(1).max(160).optional() }).refine((data) => Object.keys(data).length > 0, "At least one field must be provided");
+var revisionQuestionsQuerySchema = z25.object({
+  moduleId: z25.string().trim().min(1).max(160).optional(),
+  resourceId: z25.string().trim().min(1).max(160).optional(),
   mode: revisionQuestionModeSchema.default("all"),
-  limit: z24.coerce.number().int().min(1).max(200).default(50)
+  limit: z25.coerce.number().int().min(1).max(200).default(50)
 });
 function slugifyModuleName(raw) {
   const normalized = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
@@ -45214,9 +45995,9 @@ async function backfillMissingModuleSlugs(conn) {
   }
   return updated;
 }
-var schemaReadyByConn2 = /* @__PURE__ */ new WeakMap();
+var schemaReadyByConn3 = /* @__PURE__ */ new WeakMap();
 function ensureRevisionHubSchema(conn) {
-  const existing = schemaReadyByConn2.get(conn);
+  const existing = schemaReadyByConn3.get(conn);
   if (existing) {
     return existing;
   }
@@ -45334,10 +46115,10 @@ function ensureRevisionHubSchema(conn) {
       console.error("[revision-hub-sync] Auto-sync failed during schema initialization:", syncErr);
     }
   })().catch((err) => {
-    schemaReadyByConn2.delete(conn);
+    schemaReadyByConn3.delete(conn);
     throw err;
   });
-  schemaReadyByConn2.set(conn, initPromise);
+  schemaReadyByConn3.set(conn, initPromise);
   return initPromise;
 }
 function mapSemesterStatus(row) {
@@ -45384,7 +46165,7 @@ var RevisionHubService = class {
   }
   async listModulesWithStats(userId, yearLevel) {
     await ensureRevisionHubSchema(this.conn);
-    const moduleRows = await this.conn.db.select().from(modules).where(and18(eq27(modules.studyYear, yearLevel), eq27(modules.isActive, true))).orderBy(asc12(modules.sortOrder), asc12(modules.titleFr)).all();
+    const moduleRows = await this.conn.db.select().from(modules).where(and19(eq28(modules.studyYear, yearLevel), eq28(modules.isActive, true))).orderBy(asc12(modules.sortOrder), asc12(modules.titleFr)).all();
     if (moduleRows.length === 0) {
       return { year: yearLevel, modules: [] };
     }
@@ -45392,33 +46173,33 @@ var RevisionHubService = class {
     const resourceCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
       type: revisionResources.type,
-      count: sql10`count(*)`
+      count: sql11`count(*)`
     }).from(revisionResources).where(
-      and18(inArray20(revisionResources.moduleId, moduleIds), eq27(revisionResources.isPublished, true))
+      and19(inArray20(revisionResources.moduleId, moduleIds), eq28(revisionResources.isPublished, true))
     ).groupBy(revisionResources.moduleId, revisionResources.type).all();
     const completedCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
-      count: sql10`count(*)`
-    }).from(userResourceProgress).innerJoin(revisionResources, eq27(userResourceProgress.resourceId, revisionResources.id)).where(
-      and18(
-        eq27(userResourceProgress.userId, userId),
-        eq27(userResourceProgress.status, "done"),
-        eq27(revisionResources.isPublished, true),
+      count: sql11`count(*)`
+    }).from(userResourceProgress).innerJoin(revisionResources, eq28(userResourceProgress.resourceId, revisionResources.id)).where(
+      and19(
+        eq28(userResourceProgress.userId, userId),
+        eq28(userResourceProgress.status, "done"),
+        eq28(revisionResources.isPublished, true),
         inArray20(revisionResources.moduleId, moduleIds)
       )
     ).groupBy(revisionResources.moduleId).all();
     const questionCounts = await this.conn.db.select({
       moduleId: questions.moduleId,
-      count: sql10`count(*)`
-    }).from(questions).where(and18(inArray20(questions.moduleId, moduleIds), eq27(questions.status, "published"))).groupBy(questions.moduleId).all();
+      count: sql11`count(*)`
+    }).from(questions).where(and19(inArray20(questions.moduleId, moduleIds), eq28(questions.status, "published"))).groupBy(questions.moduleId).all();
     const userQuestionAgg = await this.conn.db.select({
       moduleId: questions.moduleId,
-      totalCorrect: sql10`coalesce(sum(${userQuestionState.correctCount}), 0)`,
-      totalWrong: sql10`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
-      wrongQuestionsCount: sql10`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
-      bookmarkedCount: sql10`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
-    }).from(userQuestionState).innerJoin(questions, eq27(userQuestionState.questionId, questions.id)).where(
-      and18(eq27(userQuestionState.userId, userId), inArray20(questions.moduleId, moduleIds))
+      totalCorrect: sql11`coalesce(sum(${userQuestionState.correctCount}), 0)`,
+      totalWrong: sql11`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
+      wrongQuestionsCount: sql11`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
+      bookmarkedCount: sql11`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
+    }).from(userQuestionState).innerJoin(questions, eq28(userQuestionState.questionId, questions.id)).where(
+      and19(eq28(userQuestionState.userId, userId), inArray20(questions.moduleId, moduleIds))
     ).groupBy(questions.moduleId).all();
     const resourceCountMap = /* @__PURE__ */ new Map();
     for (const row of resourceCounts) {
@@ -45493,26 +46274,26 @@ var RevisionHubService = class {
     const normalized = slugOrCode.trim();
     const lowered = normalized.toLowerCase();
     const mod = await this.conn.db.select().from(modules).where(
-      or6(
-        eq27(modules.slug, lowered),
-        eq27(modules.slug, normalized),
-        eq27(modules.code, normalized.toUpperCase()),
-        eq27(modules.code, normalized),
-        eq27(modules.id, normalized)
+      or7(
+        eq28(modules.slug, lowered),
+        eq28(modules.slug, normalized),
+        eq28(modules.code, normalized.toUpperCase()),
+        eq28(modules.code, normalized),
+        eq28(modules.id, normalized)
       )
     ).get();
     if (!mod) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    const resourceFilter = includeUnpublished ? eq27(revisionResources.moduleId, mod.id) : and18(eq27(revisionResources.moduleId, mod.id), eq27(revisionResources.isPublished, true));
-    const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc12(revisionResources.chapterOrder), desc18(revisionResources.examYear), asc12(revisionResources.title)).all();
+    const resourceFilter = includeUnpublished ? eq28(revisionResources.moduleId, mod.id) : and19(eq28(revisionResources.moduleId, mod.id), eq28(revisionResources.isPublished, true));
+    const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc12(revisionResources.chapterOrder), desc19(revisionResources.examYear), asc12(revisionResources.title)).all();
     const resourceIds = resourceRows.map((r) => r.id);
     const progressMap = /* @__PURE__ */ new Map();
     const linkedQuestionCountMap = /* @__PURE__ */ new Map();
     if (resourceIds.length > 0) {
       const progressRows = await this.conn.db.select().from(userResourceProgress).where(
-        and18(
-          eq27(userResourceProgress.userId, userId),
+        and19(
+          eq28(userResourceProgress.userId, userId),
           inArray20(userResourceProgress.resourceId, resourceIds)
         )
       ).all();
@@ -45525,11 +46306,11 @@ var RevisionHubService = class {
       }
       const qCounts = await this.conn.db.select({
         resourceId: questions.resourceId,
-        count: sql10`count(*)`
+        count: sql11`count(*)`
       }).from(questions).where(
-        and18(
+        and19(
           inArray20(questions.resourceId, resourceIds),
-          eq27(questions.status, "published")
+          eq28(questions.status, "published")
         )
       ).groupBy(questions.resourceId).all();
       for (const row of qCounts) {
@@ -45599,9 +46380,9 @@ var RevisionHubService = class {
     if (!trimmed) {
       throw new RevisionHubError("Resource ID is required", 400, "INVALID_RESOURCE_ID");
     }
-    const conditions = [eq27(revisionResources.id, trimmed)];
+    const conditions = [eq28(revisionResources.id, trimmed)];
     if (!includeUnpublished) {
-      conditions.push(eq27(revisionResources.isPublished, true));
+      conditions.push(eq28(revisionResources.isPublished, true));
     }
     const row = await this.conn.db.select({
       id: revisionResources.id,
@@ -45625,7 +46406,7 @@ var RevisionHubService = class {
       examYear: revisionResources.examYear,
       sessionType: revisionResources.sessionType,
       isPublished: revisionResources.isPublished
-    }).from(revisionResources).innerJoin(modules, eq27(revisionResources.moduleId, modules.id)).where(and18(...conditions)).get();
+    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).get();
     if (!row) {
       throw new RevisionHubError("Resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -45661,14 +46442,14 @@ var RevisionHubService = class {
     }
     const pattern = `%${trimmed.replace(/[%_]/g, "")}%`;
     const conditions = [
-      eq27(modules.isActive, true),
-      sql10`lower(${revisionResources.title}) like lower(${pattern})`
+      eq28(modules.isActive, true),
+      sql11`lower(${revisionResources.title}) like lower(${pattern})`
     ];
     if (yearLevel !== void 0) {
-      conditions.push(eq27(modules.studyYear, yearLevel));
+      conditions.push(eq28(modules.studyYear, yearLevel));
     }
     if (!includeUnpublished) {
-      conditions.push(eq27(revisionResources.isPublished, true));
+      conditions.push(eq28(revisionResources.isPublished, true));
     }
     const rows = await this.conn.db.select({
       id: revisionResources.id,
@@ -45681,7 +46462,7 @@ var RevisionHubService = class {
       moduleCode: modules.code,
       moduleName: modules.titleFr,
       yearLevel: modules.studyYear
-    }).from(revisionResources).innerJoin(modules, eq27(revisionResources.moduleId, modules.id)).where(and18(...conditions)).orderBy(asc12(revisionResources.chapterOrder), asc12(revisionResources.title)).limit(12).all();
+    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).orderBy(asc12(revisionResources.chapterOrder), asc12(revisionResources.title)).limit(12).all();
     return {
       results: rows.map((r) => ({
         id: r.id,
@@ -45706,7 +46487,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq27(revisionResources.id, parsed.data.resourceId)).get();
+    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq28(revisionResources.id, parsed.data.resourceId)).get();
     if (!resource) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -45744,34 +46525,34 @@ var RevisionHubService = class {
       );
     }
     const { moduleId, resourceId, mode, limit } = parsed.data;
-    const baseConditions = [eq27(questions.status, "published")];
-    if (moduleId) baseConditions.push(eq27(questions.moduleId, moduleId));
-    if (resourceId) baseConditions.push(eq27(questions.resourceId, resourceId));
+    const baseConditions = [eq28(questions.status, "published")];
+    if (moduleId) baseConditions.push(eq28(questions.moduleId, moduleId));
+    if (resourceId) baseConditions.push(eq28(questions.resourceId, resourceId));
     let rows;
     if (mode === "errors") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
-        and18(
-          eq27(userQuestionState.questionId, questions.id),
-          eq27(userQuestionState.userId, userId)
+        and19(
+          eq28(userQuestionState.questionId, questions.id),
+          eq28(userQuestionState.userId, userId)
         )
-      ).where(and18(...baseConditions, sql10`${userQuestionState.wrongCount} > 0`)).orderBy(desc18(userQuestionState.wrongCount), desc18(userQuestionState.lastAttemptAt)).limit(limit).all();
+      ).where(and19(...baseConditions, sql11`${userQuestionState.wrongCount} > 0`)).orderBy(desc19(userQuestionState.wrongCount), desc19(userQuestionState.lastAttemptAt)).limit(limit).all();
     } else if (mode === "bookmarks") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
-        and18(
-          eq27(userQuestionState.questionId, questions.id),
-          eq27(userQuestionState.userId, userId)
+        and19(
+          eq28(userQuestionState.questionId, questions.id),
+          eq28(userQuestionState.userId, userId)
         )
-      ).where(and18(...baseConditions, eq27(userQuestionState.isBookmarked, true))).orderBy(desc18(userQuestionState.lastAttemptAt), desc18(questions.updatedAt)).limit(limit).all();
+      ).where(and19(...baseConditions, eq28(userQuestionState.isBookmarked, true))).orderBy(desc19(userQuestionState.lastAttemptAt), desc19(questions.updatedAt)).limit(limit).all();
     } else {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).leftJoin(
         userQuestionState,
-        and18(
-          eq27(userQuestionState.questionId, questions.id),
-          eq27(userQuestionState.userId, userId)
+        and19(
+          eq28(userQuestionState.questionId, questions.id),
+          eq28(userQuestionState.userId, userId)
         )
-      ).where(and18(...baseConditions)).orderBy(asc12(questions.createdAt)).limit(limit).all();
+      ).where(and19(...baseConditions)).orderBy(asc12(questions.createdAt)).limit(limit).all();
     }
     const qIds = rows.map((r) => r.question.id);
     const optionsByQuestion = /* @__PURE__ */ new Map();
@@ -45815,12 +46596,12 @@ var RevisionHubService = class {
   }
   async toggleBookmark(userId, questionId) {
     await ensureRevisionHubSchema(this.conn);
-    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq27(questions.id, questionId)).get();
+    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq28(questions.id, questionId)).get();
     if (!question) {
       throw new RevisionHubError("Question not found", 404, "QUESTION_NOT_FOUND");
     }
     const existing = await this.conn.db.select().from(userQuestionState).where(
-      and18(eq27(userQuestionState.userId, userId), eq27(userQuestionState.questionId, questionId))
+      and19(eq28(userQuestionState.userId, userId), eq28(userQuestionState.questionId, questionId))
     ).get();
     const nextBookmarked = !Boolean(existing?.isBookmarked);
     await this.conn.db.insert(userQuestionState).values({
@@ -45854,7 +46635,7 @@ var RevisionHubService = class {
     }
     const data = parsed.data;
     const code = (data.code ?? data.slug).toUpperCase();
-    const id = `mod-${crypto28.randomUUID()}`;
+    const id = `mod-${crypto29.randomUUID()}`;
     const semCols = semesterToColumns(data.semester);
     try {
       await this.conn.db.insert(modules).values({
@@ -45884,7 +46665,7 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const created = await this.conn.db.select().from(modules).where(eq27(modules.id, id)).get();
+    const created = await this.conn.db.select().from(modules).where(eq28(modules.id, id)).get();
     return formatModuleDto(created);
   }
   async adminUpdateModule(moduleId, input) {
@@ -45897,7 +46678,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(modules).where(eq27(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select().from(modules).where(eq28(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
@@ -45925,7 +46706,7 @@ var RevisionHubService = class {
     if (data.hoursTd !== void 0) updates.hoursTd = data.hoursTd;
     if (data.sortOrder !== void 0) updates.sortOrder = data.sortOrder;
     try {
-      await this.conn.db.update(modules).set(updates).where(eq27(modules.id, moduleId)).run();
+      await this.conn.db.update(modules).set(updates).where(eq28(modules.id, moduleId)).run();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "");
       if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
@@ -45937,16 +46718,16 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const updated = await this.conn.db.select().from(modules).where(eq27(modules.id, moduleId)).get();
+    const updated = await this.conn.db.select().from(modules).where(eq28(modules.id, moduleId)).get();
     return formatModuleDto(updated);
   }
   async adminDeleteModule(moduleId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    await this.conn.db.delete(modules).where(eq27(modules.id, moduleId)).run();
+    await this.conn.db.delete(modules).where(eq28(modules.id, moduleId)).run();
     return { deleted: true, id: moduleId };
   }
   async adminCreateResource(input) {
@@ -45960,13 +46741,13 @@ var RevisionHubService = class {
       );
     }
     const data = parsed.data;
-    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, data.moduleId)).get();
+    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, data.moduleId)).get();
     if (!mod) {
       throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
     }
     const parsedFile = safeParseDrive(data.fileUrl, "fileUrl");
     const parsedCorrection = data.correctionUrl && data.correctionUrl.trim().length > 0 ? safeParseDrive(data.correctionUrl, "correctionUrl") : null;
-    const id = `rres-${crypto28.randomUUID()}`;
+    const id = `rres-${crypto29.randomUUID()}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await this.conn.db.insert(revisionResources).values({
       id,
@@ -45989,7 +46770,7 @@ var RevisionHubService = class {
       createdAt: nowIso,
       updatedAt: nowIso
     }).run();
-    const created = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, id)).get();
+    const created = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, id)).get();
     return created;
   }
   async adminUpdateResource(resourceId, input) {
@@ -46002,13 +46783,13 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
     const data = parsed.data;
     if (data.moduleId !== void 0) {
-      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq27(modules.id, data.moduleId)).get();
+      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, data.moduleId)).get();
       if (!mod) {
         throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
       }
@@ -46042,17 +46823,17 @@ var RevisionHubService = class {
     if (data.isExternalShared !== void 0) updates.isExternalShared = data.isExternalShared;
     if (data.summaryMd !== void 0) updates.summaryMd = data.summaryMd;
     if (data.isPublished !== void 0) updates.isPublished = data.isPublished;
-    await this.conn.db.update(revisionResources).set(updates).where(eq27(revisionResources.id, resourceId)).run();
-    const updated = await this.conn.db.select().from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    await this.conn.db.update(revisionResources).set(updates).where(eq28(revisionResources.id, resourceId)).run();
+    const updated = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
     return updated;
   }
   async adminDeleteResource(resourceId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq27(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
-    await this.conn.db.delete(revisionResources).where(eq27(revisionResources.id, resourceId)).run();
+    await this.conn.db.delete(revisionResources).where(eq28(revisionResources.id, resourceId)).run();
     return { deleted: true, id: resourceId };
   }
   async adminSyncExistingContent() {
@@ -46080,7 +46861,7 @@ function handleError(res, err, label) {
   console.error(`[revision-hub ${label}]`, err instanceof Error ? err.message : String(err));
   res.status(500).json({ error: "Internal server error" });
 }
-var yearQuerySchema = z25.coerce.number().int().min(1).max(6).default(2);
+var yearQuerySchema = z26.coerce.number().int().min(1).max(6).default(2);
 function createRevisionHubRouter(conn) {
   const router = Router();
   const service = new RevisionHubService(conn);
@@ -46274,16 +47055,176 @@ function createRevisionHubRouter(conn) {
   return router;
 }
 
-// server.ts
-dotenv.config();
-var PORT = process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT ? Number(process.env.DEFAULT_APP_PORT) || 3e3 : Number(process.env.PORT) || 3e3;
+// src/server/routes/subscription-routes.ts
+import express2 from "express";
 function asyncRoute(handler2) {
   return (req, res, next) => {
     Promise.resolve(handler2(req, res, next)).catch(next);
   };
 }
+function handleError2(res, err, fallbackLabel) {
+  if (err instanceof SubscriptionError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  console.error(`[subscription-routes] ${fallbackLabel}:`, err);
+  res.status(500).json({ error: "Internal server error" });
+}
+function createSubscriptionRouter(conn, options) {
+  const router = express2.Router();
+  const service = new SubscriptionService(conn, options?.nowProvider);
+  const requestRateLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1e3);
+  const adminActionRateLimiter = new SlidingWindowRateLimiter(60, 5 * 60 * 1e3);
+  router.get(
+    "/subscription/status",
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      try {
+        const status = await service.getUserStatus(req.currentUser.id);
+        res.setHeader("Cache-Control", "no-store");
+        res.json(status);
+      } catch (err) {
+        handleError2(res, err, "status failed");
+      }
+    })
+  );
+  router.post(
+    "/subscription/requests",
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      const userId = req.currentUser.id;
+      const limit = requestRateLimiter.check(`subreq:${userId}`);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: "Too many requests, please wait before submitting again.",
+          code: "RATE_LIMITED"
+        });
+        return;
+      }
+      try {
+        const result = await service.createOrUpdatePendingRequest(userId, req.body);
+        res.status(result.updatedExisting ? 200 : 201).json(result);
+      } catch (err) {
+        handleError2(res, err, "create request failed");
+      }
+    })
+  );
+  router.get(
+    "/admin/subscription/requests",
+    requirePermission("admin:console"),
+    asyncRoute(async (req, res) => {
+      const rawStatus = typeof req.query.status === "string" ? req.query.status.trim().toLowerCase() : "all";
+      const allowed = /* @__PURE__ */ new Set(["all", "pending", "approved", "rejected", "cancelled"]);
+      const status = allowed.has(rawStatus) ? rawStatus : "all";
+      try {
+        const requests = await service.listAdminRequests(status);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({ requests });
+      } catch (err) {
+        handleError2(res, err, "admin list requests failed");
+      }
+    })
+  );
+  router.get(
+    "/admin/subscription/users",
+    requirePermission("admin:console"),
+    asyncRoute(async (req, res) => {
+      const search = typeof req.query.search === "string" ? req.query.search : "";
+      try {
+        const usersList = await service.searchUsersForPlanAdmin(search);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({ users: usersList });
+      } catch (err) {
+        handleError2(res, err, "admin search users failed");
+      }
+    })
+  );
+  router.post(
+    "/admin/subscription/requests/:id/approve",
+    requirePermission("admin:console"),
+    asyncRoute(async (req, res) => {
+      const adminId = req.currentUser.id;
+      const limit = adminActionRateLimiter.check(`subadmin:${adminId}`);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        res.status(429).json({ error: "Too many requests", code: "RATE_LIMITED" });
+        return;
+      }
+      const requestId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+      if (!requestId) {
+        res.status(400).json({ error: "Invalid request ID", code: "VALIDATION_ERROR" });
+        return;
+      }
+      try {
+        const result = await service.approveRequest(requestId, adminId, req.body);
+        res.json(result);
+      } catch (err) {
+        handleError2(res, err, "approve request failed");
+      }
+    })
+  );
+  router.post(
+    "/admin/subscription/requests/:id/reject",
+    requirePermission("admin:console"),
+    asyncRoute(async (req, res) => {
+      const adminId = req.currentUser.id;
+      const limit = adminActionRateLimiter.check(`subadmin:${adminId}`);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        res.status(429).json({ error: "Too many requests", code: "RATE_LIMITED" });
+        return;
+      }
+      const requestId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+      if (!requestId) {
+        res.status(400).json({ error: "Invalid request ID", code: "VALIDATION_ERROR" });
+        return;
+      }
+      try {
+        const request = await service.rejectRequest(requestId, adminId, req.body);
+        res.json({ request });
+      } catch (err) {
+        handleError2(res, err, "reject request failed");
+      }
+    })
+  );
+  router.post(
+    "/admin/users/:id/plan",
+    requirePermission("admin:console"),
+    asyncRoute(async (req, res) => {
+      const adminId = req.currentUser.id;
+      const limit = adminActionRateLimiter.check(`subadmin:${adminId}`);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        res.status(429).json({ error: "Too many requests", code: "RATE_LIMITED" });
+        return;
+      }
+      const targetUserId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+      if (!targetUserId) {
+        res.status(400).json({ error: "Invalid user ID", code: "VALIDATION_ERROR" });
+        return;
+      }
+      try {
+        const user = await service.setUserPlanDirect(targetUserId, adminId, req.body);
+        res.json({ user });
+      } catch (err) {
+        handleError2(res, err, "direct plan update failed");
+      }
+    })
+  );
+  return router;
+}
+
+// server.ts
+dotenv.config();
+var PORT = process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT ? Number(process.env.DEFAULT_APP_PORT) || 3e3 : Number(process.env.PORT) || 3e3;
+function asyncRoute2(handler2) {
+  return (req, res, next) => {
+    Promise.resolve(handler2(req, res, next)).catch(next);
+  };
+}
 async function createApiApp(conn, options) {
-  const app = express2();
+  const app = express3();
   app.set("trust proxy", true);
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -46365,7 +47306,7 @@ async function createApiApp(conn, options) {
     }
   })();
   let lastDevLoginTrace = null;
-  app.use(express2.json({ limit: "6mb" }));
+  app.use(express3.json({ limit: "6mb" }));
   app.use(cookieParser());
   app.use("/api/auth", (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -46378,22 +47319,24 @@ async function createApiApp(conn, options) {
   app.use("/api", verifyCsrfOrigin);
   app.use(
     "/api",
-    asyncRoute(async (req, _res, next) => {
+    asyncRoute2(async (req, _res, next) => {
       if (req.path === "/health") {
         next();
         return;
       }
       await ensureAuthAndContactSchema(conn);
       await ensureRevisionHubSchema(conn);
+      await ensureSubscriptionSchema(conn);
       next();
     })
   );
   app.use("/api", attachCurrentUser(authService));
-  app.use("/api/studio", createStudyStudioRouter(conn));
+  app.use("/api/studio", createStudyStudioRouter(conn, options?.nowProvider));
   app.use("/api", createRevisionHubRouter(conn));
+  app.use("/api", createSubscriptionRouter(conn, { nowProvider: options?.nowProvider }));
   app.get(
     "/api/health",
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       const dbConfig = conn.config;
       const connectivity = await conn.verifyConnectivity();
       let walMode = null;
@@ -46433,7 +47376,7 @@ async function createApiApp(conn, options) {
   );
   app.get(
     "/api/auth/setup-status",
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({
         adminClaimed: await authService.isAdminClaimed()
       });
@@ -46441,7 +47384,7 @@ async function createApiApp(conn, options) {
   );
   app.post(
     "/api/auth/claim-admin",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = authRateLimiter.check(`claim:${req.ip ?? "unknown"}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -46468,7 +47411,7 @@ async function createApiApp(conn, options) {
   );
   app.post(
     "/api/auth/register",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = authRateLimiter.check(`register:${req.ip ?? "unknown"}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -46516,7 +47459,7 @@ async function createApiApp(conn, options) {
   });
   app.post(
     "/api/contact",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = contactRateLimiter.check(`contact:${req.ip ?? "unknown"}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -46535,7 +47478,7 @@ async function createApiApp(conn, options) {
         return;
       }
       await ensureAuthAndContactSchema(conn);
-      const id = `msg-${crypto29.randomUUID()}`;
+      const id = `msg-${crypto30.randomUUID()}`;
       const userId = req.currentUser?.id ?? null;
       await conn.db.insert(contactMessages).values({
         id,
@@ -46587,7 +47530,7 @@ async function createApiApp(conn, options) {
     authUrl.searchParams.set("prompt", "select_account");
     res.redirect(302, authUrl.toString());
   });
-  const handleGoogleOAuthCallback = asyncRoute(async (req, res) => {
+  const handleGoogleOAuthCallback = asyncRoute2(async (req, res) => {
     const stored = readAndClearGoogleOAuthStateCookie(req, res);
     const providerError = typeof req.query.error === "string" ? req.query.error : null;
     if (providerError) {
@@ -46730,7 +47673,7 @@ async function createApiApp(conn, options) {
   app.get("/api/auth/google/callback/", handleGoogleOAuthCallback);
   app.post(
     "/api/auth/login",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = authRateLimiter.check(`login:${req.ip ?? "unknown"}`);
       const reqDiag = isDevDiagnosticsEnabled ? getSessionCookieDiagnostics(req) : null;
       if (!limit.allowed) {
@@ -46860,7 +47803,7 @@ async function createApiApp(conn, options) {
   );
   app.post(
     "/api/auth/logout",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const tokensToRevoke = req.sessionTokens && req.sessionTokens.length > 0 ? req.sessionTokens : req.sessionToken ? [req.sessionToken] : [];
       for (const token of tokensToRevoke) {
         await authService.revokeSessionToken(token);
@@ -46871,7 +47814,7 @@ async function createApiApp(conn, options) {
   );
   app.get(
     "/api/auth/me",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       if (!isDevDiagnosticsEnabled) {
         res.json({ user: req.currentUser ?? null });
         return;
@@ -46918,7 +47861,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/auth/profile",
     requireAuth,
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await authService.updateProfile(req.currentUser.id, req.body);
         res.json({ user: updated });
@@ -46935,7 +47878,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/auth/export",
     requireAuth,
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const payload = await authService.exportUserData(req.currentUser.id);
         res.setHeader("Content-Disposition", 'attachment; filename="pharma-helper-account-export.json"');
@@ -46953,7 +47896,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/auth/account",
     requireAuth,
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await authService.deleteUserAccount(req.currentUser.id);
         clearSessionCookie(req, res);
@@ -46970,13 +47913,13 @@ async function createApiApp(conn, options) {
   );
   app.get(
     "/api/curriculum/universities",
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ universities: await curriculumService.listUniversities() });
     })
   );
   app.get(
     "/api/curriculum/modules",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const yearParam = req.query.year ? Number(req.query.year) : void 0;
       const studyYear = yearParam && Number.isInteger(yearParam) && yearParam >= 1 && yearParam <= 6 ? yearParam : void 0;
       const semesterParam = req.query.semester ? Number(req.query.semester) : void 0;
@@ -47006,7 +47949,7 @@ async function createApiApp(conn, options) {
   );
   app.get(
     "/api/curriculum/search",
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const q = typeof req.query.q === "string" ? req.query.q : "";
       const yearParam = req.query.year ? Number(req.query.year) : void 0;
       const studyYear = yearParam && Number.isInteger(yearParam) && yearParam >= 1 && yearParam <= 6 ? yearParam : void 0;
@@ -47030,14 +47973,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/library/drive-years",
     requirePermission("study:read"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ years: await driveYearLinksService.listForStudent() });
     })
   );
   app.get(
     "/api/practice/questions",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await practiceService.listPracticePool(req.currentUser.id, {
           studyYear: req.query.year ? Number(req.query.year) : void 0,
@@ -47071,7 +48014,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/practice/attempts",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await practiceService.startPracticeAttempt(req.currentUser.id, req.body);
         res.status(201).json(detail);
@@ -47087,7 +48030,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/practice/attempts",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const history = await practiceService.listPracticeHistory(req.currentUser.id);
       res.json({ attempts: history });
     })
@@ -47095,7 +48038,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/practice/attempts/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await practiceService.getAttemptDetail(
           req.currentUser.id,
@@ -47114,7 +48057,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/practice/attempts/:id/answer",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await practiceService.submitPracticeAnswer(
           req.currentUser.id,
@@ -47134,7 +48077,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/practice/attempts/:id/qroc-reveal",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await practiceService.revealPracticeQrocAnswer(
           req.currentUser.id,
@@ -47154,7 +48097,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/practice/attempts/:id/finish",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const summary = await practiceService.finishAttempt(
           req.currentUser.id,
@@ -47173,7 +48116,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/practice/incorrect",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const items = await practiceService.listIncorrectQuestions(req.currentUser.id);
       res.json({ items });
     })
@@ -47181,7 +48124,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/bookmarks",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const items = await practiceService.listBookmarkedQuestions(req.currentUser.id);
       res.json({ items });
     })
@@ -47189,7 +48132,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/bookmarks",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await practiceService.addBookmark(req.currentUser.id, req.body);
         res.status(201).json(result);
@@ -47205,7 +48148,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/bookmarks/:questionId",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const result = await practiceService.removeBookmark(
         req.currentUser.id,
         String(req.params.questionId)
@@ -47213,14 +48156,14 @@ async function createApiApp(conn, options) {
       res.json(result);
     })
   );
-  const aiSolveBodySchema = z26.object({
-    studentAttempt: z26.string().trim().max(4e3).optional().nullable(),
-    studentAttemptImageDataUrl: z26.string().trim().max(28e5).optional().nullable()
+  const aiSolveBodySchema = z27.object({
+    studentAttempt: z27.string().trim().max(4e3).optional().nullable(),
+    studentAttemptImageDataUrl: z27.string().trim().max(28e5).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-solve",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = aiSolveRateLimiter.check(`ai-solve:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -47254,21 +48197,21 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const aiChatBodySchema = z26.object({
-    message: z26.string().trim().min(1).max(2e3),
-    history: z26.array(
-      z26.object({
-        role: z26.enum(["user", "assistant"]),
-        content: z26.string().trim().min(1).max(2500)
+  const aiChatBodySchema = z27.object({
+    message: z27.string().trim().min(1).max(2e3),
+    history: z27.array(
+      z27.object({
+        role: z27.enum(["user", "assistant"]),
+        content: z27.string().trim().min(1).max(2500)
       })
     ).max(10).optional(),
-    canonicalSolution: z26.string().trim().max(8e3).optional().nullable(),
-    studentAttempt: z26.string().trim().max(4e3).optional().nullable()
+    canonicalSolution: z27.string().trim().max(8e3).optional().nullable(),
+    studentAttempt: z27.string().trim().max(4e3).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-chat",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = aiSolveRateLimiter.check(`ai-solve:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -47307,7 +48250,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/sets",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const yearParam = req.query.year ? Number(req.query.year) : void 0;
       const studyYear = yearParam && Number.isInteger(yearParam) && yearParam >= 1 && yearParam <= 6 ? yearParam : void 0;
       const semesterParam = req.query.semester ? Number(req.query.semester) : void 0;
@@ -47331,7 +48274,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/templates",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const yearParam = req.query.year ? Number(req.query.year) : void 0;
       const studyYear = yearParam && Number.isInteger(yearParam) && yearParam >= 1 && yearParam <= 6 ? yearParam : void 0;
       const semesterParam = req.query.semester ? Number(req.query.semester) : void 0;
@@ -47355,7 +48298,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/random/preview",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const moduleId = typeof req.query.moduleId === "string" ? req.query.moduleId : "";
         if (!moduleId) {
@@ -47385,7 +48328,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/exams/attempts/fixed",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await examService.startFixedExamAttempt(req.currentUser.id, req.body);
         res.status(201).json(detail);
@@ -47401,7 +48344,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/exams/attempts/random",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await examService.startRandomExamAttempt(req.currentUser.id, req.body);
         res.status(201).json(detail);
@@ -47417,7 +48360,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/attempts/active",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const active = await examService.getActiveExamAttempt(req.currentUser.id);
       res.json({ activeAttempt: active });
     })
@@ -47425,7 +48368,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/attempts",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const history = await examService.listExamHistory(req.currentUser.id);
       res.json({ attempts: history });
     })
@@ -47433,7 +48376,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/exams/attempts/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await examService.getExamAttemptDetail(
           req.currentUser.id,
@@ -47452,7 +48395,7 @@ async function createApiApp(conn, options) {
   app.put(
     "/api/exams/attempts/:id/items/:questionId",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const saved = await examService.autosaveExamItem(
           req.currentUser.id,
@@ -47473,7 +48416,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/exams/attempts/:id/qroc-reveal",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const revealed = await examService.revealExamQrocAnswer(
           req.currentUser.id,
@@ -47493,7 +48436,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/exams/attempts/:id/submit",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await examService.submitExamAttempt(
           req.currentUser.id,
@@ -47512,7 +48455,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/moderator/workspace",
     requirePermission("moderator:workspace"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const [stats, qcmQcsStats, qrocStats, openReportsCount] = await Promise.all([
         questionService.getReviewQueueStats(),
         questionService.getReviewQueueStats({ questionType: "QCM_QCS" }),
@@ -47545,7 +48488,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/staff/questions",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const statusParam = typeof req.query.status === "string" ? req.query.status : "all";
       const validStatuses = /* @__PURE__ */ new Set(["all", "draft", "in_review", "published", "flagged", "retired"]);
       const status = validStatuses.has(statusParam) ? statusParam : "all";
@@ -47583,7 +48526,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/staff/questions/:id",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const question = await questionService.getStaffQuestionById(String(req.params.id));
         res.json({ question });
@@ -47599,7 +48542,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/questions",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const created = await questionService.createQuestion(req.currentUser.id, req.body);
         res.status(201).json({ question: created });
@@ -47615,7 +48558,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/staff/questions/:id",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await questionService.updateQuestion(
           req.currentUser.id,
@@ -47635,7 +48578,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/questions/:id/review",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await questionService.reviewQuestion(
           req.currentUser.id,
@@ -47655,7 +48598,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/questions/import/preview",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const preview = await importerService.previewImport(req.body);
         res.json(preview);
@@ -47671,7 +48614,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/questions/import/commit",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await importerService.commitImport(req.currentUser.id, req.body);
         res.status(201).json(result);
@@ -47687,7 +48630,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/qroc/import/preview",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const preview = await importerService.previewImport(req.body, {
           defaultQuestionType: "QROC"
@@ -47705,7 +48648,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/qroc/import/commit",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await importerService.commitImport(req.currentUser.id, req.body, {
           defaultQuestionType: "QROC"
@@ -47724,7 +48667,7 @@ async function createApiApp(conn, options) {
     "/api/admin/questions/bulk-publish-verified",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`bulk-publish:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -47750,7 +48693,7 @@ async function createApiApp(conn, options) {
     "/api/admin/questions/reconcile-missing-diagrams",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionService.reconcileMissingDiagramsAndTrailingOptionCues(
           req.currentUser.id
@@ -47768,7 +48711,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/audit-naked-questions",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageService.auditAndQuarantineNakedPublishedQuestions(
           req.currentUser.id
@@ -47792,7 +48735,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/audit-source-pages",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
         const headerToken = req.header("X-Drive-OAuth-Token");
@@ -47813,7 +48756,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/remediate-source-pages",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageIntegrityService.remediateSourcePages(
           req.currentUser.id,
@@ -47832,7 +48775,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/sources/scan-answer-keys",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
         const headerToken = req.header("X-Drive-OAuth-Token");
@@ -47853,7 +48796,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/recover-official-keys/preview",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
         const headerToken = req.header("X-Drive-OAuth-Token");
@@ -47876,7 +48819,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/recover-official-keys/apply",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await officialKeyRecoveryService.applyOfficialKeyRecovery(
           req.currentUser.id,
@@ -47897,7 +48840,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/remap-source-pages/preview",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
         const headerToken = req.header("X-Drive-OAuth-Token");
@@ -47920,7 +48863,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/remap-source-pages/apply",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageIntegrityService.applySafePageRemap(
           req.currentUser.id,
@@ -47941,7 +48884,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/questions/audit-preverified-keys",
     requirePermission("questions:review"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       try {
         const report = await officialKeyRecoveryService.auditPreVerifiedInReviewKeys();
         res.json(report);
@@ -47955,7 +48898,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/clear-stale-unscoped-keys",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await officialKeyRecoveryService.clearStaleUnscopedInReviewKeys(
           req.currentUser.id,
@@ -47976,7 +48919,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/grid-blocks/bind-and-apply",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await officialKeyRecoveryService.bindGridBlockAndApply(
           req.currentUser.id,
@@ -47997,7 +48940,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/grid-blocks/ignore",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await officialKeyRecoveryService.ignoreGridBlock(
           req.currentUser.id,
@@ -48018,7 +48961,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/questions/qcm/hygiene",
     requirePermission("questions:review"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       try {
         const report = await qcmHygieneService.scanQcmHygiene();
         res.json(report);
@@ -48030,7 +48973,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qcm/hygiene/apply",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await qcmHygieneService.applyHygieneFixes(
           req.currentUser.id,
@@ -48047,7 +48990,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/questions/unattached-sources",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const rawType = typeof req.query.questionType === "string" ? req.query.questionType.trim() : "all";
         const questionType = rawType === "QCM_QCS" || rawType === "QCS" || rawType === "QCM" || rawType === "QROC" ? rawType : "all";
@@ -48081,7 +49024,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/attach-source-page",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageService.attachSourcePage(req.currentUser.id, req.body);
         res.status(201).json(result);
@@ -48097,7 +49040,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/questions/:id/source-page",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageService.updateQuestionSourcePage(
           req.currentUser.id,
@@ -48117,7 +49060,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/questions/:id/source-page-crop",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await sourcePageService.updateSourcePageCrop(
           req.currentUser.id,
@@ -48137,7 +49080,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/:id/detect-crop-box",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.detectExerciseCropBox(
           req.currentUser.id,
@@ -48156,7 +49099,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qroc/ai-audit",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.auditQrocBatch(
           req.currentUser.id,
@@ -48175,7 +49118,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qcm/ai-audit",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.auditQcmBatch(
           req.currentUser.id,
@@ -48194,7 +49137,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qcm/publish-sans-corrige",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(
         `publish-mcq-sans-corrige:${req.currentUser.id}`
       );
@@ -48220,7 +49163,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qroc/:id/apply-qa-cleanup",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.applyCleanedSuggestion(
           req.currentUser.id,
@@ -48239,7 +49182,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qroc/:id/split-qa",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.splitMergedQuestion(
           req.currentUser.id,
@@ -48258,7 +49201,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/questions/qroc/:id/demote-sans-corrige",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionQaAuditService.demoteMisalignedToSansCorrige(
           req.currentUser.id,
@@ -48277,7 +49220,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/modules",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const created = await curriculumService.createModule(req.currentUser.id, req.body);
         res.status(201).json({ module: created });
@@ -48293,7 +49236,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/modules/:id",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await curriculumService.updateModule(
           req.currentUser.id,
@@ -48313,7 +49256,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/admin/modules/:id",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await curriculumService.deleteModule(req.currentUser.id, String(req.params.id));
         res.json({ ok: true });
@@ -48329,7 +49272,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/chapters",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const created = await curriculumService.createChapter(req.currentUser.id, req.body);
         res.status(201).json({ chapter: created });
@@ -48345,7 +49288,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/chapters/:id",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await curriculumService.updateChapter(
           req.currentUser.id,
@@ -48365,7 +49308,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/admin/chapters/:id",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await curriculumService.deleteChapter(req.currentUser.id, String(req.params.id));
         res.json({ ok: true });
@@ -48381,7 +49324,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/curriculum/review",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumService.reviewCurriculumEntry(req.currentUser.id, req.body);
         res.json(result);
@@ -48397,7 +49340,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/curriculum/import/preview",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const preview = await curriculumImportService.previewImport(req.body);
         res.json(preview);
@@ -48413,7 +49356,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/curriculum/import/apply",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumImportService.applyImport(req.currentUser.id, req.body);
         res.status(201).json(result);
@@ -48429,14 +49372,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/curriculum/import/batches",
     requirePermission("curriculum:write"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ batches: await curriculumImportService.listImportBatches() });
     })
   );
   app.post(
     "/api/admin/curriculum/import/batches/:id/approve",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const note = typeof req.body?.note === "string" ? req.body.note : void 0;
         const result = await curriculumImportService.approveImportBatch(
@@ -48457,7 +49400,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/curriculum/import/batches/:id/rollback",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const reason = typeof req.body?.reason === "string" ? req.body.reason : "";
         const batch = await curriculumImportService.rollbackImportBatch(
@@ -48478,14 +49421,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/curriculum-staging",
     requirePermission("curriculum:write"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ drafts: await curriculumStagingService.listDrafts() });
     })
   );
   app.get(
     "/api/admin/curriculum-staging/:draftId",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const draft = await curriculumStagingService.getDraftDetail(String(req.params.draftId));
         res.json({ draft });
@@ -48501,7 +49444,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/curriculum-staging/from-scan/:scanId",
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.stageYear2FromDiscoveryScan(
           req.currentUser.id,
@@ -48521,7 +49464,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/apply-phase6",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const requireVerifiedBackup = Boolean(
           req.body && typeof req.body === "object" && req.body.requireVerifiedBackup === true
@@ -48545,7 +49488,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/apply-phase6-2",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.applyPhase6_2ManualReviewCuration(
           req.currentUser.id,
@@ -48565,7 +49508,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/apply-phase6-3",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.applyPhase6_3DosimetrieReviewCuration(
           req.currentUser.id,
@@ -48585,7 +49528,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/manifests/:manifestId/revert",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.revertPhase6Manifest(
           req.currentUser.id,
@@ -48606,7 +49549,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/apply-phase7",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.applyPhase7AnnualSemesters(
           req.currentUser.id,
@@ -48626,7 +49569,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/publish",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.approveAndPublishStagingDraft(
           String(req.params.draftId),
@@ -48646,7 +49589,7 @@ async function createApiApp(conn, options) {
     "/api/admin/curriculum-staging/:draftId/unpublish",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await curriculumStagingService.unpublishStagingDraft(
           String(req.params.draftId),
@@ -48665,14 +49608,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/drive-year-links",
     requirePermission("admin:console"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ years: await driveYearLinksService.listForAdmin() });
     })
   );
   app.put(
     "/api/admin/drive-year-links/:year",
     requirePermission("admin:console"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const year = Number(req.params.year);
         const link = await driveYearLinksService.updateYearLink(req.currentUser.id, year, req.body);
@@ -48689,7 +49632,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/drive-year-links/:year/test",
     requirePermission("admin:console"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`drive-link-test:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -48732,7 +49675,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/preflight",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const jsonBodyParsed = req.body !== void 0 && req.body !== null && typeof req.body === "object" && !Array.isArray(req.body);
       const headerCorrelation = typeof req.headers["x-correlation-id"] === "string" && req.headers["x-correlation-id"].trim().length > 0 ? req.headers["x-correlation-id"].trim().slice(0, 80) : void 0;
       const bodyCorrelation = jsonBodyParsed && typeof req.body.correlationId === "string" ? req.body.correlationId.trim().slice(0, 80) : void 0;
@@ -48758,7 +49701,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ scans: await driveDiscoveryService.listScans() });
     })
   );
@@ -48766,7 +49709,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await driveDiscoveryService.getScanDetail(String(req.params.id));
         res.json(detail);
@@ -48783,7 +49726,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`drive-scan-start:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -48811,7 +49754,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/step",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const { token: googleToken } = extractGoogleDriveTokenFromRequest(req);
         const detail = await driveDiscoveryService.stepScan(
@@ -48834,7 +49777,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/pause",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await driveDiscoveryService.pauseScan(
           req.currentUser.id,
@@ -48854,7 +49797,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/resume",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await driveDiscoveryService.resumeScan(
           req.currentUser.id,
@@ -48874,7 +49817,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/review-decisions",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await driveDiscoveryService.saveManualReviewDecisions(
           req.currentUser.id,
@@ -48895,7 +49838,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/cancel",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await driveDiscoveryService.cancelScan(
           req.currentUser.id,
@@ -48915,7 +49858,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/stage-preview",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await driveDiscoveryService.buildStagedImportPreview(
           String(req.params.id),
@@ -48935,7 +49878,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:id/stage-apply",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await driveDiscoveryService.stageImportFromScan(
           req.currentUser.id,
@@ -48956,7 +49899,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:scanId/question-sources",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const cueRaw = typeof req.query.cue === "string" ? req.query.cue : "all";
         const cue = [
@@ -49005,7 +49948,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:scanId/question-sources/:driveFileId/triage",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await questionSourceTriageService.updateQuestionSourceTriage(
           req.currentUser.id,
@@ -49027,7 +49970,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:scanId/auto-triage-and-extract",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`qsource-extract:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49060,7 +50003,7 @@ async function createApiApp(conn, options) {
     "/api/admin/drive-discovery/scans/:scanId/qroc-rescue-and-extract",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = qrocBatchRateLimiter.check(`qroc-rescue:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49092,7 +50035,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/drive-discovery/scans/:scanId/reclassify-false-paces",
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const dryRun = Boolean(req.body?.dryRun);
         const result = await questionSourceTriageService.reclassifyFalsePacesLocalCourses(
@@ -49114,7 +50057,7 @@ async function createApiApp(conn, options) {
     "/api/admin/qroc/purge-legacy-noise",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const cleanup = await questionSourceTriageService.reconcileLegacyQrocFalsePositivesOnStartup(
         req.currentUser.id
       );
@@ -49126,7 +50069,7 @@ async function createApiApp(conn, options) {
     "/api/admin/qroc/publish-sans-corrige",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`publish-sans-corrige:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49150,7 +50093,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/users",
     requirePermission("users:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const q = typeof req.query.q === "string" ? req.query.q : void 0;
       const roleParam = typeof req.query.role === "string" ? req.query.role : "all";
       const role = ["student", "moderator", "admin"].includes(roleParam) ? roleParam : "all";
@@ -49166,7 +50109,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/users/:id",
     requirePermission("users:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await authService.getUserDetailForAdmin(String(req.params.id));
         res.json(detail);
@@ -49179,13 +50122,13 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const roleAssignSchema = z26.object({
-    role: z26.enum(["student", "moderator", "admin"])
+  const roleAssignSchema = z27.object({
+    role: z27.enum(["student", "moderator", "admin"])
   });
   app.patch(
     "/api/admin/users/:id/role",
     requirePermission("roles:assign"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`admin-role:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49213,14 +50156,14 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userStatusSchema = z26.object({
-    isActive: z26.boolean(),
-    reason: z26.string().trim().max(300).optional()
+  const userStatusSchema = z27.object({
+    isActive: z27.boolean(),
+    reason: z27.string().trim().max(300).optional()
   });
   app.patch(
     "/api/admin/users/:id/status",
     requirePermission("users:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`admin-status:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49249,13 +50192,13 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userPlanSchema = z26.object({
-    plan: z26.enum(["free", "pro"])
+  const userPlanSchema = z27.object({
+    plan: z27.enum(["free", "pro"])
   });
   app.patch(
     "/api/admin/users/:id/plan",
     requirePermission("users:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`admin-plan:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49287,7 +50230,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/users/:id/revoke-sessions",
     requirePermission("users:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`admin-revoke:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -49314,7 +50257,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/audit-logs",
     requirePermission("audit:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const result = await authService.searchAuditLogs({
         q: typeof req.query.q === "string" ? req.query.q : void 0,
         actorUserId: typeof req.query.actorUserId === "string" ? req.query.actorUserId : void 0,
@@ -49331,7 +50274,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/exam-sets",
     requirePermission("exams:manage"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({
         examSets: await examService.listExamSets({ includeUnpublished: true })
       });
@@ -49340,7 +50283,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/exam-sets",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const created = await examService.createExamSet(req.currentUser.id, req.body);
         res.status(201).json({ examSet: created });
@@ -49356,7 +50299,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/exam-sets/:id",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await examService.updateExamSet(
           req.currentUser.id,
@@ -49376,7 +50319,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/exam-sets/:id/publish",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await examService.publishExamSet(
           req.currentUser.id,
@@ -49396,7 +50339,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/admin/exam-sets/:id",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await examService.deleteExamSet(req.currentUser.id, String(req.params.id));
         res.json({ ok: true });
@@ -49412,7 +50355,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/exam-templates",
     requirePermission("exams:manage"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({
         templates: await examService.listExamTemplates({ includeUnpublished: true })
       });
@@ -49421,7 +50364,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/exam-templates",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const created = await examService.createExamTemplate(req.currentUser.id, req.body);
         res.status(201).json({ template: created });
@@ -49437,7 +50380,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/admin/exam-templates/:id",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const updated = await examService.updateExamTemplate(
           req.currentUser.id,
@@ -49457,7 +50400,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/admin/exam-templates/:id",
     requirePermission("exams:manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await examService.deleteExamTemplate(req.currentUser.id, String(req.params.id));
         res.json({ ok: true });
@@ -49473,7 +50416,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/retention/dashboard",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         res.json({ dashboard: await retentionService.getLearningDashboard(req.currentUser.id) });
       } catch (err) {
@@ -49488,7 +50431,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/goals",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const goal = await retentionService.createGoal(req.currentUser.id, req.body);
         res.status(201).json({ goal });
@@ -49504,7 +50447,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/goals/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await retentionService.deleteGoal(req.currentUser.id, String(req.params.id));
         res.json({ ok: true });
@@ -49520,7 +50463,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/decks",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const scopeParam = typeof req.query.scope === "string" ? req.query.scope : "all";
       const scope = scopeParam === "personal" || scopeParam === "official" ? scopeParam : "all";
       const moduleId = typeof req.query.moduleId === "string" && req.query.moduleId.trim() ? req.query.moduleId.trim() : void 0;
@@ -49537,7 +50480,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/decks",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const deck = await flashcardService.createDeck(req.currentUser.id, req.body, {
           isOfficial: false
@@ -49555,7 +50498,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/decks/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const deck = await flashcardService.updateDeck(
           req.currentUser.id,
@@ -49576,7 +50519,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/decks/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await flashcardService.deleteDeck(req.currentUser.id, String(req.params.id), {
           allowOfficial: false
@@ -49594,7 +50537,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/decks/:id/cards",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const dueOnly = req.query.dueOnly === "true" || req.query.dueOnly === "1";
         const canManageOfficial = hasPermission(req.currentUser.role, "decks:official_manage");
@@ -49616,7 +50559,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/decks/:id/cards",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const card = await flashcardService.createFlashcard(
           req.currentUser.id,
@@ -49637,7 +50580,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/flashcards/due",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const moduleId = typeof req.query.moduleId === "string" && req.query.moduleId.trim() ? req.query.moduleId.trim() : void 0;
       const limit = typeof req.query.limit === "string" && Number(req.query.limit) > 0 ? Math.min(200, Number(req.query.limit)) : void 0;
       const canManageOfficial = hasPermission(req.currentUser.role, "decks:official_manage");
@@ -49653,7 +50596,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/flashcards/from-question",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const card = await flashcardService.createFlashcardFromQuestion(req.currentUser.id, req.body);
         res.status(201).json({ card });
@@ -49669,7 +50612,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/flashcards/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const card = await flashcardService.updateFlashcard(
           req.currentUser.id,
@@ -49690,7 +50633,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/flashcards/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await flashcardService.deleteFlashcard(req.currentUser.id, String(req.params.id), {
           allowOfficial: false
@@ -49708,7 +50651,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/flashcards/:id/review",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await flashcardService.reviewFlashcard(
           req.currentUser.id,
@@ -49728,7 +50671,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/flashcards/:id/history",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const history = await flashcardService.getFlashcardHistory(
           req.currentUser.id,
@@ -49747,7 +50690,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/decks",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const deck = await flashcardService.createDeck(req.currentUser.id, req.body, {
           isOfficial: true
@@ -49765,7 +50708,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/staff/decks/:id",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const deck = await flashcardService.updateDeck(
           req.currentUser.id,
@@ -49786,7 +50729,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/staff/decks/:id",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await flashcardService.deleteDeck(req.currentUser.id, String(req.params.id), {
           allowOfficial: true
@@ -49804,7 +50747,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/staff/decks/:id/cards",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const card = await flashcardService.createFlashcard(
           req.currentUser.id,
@@ -49825,7 +50768,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/staff/flashcards/:id",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const card = await flashcardService.updateFlashcard(
           req.currentUser.id,
@@ -49846,7 +50789,7 @@ async function createApiApp(conn, options) {
   app.delete(
     "/api/staff/flashcards/:id",
     requirePermission("decks:official_manage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         await flashcardService.deleteFlashcard(req.currentUser.id, String(req.params.id), {
           allowOfficial: true
@@ -49864,7 +50807,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/mistakes",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const statusParam = typeof req.query.status === "string" ? req.query.status : "all";
       const status = statusParam === "open" || statusParam === "learning" || statusParam === "mastered" ? statusParam : "all";
       const moduleId = typeof req.query.moduleId === "string" && req.query.moduleId.trim() ? req.query.moduleId.trim() : void 0;
@@ -49881,7 +50824,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/mistakes/:questionId/notes",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const entry = await retentionService.updateMistakeNotes(
           req.currentUser.id,
@@ -49901,7 +50844,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/mistakes/:questionId/qroc-reveal",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const revealed = await retentionService.revealMistakeQrocAnswer(
           req.currentUser.id,
@@ -49920,7 +50863,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/mistakes/:questionId/retry",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await retentionService.retryMistakeQuestion(
           req.currentUser.id,
@@ -49940,7 +50883,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/revision/sessions",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const session = await retentionService.createRevisionSession(
           req.currentUser.id,
@@ -49960,7 +50903,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/revision/sessions/:id",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const session = await retentionService.getRevisionSession(
           req.currentUser.id,
@@ -49979,7 +50922,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/revision/sessions/:id/items/:itemId/review",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await retentionService.reviewRevisionFlashcard(
           req.currentUser.id,
@@ -50000,7 +50943,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/revision/sessions/:id/items/:itemId/qroc-reveal",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const revealed = await retentionService.revealRevisionQrocAnswer(
           req.currentUser.id,
@@ -50020,7 +50963,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/revision/sessions/:id/items/:itemId/answer",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await retentionService.answerRevisionQuestion(
           req.currentUser.id,
@@ -50041,7 +50984,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/analytics/student",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const tz = typeof req.query.tz === "string" && req.query.tz.trim() ? req.query.tz.trim() : void 0;
         const daysParam = req.query.days ? Number(req.query.days) : void 0;
@@ -50063,7 +51006,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/analytics",
     requirePermission("analytics:admin"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       try {
         const analytics = await analyticsService.getAdminAnalytics();
         res.json({ analytics });
@@ -50079,7 +51022,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/reports",
     requirePermission("study:read"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = reportSubmitRateLimiter.check(`report:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50101,7 +51044,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/staff/reports",
     requirePermission("reports:triage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const typeParam = typeof req.query.entityType === "string" ? req.query.entityType : "all";
       const entityType = ["question", "document", "chapter"].includes(typeParam) ? typeParam : "all";
       const statusParam = typeof req.query.status === "string" ? req.query.status : "all";
@@ -50113,7 +51056,7 @@ async function createApiApp(conn, options) {
   app.patch(
     "/api/staff/reports/:id",
     requirePermission("reports:triage"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const report = await adminControlService.updateReport(
           req.currentUser.id,
@@ -50133,14 +51076,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/staff/governance",
     requirePermission("moderator:workspace"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ governance: await adminControlService.getContentGovernanceSummary() });
     })
   );
   app.get(
     "/api/admin/backups",
     requirePermission("backup:export"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({
         backups: await adminControlService.listBackups(),
         sanitizedWarningLabel: SANITIZED_BACKUP_WARNING_LABEL
@@ -50150,7 +51093,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/backups",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`backup-create:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50175,7 +51118,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/backups/:id/download",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`backup-dl:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50204,7 +51147,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/full-backups",
     requirePermission("backup:export"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({
         backups: await fullBackupService.listFullBackups()
       });
@@ -50213,7 +51156,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/full-backups",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`full-backup-create:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50262,7 +51205,7 @@ async function createApiApp(conn, options) {
   app.post(
     "/api/admin/full-backups/:id/verify",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`full-backup-verify:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50288,7 +51231,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/full-backups/:id/download",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`full-backup-dl:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50317,7 +51260,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/exports",
     requirePermission("backup:export"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const limit = sensitiveAdminRateLimiter.check(`export:${req.currentUser.id}`);
       if (!limit.allowed) {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
@@ -50346,14 +51289,14 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/system-health",
     requirePermission("admin:console"),
-    asyncRoute(async (_req, res) => {
+    asyncRoute2(async (_req, res) => {
       res.json({ health: await adminControlService.getSystemHealth() });
     })
   );
   app.get(
     "/api/admin/jobs",
     requirePermission("admin:console"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       const jobType = typeof req.query.jobType === "string" && [
         "drive_discovery",
         "document_extraction",
@@ -50374,7 +51317,7 @@ async function createApiApp(conn, options) {
   app.get(
     "/api/admin/jobs/:id",
     requirePermission("admin:console"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         res.json(await durableJobService.getJobDetail(String(req.params.id)));
       } catch (err) {
@@ -50390,7 +51333,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/:id/pause",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await durableJobService.pauseJob(
           req.currentUser.id,
@@ -50411,7 +51354,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/:id/resume",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await durableJobService.resumeJob(req.currentUser.id, String(req.params.id));
         res.json(detail);
@@ -50428,7 +51371,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/:id/cancel",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const detail = await durableJobService.cancelJob(req.currentUser.id, String(req.params.id));
         res.json(detail);
@@ -50445,7 +51388,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/:id/review-decisions",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const payload = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
         const detail = await durableJobService.saveManualReviewDecisions(
@@ -50467,7 +51410,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/bulk-import/start",
     requirePermission("admin:console"),
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const result = await durableJobService.startBulkImportJob(req.currentUser.id, req.body);
         res.status(201).json(result);
@@ -50484,7 +51427,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/bulk-import/:id/step",
     requirePermission("admin:console"),
     requirePermission("questions:review"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const batchSize = req.body && typeof req.body.batchSize === "number" ? req.body.batchSize : void 0;
         const detail = await durableJobService.stepBulkImportJob(
@@ -50506,7 +51449,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/document-extraction/start",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const docIds = req.body && Array.isArray(req.body.documentIds) ? req.body.documentIds.filter(
           (v) => typeof v === "string"
@@ -50526,7 +51469,7 @@ async function createApiApp(conn, options) {
     "/api/admin/jobs/document-extraction/:id/step",
     requirePermission("admin:console"),
     requirePermission("curriculum:write"),
-    asyncRoute(async (req, res) => {
+    asyncRoute2(async (req, res) => {
       try {
         const batchSize = req.body && typeof req.body.batchSize === "number" ? req.body.batchSize : void 0;
         const detail = await durableJobService.stepDocumentExtractionJob(
@@ -50898,7 +51841,7 @@ async function startServer() {
   } else {
     const currentDir = path8.dirname(fileURLToPath2(import.meta.url));
     const distDir = path8.resolve(currentDir, "dist");
-    app.use(express2.static(distDir));
+    app.use(express3.static(distDir));
     app.get("*", (_req, res) => {
       res.sendFile(path8.join(distDir, "index.html"));
     });

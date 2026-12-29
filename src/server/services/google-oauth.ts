@@ -198,22 +198,43 @@ function sanitizePublicEmail(raw: string | undefined): string | null {
   return trimmed.slice(0, 160);
 }
 
+export const DEFAULT_TELEGRAM_URL = 'https://t.me/Chahine00';
+export const DEFAULT_TELEGRAM_HANDLE = '@Chahine00';
+
 export interface PublicSupportConfig {
   googleEnabled: boolean;
   contactEmail: string | null;
   whatsappUrl: string | null;
-  telegramUrl: string | null;
+  telegramUrl: string;
+  telegramHandle: string;
   instagramUrl: string | null;
 }
 
 export function getPublicSupportConfig(req?: Request): PublicSupportConfig {
+  const configuredTelegramUrl = sanitizePublicExternalUrl(process.env.CONTACT_TELEGRAM_URL);
+  const telegramUrl = configuredTelegramUrl ?? DEFAULT_TELEGRAM_URL;
+  let telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+  if (configuredTelegramUrl) {
+    try {
+      const parsed = new URL(configuredTelegramUrl);
+      const seg = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+      if (seg && /^[A-Za-z0-9_]{3,64}$/.test(seg)) {
+        telegramHandle = `@${seg}`;
+      }
+    } catch {
+      telegramHandle = DEFAULT_TELEGRAM_HANDLE;
+    }
+  }
+
   return {
     googleEnabled: isGoogleOAuthConfigured(req),
     contactEmail:
+      sanitizePublicEmail(process.env.PUBLIC_CONTACT_EMAIL) ??
       sanitizePublicEmail(process.env.CONTACT_EMAIL) ??
       sanitizePublicEmail(process.env.GMAIL_USER),
     whatsappUrl: sanitizePublicExternalUrl(process.env.CONTACT_WHATSAPP_URL),
-    telegramUrl: sanitizePublicExternalUrl(process.env.CONTACT_TELEGRAM_URL),
+    telegramUrl,
+    telegramHandle,
     instagramUrl: sanitizePublicExternalUrl(process.env.CONTACT_INSTAGRAM_URL),
   };
 }

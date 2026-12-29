@@ -13,8 +13,10 @@ import {
   FREE_MAX_ITEMS,
   FREE_MAX_SOURCES,
   computeUserQuota,
-  getTodayUtcDate,
+  getAlgiersDateString,
 } from '../services/auth-service';
+import { SlidingWindowRateLimiter } from '../services/rate-limit';
+import { ensureSubscriptionSchema } from '../services/subscription-service';
 
 const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_TEXT_CHARS = 60_000;
@@ -1182,9 +1184,13 @@ function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
   };
 }
 
-export function createStudyStudioRouter(conn: DatabaseConnection): express.Router {
+export function createStudyStudioRouter(
+  conn: DatabaseConnection,
+  nowProvider: () => Date = () => new Date()
+): express.Router {
   const router = express.Router();
   const ensureTables = createTableInitializer(conn);
+  const burstRateLimiter = new SlidingWindowRateLimiter(12, 60 * 1000);
 
   router.use(requireAuth);
   router.use((_req, res, next) => {
@@ -1275,7 +1281,7 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
 
         // Enforce saved source limit for Free users before inserting a new source
         const isUnlimitedSourceUser =
-          req.currentUser!.plan === 'pro' || req.currentUser!.role === 'admin';
+          Boolean(req.currentUser!.isPro) || Boolean(req.currentUser!.isAdmin);
         if (!isUnlimitedSourceUser) {
           const countRows = await conn.db
             .select({ count: sql<number>`count(*)` })
@@ -1464,12 +1470,16 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
               Boolean(normalizedFocus)));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
 
+        await ensureSubscriptionSchema(conn);
         const userRows = await withDbRetry(() =>
           conn.db
             .select({
               id: users.id,
               role: users.role,
               plan: users.plan,
+              planTier: users.planTier,
+              proExpiresAt: users.proExpiresAt,
+              proActivatedAt: users.proActivatedAt,
               dailyAiCount: users.dailyAiCount,
               dailyAiDate: users.dailyAiDate,
             })
@@ -1482,8 +1492,8 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           res.status(401).json({ error: 'Authentication required.' });
           return;
         }
-        const initialQuota = computeUserQuota(dbUser);
-        const isUnlimitedUser = initialQuota.plan === 'pro' || dbUser.role === 'admin';
+        const initialQuota = computeUserQuota(dbUser, nowProvider());
+        const isUnlimitedUser = initialQuota.isPro || initialQuota.isAdmin;
 
         if (!isUnlimitedUser && (type === 'flashcards' || type === 'quiz') && count !== undefined && count > FREE_MAX_ITEMS) {
           res.status(403).json({
@@ -1556,11 +1566,22 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           }
         }
 
+        // Silent anti-bot / anti-spam burst rate limit (per-minute per user)
+        const burst = burstRateLimiter.check(`studio-gen:${userId}`);
+        if (!burst.allowed) {
+          res.setHeader('Retry-After', String(burst.retryAfterSeconds));
+          res.status(429).json({
+            error: 'Trop de requêtes en peu de temps. Veuillez patienter quelques secondes.',
+            code: 'STUDIO_BURST_RATE_LIMITED',
+          });
+          return;
+        }
+
         // Enforce daily AI generation quota for Free users (only when actually calling AI)
-        if (!isUnlimitedUser && initialQuota.dailyAiUsed >= FREE_DAILY_AI_LIMIT) {
+        if (!isUnlimitedUser && initialQuota.usedToday >= FREE_DAILY_AI_LIMIT) {
           res.status(429).json({
             error: `Limite quotidienne atteinte (${FREE_DAILY_AI_LIMIT}/${FREE_DAILY_AI_LIMIT} générations IA aujourd’hui). Revenez demain ou activez le plan Pro pour un accès illimité.`,
-            code: 'FREE_DAILY_AI_LIMIT_REACHED',
+            code: 'STUDIO_DAILY_QUOTA_REACHED',
             usage: initialQuota,
           });
           return;
@@ -1887,10 +1908,10 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
           }
         }
 
-        // Increment daily AI counter atomically after saving the artifact
+        // Increment daily AI counter atomically after saving the artifact (Africa/Algiers date boundary)
         let updatedQuota = initialQuota;
         if (shouldIncrementQuota) {
-          const today = getTodayUtcDate();
+          const today = getAlgiersDateString(nowProvider());
           const updatedUsers = await withDbRetry(() =>
             conn.db
               .update(users)
@@ -1906,16 +1927,22 @@ export function createStudyStudioRouter(conn: DatabaseConnection): express.Route
               })
           );
           const updatedRow = updatedUsers[0];
-          updatedQuota = computeUserQuota({
-            role: dbUser.role,
-            plan: dbUser.plan,
-            dailyAiCount: updatedRow
-              ? Number(updatedRow.dailyAiCount ?? 0)
-              : dbUser.dailyAiDate === today
-                ? Number(dbUser.dailyAiCount ?? 0) + 1
-                : 1,
-            dailyAiDate: updatedRow?.dailyAiDate ?? today,
-          });
+          updatedQuota = computeUserQuota(
+            {
+              role: dbUser.role,
+              plan: dbUser.plan,
+              planTier: dbUser.planTier,
+              proExpiresAt: dbUser.proExpiresAt,
+              proActivatedAt: dbUser.proActivatedAt,
+              dailyAiCount: updatedRow
+                ? Number(updatedRow.dailyAiCount ?? 0)
+                : dbUser.dailyAiDate === today
+                  ? Number(dbUser.dailyAiCount ?? 0) + 1
+                  : 1,
+              dailyAiDate: updatedRow?.dailyAiDate ?? today,
+            },
+            nowProvider()
+          );
         }
 
         res.status(responseStatus).json({

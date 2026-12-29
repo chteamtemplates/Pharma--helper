@@ -54,6 +54,12 @@ export const users = sqliteTable(
     plan: text('plan', { enum: ['free', 'pro'] })
       .notNull()
       .default('free'),
+    planTier: text('plan_tier', { enum: ['free', 'pro'] })
+      .notNull()
+      .default('free'),
+    proExpiresAt: text('pro_expires_at'),
+    proActivatedAt: text('pro_activated_at'),
+    proNotes: text('pro_notes'),
     dailyAiCount: integer('daily_ai_count').notNull().default(0),
     dailyAiDate: text('daily_ai_date'),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
@@ -1688,6 +1694,41 @@ export const userQuestionState = sqliteTable(
     primaryKey({ columns: [table.userId, table.questionId] }),
     index('idx_user_question_state_user_wrong').on(table.userId, table.wrongCount),
     index('idx_user_question_state_user_bookmarked').on(table.userId, table.isBookmarked),
+  ]
+);
+
+// ============================================================================
+// SUBSCRIPTIONS & PRO REQUESTS (ADDITIVE)
+// ============================================================================
+
+export const subscriptionRequests = sqliteTable(
+  'subscription_requests',
+  {
+    id: text('id').primaryKey(),
+    referenceCode: text('reference_code').notNull().unique(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    contactChannel: text('contact_channel', {
+      enum: ['telegram', 'email', 'phone', 'other'],
+    }).notNull(),
+    contactHandle: text('contact_handle').notNull(),
+    requestedDuration: text('requested_duration'),
+    message: text('message'),
+    status: text('status', {
+      enum: ['pending', 'approved', 'rejected', 'cancelled'],
+    })
+      .notNull()
+      .default('pending'),
+    adminNote: text('admin_note'),
+    reviewedBy: text('reviewed_by'),
+    reviewedAt: text('reviewed_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_subscription_requests_user_status').on(table.userId, table.status),
+    index('idx_subscription_requests_status_created').on(table.status, table.createdAt),
   ]
 );
 

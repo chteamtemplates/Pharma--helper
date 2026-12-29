@@ -10,6 +10,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Compass,
+  Crown,
   ExternalLink,
   Eye,
   FileText,
@@ -39,6 +40,8 @@ import {
   localizeResourceType,
 } from '../lib/i18nFormat';
 import { Dialog, DialogContent } from './ui/dialog';
+import { ProUpgradeModal } from './ProUpgradeModal';
+import type { ApiUser, SubscriptionStatusResponse } from '../lib/api';
 
 type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
 type ArtifactLanguage = 'mix' | 'fr' | 'ar' | 'en';
@@ -148,10 +151,16 @@ type ArtifactPayload = MindmapPayload | FlashcardsPayload | QuizPayload | Summar
 
 interface UserQuota {
   plan: 'free' | 'pro';
-  dailyAiUsed: number;
-  dailyAiLimit: number | null;
-  remainingToday: number | null;
+  tier?: 'free' | 'pro';
+  isPro?: boolean;
   isAdmin?: boolean;
+  proExpiresAt?: string | null;
+  dailyAiUsed: number;
+  usedToday?: number;
+  dailyAiLimit: number | null;
+  dailyLimit?: number | null;
+  remainingToday: number | null;
+  resetsAt?: string;
 }
 
 interface GenerateResponse<T> {
@@ -1717,7 +1726,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
   );
 });
 
-export function StudyStudioWorkspace() {
+export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
   const { locale, dir, t } = useI18n();
   const copy = COPY[locale] ?? COPY.fr;
 
@@ -1751,11 +1760,13 @@ export function StudyStudioWorkspace() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [progressSavedVisible, setProgressSavedVisible] = useState(false);
   const [quota, setQuota] = useState<UserQuota | null>(null);
+  const [proModalOpen, setProModalOpen] = useState(false);
+  const [proModalQuotaReason, setProModalQuotaReason] = useState(false);
   const [loadingStepIdx, setLoadingStepIdx] = useState(0);
   const prefsHydratedRef = useRef(false);
   const savedTimerRef = useRef<number | null>(null);
 
-  const isUnlimitedPlan = Boolean(quota && (quota.plan === 'pro' || quota.isAdmin));
+  const isUnlimitedPlan = Boolean(quota && (quota.isPro || quota.plan === 'pro' || quota.isAdmin));
 
   useEffect(() => {
     let active = true;
@@ -1767,22 +1778,45 @@ export function StudyStudioWorkspace() {
             user?: {
               role?: string;
               plan?: 'free' | 'pro';
+              tier?: 'free' | 'pro';
+              isPro?: boolean;
+              isAdmin?: boolean;
+              proExpiresAt?: string | null;
               dailyAiUsed?: number;
+              usedToday?: number;
               dailyAiLimit?: number | null;
+              dailyLimit?: number | null;
               remainingToday?: number | null;
+              resetsAt?: string;
             } | null;
           } | null
         ) => {
           if (!active || !data?.user) return;
           const u = data.user;
+          const isPro = Boolean(u.isPro ?? u.plan === 'pro');
+          const isAdmin = Boolean(u.isAdmin ?? u.role === 'admin');
+          const used = Number(u.usedToday ?? u.dailyAiUsed ?? 0);
+          const limit = u.dailyLimit !== undefined
+            ? u.dailyLimit
+            : u.dailyAiLimit !== undefined
+              ? u.dailyAiLimit
+              : isPro || isAdmin
+                ? null
+                : 10;
           setQuota({
-            plan: u.plan === 'pro' ? 'pro' : 'free',
-            dailyAiUsed: Number(u.dailyAiUsed ?? 0),
-            dailyAiLimit: u.dailyAiLimit === undefined ? 3 : u.dailyAiLimit,
-            remainingToday: u.remainingToday === undefined ? 3 : u.remainingToday,
-            isAdmin: u.role === 'admin',
+            plan: isPro ? 'pro' : 'free',
+            tier: isPro ? 'pro' : 'free',
+            isPro,
+            isAdmin,
+            proExpiresAt: u.proExpiresAt ?? null,
+            dailyAiUsed: used,
+            usedToday: used,
+            dailyAiLimit: limit,
+            dailyLimit: limit,
+            remainingToday: u.remainingToday === undefined ? (limit === null ? null : Math.max(0, limit - used)) : u.remainingToday,
+            resetsAt: u.resetsAt,
           });
-          if (u.plan !== 'pro' && u.role !== 'admin') {
+          if (!isPro && !isAdmin) {
             setGenCount((prev) => (prev > 10 ? 10 : prev));
           }
         }
@@ -2087,13 +2121,25 @@ export function StudyStudioWorkspace() {
       );
 
       if (!res.ok) {
+        let errCode: string | undefined;
         try {
-          const errPayload = (await res.clone().json()) as { usage?: UserQuota };
+          const errPayload = (await res.clone().json()) as { code?: string; usage?: UserQuota };
+          errCode = errPayload.code;
           if (errPayload.usage) {
-            setQuota((prev) => ({ ...errPayload.usage!, isAdmin: prev?.isAdmin }));
+            setQuota((prev) => ({
+              ...errPayload.usage!,
+              isAdmin: errPayload.usage!.isAdmin ?? prev?.isAdmin,
+            }));
           }
         } catch {
           // Ignore non-JSON error body
+        }
+        if (
+          res.status === 429 &&
+          (errCode === 'STUDIO_DAILY_QUOTA_REACHED' || errCode === 'FREE_DAILY_AI_LIMIT_REACHED')
+        ) {
+          setProModalQuotaReason(true);
+          setProModalOpen(true);
         }
         throw new Error(await readErrorMessage(res, copy));
       }
@@ -2409,38 +2455,65 @@ export function StudyStudioWorkspace() {
             <div className="ph-card p-5 sm:p-6 space-y-5">
               {/* Selected Source Header & Controls */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[var(--ph-border)]">
-                <div className="min-w-0">
+                <div className="min-w-0 space-y-1">
                   <h2 className="truncate text-lg font-semibold text-[var(--ph-text)]">
                     {selectedSource.title}
                   </h2>
-                  <p className="text-xs text-[var(--ph-text-subtle)]">
-                    {selectedSource.moduleName ? `${selectedSource.moduleName} · ` : ''}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ph-text-subtle)]">
+                    {selectedSource.moduleName ? <span>{selectedSource.moduleName}</span> : null}
                     <span className="tabular-nums">
                       {selectedSource.textLength.toLocaleString()} {copy.chars}
                     </span>
-                  </p>
+                    {selectedSource.textLength >= 1000 ? (
+                      <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3 shrink-0" />
+                        <span>{t('studioPhase4.sourceQualityOptimal')}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                        <AlertCircle className="h-3 w-3 shrink-0" />
+                        <span>{t('studioPhase4.sourceQualityShortBadge')}</span>
+                      </span>
+                    )}
+                  </div>
+                  {selectedSource.textLength < 1000 ? (
+                    <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                      {t('studioPhase4.sourceQualityShortHint')}
+                    </p>
+                  ) : null}
                 </div>
 
                 {/* Quota Badge + Mix / FR / AR / EN Toggle */}
                 <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
                   <div className="flex flex-wrap items-center gap-2">
                     {quota ? (
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border px-2.5 py-1 text-[11px] font-semibold tabular-nums ${
-                          isUnlimitedPlan
-                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                            : quota.dailyAiLimit !== null && quota.dailyAiUsed >= quota.dailyAiLimit
-                              ? 'border-[var(--ph-danger)]/40 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)]'
-                              : 'border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text-muted)]'
-                        }`}
-                      >
-                        <Sparkles className="h-3 w-3 shrink-0" />
-                        <span>
-                          {isUnlimitedPlan
-                            ? copy.quotaProLabel
-                            : copy.quotaFreeLabel(quota.dailyAiUsed, quota.dailyAiLimit ?? 3)}
+                      isUnlimitedPlan ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                          <Crown className="h-3 w-3 shrink-0" />
+                          <span>
+                            {quota.isAdmin ? t('pro.studioAdminBadge') : t('pro.studioProBadge')}
+                          </span>
                         </span>
-                      </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProModalQuotaReason(false);
+                            setProModalOpen(true);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-[var(--ph-radius-badge)] border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                            quota.dailyAiLimit !== null && quota.dailyAiUsed >= quota.dailyAiLimit
+                              ? 'border-[var(--ph-danger)]/40 bg-[var(--ph-danger-soft)] text-[var(--ph-danger)] hover:opacity-90'
+                              : 'border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]/60 text-[var(--ph-primary-text)] hover:bg-[var(--ph-primary-soft)]'
+                          }`}
+                        >
+                          <Sparkles className="h-3 w-3 shrink-0" />
+                          <span dir="ltr" className="tabular-nums">
+                            {quota.usedToday ?? quota.dailyAiUsed} / {quota.dailyLimit ?? quota.dailyAiLimit ?? 10}
+                          </span>
+                          <span>· {t('pro.upgradeShort')}</span>
+                        </button>
+                      )
                     ) : null}
                     <span className="text-xs text-[var(--ph-text-muted)]">{copy.langToggleLabel}</span>
                     <div
@@ -2735,6 +2808,32 @@ export function StudyStudioWorkspace() {
           )}
         </section>
       </div>
+
+      {/* Pro Upgrade Modal */}
+      <ProUpgradeModal
+        open={proModalOpen}
+        onOpenChange={(nextOpen) => {
+          setProModalOpen(nextOpen);
+          if (!nextOpen) setProModalQuotaReason(false);
+        }}
+        user={user ?? null}
+        quotaReason={proModalQuotaReason}
+        onStatusUpdated={(subStatus: SubscriptionStatusResponse) => {
+          setQuota({
+            plan: subStatus.isPro ? 'pro' : 'free',
+            tier: subStatus.tier,
+            isPro: subStatus.isPro,
+            isAdmin: subStatus.isAdmin,
+            proExpiresAt: subStatus.proExpiresAt,
+            dailyAiUsed: subStatus.usedToday,
+            usedToday: subStatus.usedToday,
+            dailyAiLimit: subStatus.dailyLimit,
+            dailyLimit: subStatus.dailyLimit,
+            remainingToday: subStatus.remainingToday,
+            resetsAt: subStatus.resetsAt,
+          });
+        }}
+      />
 
       {/* Linked Resource Preview Modal */}
       <Dialog open={linkedPreviewOpen} onOpenChange={setLinkedPreviewOpen}>
