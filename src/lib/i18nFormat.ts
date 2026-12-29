@@ -227,7 +227,7 @@ export function formatResourceFormatLabel(
 }
 
 export function formatSizeMb(sizeMb: number, locale: Locale): string {
-  const unit = locale === 'ar' ? 'م.ب' : 'MB';
+  const unit = locale === 'ar' ? 'م.ب' : locale === 'fr' ? 'Mo' : 'MB';
   const num = Number.isInteger(sizeMb) ? String(sizeMb) : sizeMb.toFixed(1);
   return `${num} ${unit}`;
 }

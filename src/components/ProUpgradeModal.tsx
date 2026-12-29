@@ -202,11 +202,11 @@ export function ProUpgradeModal({
       <DialogContent
         title={t('pro.modalTitle')}
         description={quotaReason ? t('pro.quotaReachedDesc') : t('pro.modalSubtitle')}
-        className="max-w-2xl"
+        className="max-w-2xl p-4 sm:p-5"
       >
-        <div dir={dir} className="space-y-5">
+        <div dir={dir} className="space-y-3">
           {quotaReason ? (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
               <Sparkles className="h-4 w-4 shrink-0 mt-0.5" />
               <p className="leading-relaxed">{t('pro.quotaReachedBanner')}</p>
             </div>
@@ -243,8 +243,8 @@ export function ProUpgradeModal({
           ) : (
             <>
               {/* Side-by-side comparison — NO public price */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3 space-y-2">
                   <div>
                     <p className="text-sm font-semibold text-[var(--ph-text)]">
                       {t('pro.planFreeTitle')}
@@ -253,7 +253,7 @@ export function ProUpgradeModal({
                       {t('pro.planFreeTagline')}
                     </p>
                   </div>
-                  <ul className="space-y-2 text-xs text-[var(--ph-text-muted)]">
+                  <ul className="space-y-1 text-xs text-[var(--ph-text-muted)]">
                     <li className="flex items-start gap-2">
                       <Check className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--ph-success)]" />
                       <span>{t('pro.freeFeatureHub')}</span>
@@ -273,7 +273,7 @@ export function ProUpgradeModal({
                   </ul>
                 </div>
 
-                <div className="rounded-xl border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]/50 p-4 space-y-3">
+                <div className="rounded-xl border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]/50 p-3 space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--ph-text)]">
@@ -285,7 +285,7 @@ export function ProUpgradeModal({
                       </p>
                     </div>
                   </div>
-                  <ul className="space-y-2 text-xs text-[var(--ph-text)]">
+                  <ul className="space-y-1 text-xs text-[var(--ph-text)]">
                     <li className="flex items-start gap-2">
                       <Check className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--ph-primary-text)]" />
                       <span>{t('pro.proFeatureAllFree')}</span>
@@ -428,7 +428,7 @@ export function ProUpgradeModal({
               ) : (
                 <form
                   onSubmit={handleSubmit}
-                  className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-4 sm:p-5 space-y-3.5"
+                  className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3.5 space-y-2.5"
                 >
                   <div className="space-y-0.5">
                     <h3 className="text-sm font-semibold text-[var(--ph-text)]">
@@ -440,13 +440,13 @@ export function ProUpgradeModal({
                   {errorMsg ? (
                     <div
                       role="alert"
-                      className="rounded-lg border border-[var(--ph-danger)] bg-[var(--ph-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--ph-danger)]"
+                      className="rounded-lg border border-[var(--ph-danger)] bg-[var(--ph-danger-soft)] px-3 py-2 text-xs text-[var(--ph-danger)]"
                     >
                       {errorMsg}
                     </div>
                   ) : null}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label htmlFor="pro-channel" className="block text-xs font-medium mb-1">
                         {t('pro.channelLabel')}
@@ -518,16 +518,16 @@ export function ProUpgradeModal({
                     </label>
                     <textarea
                       id="pro-message"
-                      rows={3}
+                      rows={2}
                       maxLength={1000}
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
                       placeholder={t('pro.messagePlaceholder')}
-                      className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
+                      className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-1.5 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
                     />
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     <a
                       href={telegramUrl}
                       target="_blank"

@@ -202,7 +202,8 @@ test('i18nFormat localizes raw backend enums across fr, en, and ar', () => {
 
   assert.equal(formatResourceFormatLabel('other', 'en'), 'FILE');
   assert.equal(formatResourceFormatLabel('pdf', 'en'), 'PDF');
-  assert.equal(formatSizeMb(2.4, 'fr'), '2.4 MB');
+  assert.equal(formatSizeMb(2.4, 'fr'), '2.4 Mo');
+  assert.equal(formatSizeMb(2.4, 'en'), '2.4 MB');
   assert.equal(formatSizeMb(2.4, 'ar'), '2.4 م.ب');
 });
 

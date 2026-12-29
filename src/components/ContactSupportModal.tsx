@@ -222,14 +222,14 @@ export function ContactSupportModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent title={copy.title} description={copy.description} className="max-w-xl">
-        <div className="space-y-5">
+      <DialogContent title={copy.title} description={copy.description} className="max-w-xl p-4 sm:p-5">
+        <div className="space-y-3.5">
           {channels.length > 0 ? (
-            <div className="space-y-2.5">
+            <div className="space-y-1.5">
               <p className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
                 {copy.channelsTitle}
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {channels.map((ch) => {
                   const Icon = ch.icon;
                   return (
@@ -238,7 +238,7 @@ export function ContactSupportModal({
                       href={ch.href}
                       target={ch.external ? '_blank' : undefined}
                       rel={ch.external ? 'noopener noreferrer' : undefined}
-                      className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2.5 text-sm transition-colors hover:border-[var(--ph-primary)] hover:bg-[var(--ph-primary-soft)]"
+                      className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-3 py-2 text-sm transition-colors hover:border-[var(--ph-primary)] hover:bg-[var(--ph-primary-soft)]"
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
                         <Icon className="h-4 w-4 shrink-0 text-[var(--ph-primary-text)]" />
@@ -268,9 +268,9 @@ export function ContactSupportModal({
             </p>
           )}
 
-          <div className="border-t border-[var(--ph-border)] pt-4">
+          <div className="border-t border-[var(--ph-border)] pt-3">
             {submitted ? (
-              <div className="rounded-lg border border-[var(--ph-success)]/40 bg-[var(--ph-surface-elevated)] p-5 text-center space-y-3">
+              <div className="rounded-lg border border-[var(--ph-success)]/40 bg-[var(--ph-surface-elevated)] p-4 text-center space-y-2.5">
                 <CheckCircle2 className="h-8 w-8 mx-auto text-[var(--ph-success)]" />
                 <div>
                   <p className="font-semibold text-sm text-[var(--ph-text)]">{copy.successTitle}</p>
@@ -286,7 +286,7 @@ export function ContactSupportModal({
                 </div>
               </div>
             ) : (
-              <form onSubmit={handleSubmit} className="space-y-3.5">
+              <form onSubmit={handleSubmit} className="space-y-2.5">
                 <p className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-text-subtle)]">
                   {copy.formTitle}
                 </p>
@@ -294,13 +294,13 @@ export function ContactSupportModal({
                 {errorMsg ? (
                   <div
                     role="alert"
-                    className="rounded-lg border border-[var(--ph-danger)] bg-[var(--ph-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--ph-danger)]"
+                    className="rounded-lg border border-[var(--ph-danger)] bg-[var(--ph-danger-soft)] px-3 py-2 text-xs text-[var(--ph-danger)]"
                   >
                     {errorMsg}
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label htmlFor="contact-name" className="block text-xs font-medium mb-1">
                       {copy.name}
@@ -357,15 +357,15 @@ export function ContactSupportModal({
                     required
                     minLength={10}
                     maxLength={3000}
-                    rows={4}
+                    rows={3}
                     value={message}
                     onChange={(e) => setMessage(e.target.value)}
                     placeholder={copy.messagePlaceholder}
-                    className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
+                    className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-1.5 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
                   />
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-1">
+                <div className="flex items-center justify-end gap-2 pt-0.5">
                   <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                     {copy.close}
                   </Button>

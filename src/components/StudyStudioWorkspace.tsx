@@ -1461,6 +1461,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
   prefillNotice?: string;
   onSourceSaved: (sourceId: string) => Promise<void>;
 }) {
+  const { locale } = useI18n();
   const [inputMode, setInputMode] = useState<'pdf' | 'text'>('pdf');
   const [dragActive, setDragActive] = useState(false);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
@@ -1645,7 +1646,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
           {pdfFile ? (
             <p className="mt-2.5 text-xs text-[var(--ph-text-muted)] truncate">
               {copy.selectedFile}: <strong className="text-[var(--ph-text)]">{pdfFile.name}</strong>{' '}
-              ({(pdfFile.size / 1024 / 1024).toFixed(2)} MB)
+              (<span dir="ltr">{formatSizeMb(pdfFile.size / 1024 / 1024, locale)}</span>)
             </p>
           ) : null}
         </div>
