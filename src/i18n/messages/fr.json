@@ -9,11 +9,13 @@
     "practice": "Pratiquer",
     "exams": "Examens",
     "revise": "Réviser",
+    "studio": "Studio",
     "analytics": "Analytique",
     "library": "Bibliothèque",
     "me": "Profil",
     "admin": "Administration",
     "moderator": "Modération",
+    "contact": "Contact",
     "moreTitle": "Navigation complète",
     "moreDesc": "Accédez aux autres espaces d'étude et paramètres.",
     "quickJump": "Rechercher..."
@@ -2051,6 +2053,9 @@
     "explanationMixTerm4": "AUC (IV)",
     "explanationMixEnd": " كمرجع لحساب توافر الطرق الأخرى.",
     "googleBtn": "Continuer avec Google",
+    "signInCta": "Se connecter",
+    "registerCta": "Créer un compte",
+    "backToHome": "Retour à l’accueil",
     "orLabel": "ou",
     "contactLabel": "Contact & Support"
   },

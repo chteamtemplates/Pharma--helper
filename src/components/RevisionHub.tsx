@@ -584,9 +584,10 @@ export function RevisionHub({
               type="button"
               size="sm"
               variant="primary"
+              className="min-h-[40px]"
               onClick={() => openResourceModal(resource)}
             >
-              <Eye className="h-3.5 w-3.5" />
+              <Eye className="h-3.5 w-3.5 shrink-0" />
               <span>{t('revisionHub.previewBtn')}</span>
             </Button>
           ) : null}
@@ -595,9 +596,9 @@ export function RevisionHub({
             href={resource.fileUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-subtle)] transition-colors"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface-subtle)] transition-colors"
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
             <span>{t('revisionHub.openOnDrive')}</span>
           </a>
 
@@ -606,9 +607,9 @@ export function RevisionHub({
               href={resource.downloadUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] transition-colors"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-3 py-1.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] hover:border-[var(--ph-border-strong)] transition-colors"
             >
-              <Download className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5 shrink-0" />
               <span>{t('revisionHub.downloadBtn')}</span>
             </a>
           ) : null}
@@ -618,9 +619,9 @@ export function RevisionHub({
               href={resource.correctionUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary)]/40 bg-[var(--ph-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 transition-opacity"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary)]/40 bg-[var(--ph-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 transition-opacity"
             >
-              <FileCheck2 className="h-3.5 w-3.5" />
+              <FileCheck2 className="h-3.5 w-3.5 shrink-0" />
               <span>{t('revisionHub.viewCorrection')}</span>
             </a>
           ) : null}
@@ -630,6 +631,7 @@ export function RevisionHub({
               type="button"
               size="sm"
               variant="outline"
+              className="min-h-[40px]"
               onClick={() => {
                 if (resource.type === 'exam') {
                   onOpenExamTarget({ studyYear: year, moduleId: resource.moduleId });
@@ -642,19 +644,19 @@ export function RevisionHub({
             >
               {resource.type === 'exam' ? (
                 <>
-                  <Clock className="h-3.5 w-3.5" />
+                  <Clock className="h-3.5 w-3.5 shrink-0" />
                   <span>{formatLinkedExamQcmButton(resource.linkedQuestionCount, locale)}</span>
                 </>
               ) : (
                 <>
-                  <Layers className="h-3.5 w-3.5" />
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
                   <span>{formatModuleQcmButton(resource.linkedQuestionCount, locale)}</span>
                 </>
               )}
             </Button>
           ) : resource.type === 'cours' ? (
-            <Button type="button" size="sm" variant="ghost" disabled>
-              <Layers className="h-3.5 w-3.5" />
+            <Button type="button" size="sm" variant="ghost" className="min-h-[40px]" disabled>
+              <Layers className="h-3.5 w-3.5 shrink-0" />
               <span>{t('revisionHub.noLinkedMcq')}</span>
             </Button>
           ) : null}
@@ -664,9 +666,10 @@ export function RevisionHub({
               type="button"
               size="sm"
               variant="ghost"
+              className="min-h-[40px]"
               onClick={() => handleOpenInStudio(resource.id)}
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
               <span>{t('revisionHub.openInStudio')}</span>
             </Button>
           ) : null}
@@ -1335,7 +1338,7 @@ export function RevisionHub({
                 <iframe
                   title={previewResource.title}
                   src={previewResource.previewUrl}
-                  className="w-full h-[68vh] rounded-lg border border-[var(--ph-border)] bg-white"
+                  className="w-full h-[65dvh] rounded-lg border border-[var(--ph-border)] bg-white"
                   sandbox="allow-scripts allow-same-origin allow-popups"
                   allow="autoplay"
                 />

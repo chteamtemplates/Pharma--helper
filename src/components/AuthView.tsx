@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, LifeBuoy, RotateCcw, Send, Sparkles, XCircle } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, LifeBuoy, Mail, RotateCcw, Send, Sparkles, XCircle } from 'lucide-react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { ContactSupportModal } from './ContactSupportModal';
 import {
@@ -96,6 +96,16 @@ function mapGoogleAuthError(code: string, locale: Locale): string {
   }
 }
 
+type AuthViewMode = 'welcome' | 'login' | 'register';
+
+function readAuthModeFromHash(): AuthViewMode {
+  if (typeof window === 'undefined') return 'welcome';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim().split(/[/?]/)[0];
+  if (raw === 'login') return 'login';
+  if (raw === 'register') return 'register';
+  return 'welcome';
+}
+
 interface AuthViewProps {
   adminClaimed: boolean;
   universities: UniversityItem[];
@@ -114,10 +124,17 @@ export function AuthView({
   const { locale, setLocale, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
 
-  const [tab, setTab] = useState<'login' | 'register' | 'claim'>('login');
+  const [authMode, setAuthMode] = useState<AuthViewMode>(() =>
+    sessionNotice ? 'login' : readAuthModeFromHash()
+  );
+  const [tab, setTab] = useState<'login' | 'register' | 'claim'>(() => {
+    const initial = readAuthModeFromHash();
+    return initial === 'register' ? 'register' : 'login';
+  });
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [contactOpen, setContactOpen] = useState(false);
+  const [contactEmail, setContactEmail] = useState<string | null>(null);
 
   // Interactive landing preview QCM state
   const [previewAnswer, setPreviewAnswer] = useState<'A' | 'B' | 'C' | 'D' | null>(null);
@@ -174,10 +191,50 @@ export function AuthView({
   }, [isDevDiag]);
 
   useEffect(() => {
+    function syncModeFromHash() {
+      const next = readAuthModeFromHash();
+      setAuthMode(next);
+      if (next === 'login' || next === 'register') {
+        setTab(next);
+      }
+      setErrorMsg(null);
+    }
+    window.addEventListener('hashchange', syncModeFromHash);
+    window.addEventListener('popstate', syncModeFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncModeFromHash);
+      window.removeEventListener('popstate', syncModeFromHash);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ contactEmail?: string | null }>('/api/contact/info')
+      .then((res) => {
+        if (!cancelled && res.contactEmail) {
+          setContactEmail(res.contactEmail);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (sessionNotice) {
+      setAuthMode('login');
+      setTab('login');
+    }
+  }, [sessionNotice]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const authError = params.get('authError');
     if (authError) {
+      setAuthMode('login');
+      setTab('login');
       setErrorMsg(mapGoogleAuthError(authError, locale));
       params.delete('authError');
       const nextSearch = params.toString();
@@ -185,6 +242,20 @@ export function AuthView({
       window.history.replaceState({}, '', nextUrl);
     }
   }, [locale]);
+
+  function navigateAuthMode(next: AuthViewMode) {
+    setErrorMsg(null);
+    setAuthMode(next);
+    if (next === 'login' || next === 'register') {
+      setTab(next);
+    }
+    if (typeof window !== 'undefined') {
+      const targetHash = next === 'welcome' ? '#welcome' : `#${next}`;
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, '', targetHash);
+      }
+    }
+  }
 
   function handleGoogleSignIn() {
     setErrorMsg(null);
@@ -306,11 +377,15 @@ export function AuthView({
   return (
     <div className="min-h-screen bg-[var(--ph-bg)] text-[var(--ph-text)] flex flex-col">
       <header className="sticky top-0 z-20 border-b border-[var(--ph-border)] ph-header-glass">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => navigateAuthMode('welcome')}
+            className="flex items-center gap-2.5 min-w-0 cursor-pointer rounded-[var(--ph-radius-control)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ph-primary)]"
+          >
             <BrandMark className="h-7 w-7 shrink-0" />
-            <BrandWordmark className="text-base" />
-          </div>
+            <BrandWordmark className="text-base truncate" />
+          </button>
           <div className="flex items-center gap-2 shrink-0">
             <div
               role="group"
@@ -353,21 +428,53 @@ export function AuthView({
         </div>
       </header>
 
-      <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 py-10 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start ph-view-enter">
-        <section className="lg:col-span-6 space-y-7 pt-2">
-          <div className="space-y-3">
-            <p className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[var(--ph-primary-text)]">
-              {t('auth.academicScopeBadge')}
-            </p>
-            <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight leading-[1.15] text-balance">
-              {t('brand.tagline')}
-            </h1>
-            <p className="text-[15px] text-[var(--ph-text-muted)] leading-relaxed max-w-lg">
-              {t('home.phaseStatusBody')}
-            </p>
-          </div>
+      {authMode === 'welcome' ? (
+        <>
+          <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 py-8 sm:py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start ph-view-enter">
+            <section className="lg:col-span-6 space-y-6 pt-1">
+              <div className="space-y-3">
+                <p className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[var(--ph-primary-text)]">
+                  {t('auth.academicScopeBadge')}
+                </p>
+                <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight leading-[1.15] text-balance">
+                  {t('brand.tagline')}
+                </h1>
+                <p className="text-sm sm:text-[15px] text-[var(--ph-text-muted)] leading-relaxed max-w-lg">
+                  {t('home.phaseStatusBody')}
+                </p>
+              </div>
 
-          <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[var(--ph-border)] pt-5">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
+                <Button
+                  type="button"
+                  size="lg"
+                  className="w-full sm:w-auto min-h-[44px]"
+                  onClick={() => navigateAuthMode('login')}
+                >
+                  {t('landingPreview.signInCta')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="lg"
+                  className="w-full sm:w-auto min-h-[44px] gap-2.5"
+                  onClick={handleGoogleSignIn}
+                >
+                  <GoogleMark className="h-4 w-4 shrink-0" />
+                  <span>{t('landingPreview.googleBtn')}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="lg"
+                  className="w-full sm:w-auto min-h-[44px]"
+                  onClick={() => navigateAuthMode('register')}
+                >
+                  {t('landingPreview.registerCta')}
+                </Button>
+              </div>
+
+              <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[var(--ph-border)] pt-5">
             <li className="flex items-start gap-2.5 rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface)] p-3">
               <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]">
                 <IconPractice className="h-3.5 w-3.5" />
@@ -564,15 +671,64 @@ export function AuthView({
               </div>
             ) : null}
           </div>
-        </section>
+            </section>
+          </main>
 
-        <section className="lg:col-span-6">
-          <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-6 sm:p-8">
+          <footer className="border-t border-[var(--ph-border)]/70 py-4 px-4 sm:px-6">
+            <div className="mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--ph-text-muted)]">
+              <span className="font-medium text-[var(--ph-text-subtle)]">{t('brand.name')}</span>
+              <div className="flex flex-wrap items-center gap-4">
+                <a
+                  href="https://t.me/Chahine00"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors"
+                >
+                  <Send className="h-3.5 w-3.5 shrink-0" />
+                  <span dir="ltr">@Chahine00</span>
+                </a>
+                {contactEmail ? (
+                  <a
+                    href={`mailto:${contactEmail}`}
+                    className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors"
+                  >
+                    <Mail className="h-3.5 w-3.5 shrink-0" />
+                    <span dir="ltr">{contactEmail}</span>
+                  </a>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setContactOpen(true)}
+                  className="inline-flex items-center gap-1.5 hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+                >
+                  <LifeBuoy className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t('landingPreview.contactLabel')}</span>
+                </button>
+              </div>
+            </div>
+          </footer>
+        </>
+      ) : (
+        <main className="flex-1 mx-auto w-full max-w-md px-4 sm:px-6 py-8 sm:py-12 ph-view-enter">
+          <button
+            type="button"
+            onClick={() => navigateAuthMode('welcome')}
+            className="mb-4 inline-flex min-h-[40px] items-center gap-1.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4 rtl:rotate-180" />
+            <span>{t('landingPreview.backToHome')}</span>
+          </button>
+
+          <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface)] p-5 sm:p-8">
             <Tabs
               value={tab}
               onValueChange={(v) => {
                 setErrorMsg(null);
-                setTab(v as 'login' | 'register' | 'claim');
+                const nextTab = v as 'login' | 'register' | 'claim';
+                setTab(nextTab);
+                if (nextTab === 'login' || nextTab === 'register') {
+                  navigateAuthMode(nextTab);
+                }
               }}
             >
               <TabsList className="w-full justify-start mb-6">
@@ -1037,8 +1193,8 @@ export function AuthView({
               </div>
             </div>
           ) : null}
-        </section>
-      </main>
+        </main>
+      )}
       <ContactSupportModal open={contactOpen} onOpenChange={setContactOpen} />
     </div>
   );

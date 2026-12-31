@@ -9,11 +9,13 @@
     "practice": "التدريب",
     "exams": "الامتحانات",
     "revise": "مراجعة",
+    "studio": "الاستوديو",
     "analytics": "التحليلات",
     "library": "المكتبة",
     "me": "حسابي",
     "admin": "الإدارة",
     "moderator": "المراجعة العلمية",
+    "contact": "التواصل",
     "moreTitle": "القائمة الكاملة",
     "moreDesc": "انتقل إلى بقية فضاءات الدراسة والإعدادات.",
     "quickJump": "بحث..."
@@ -2051,6 +2053,9 @@
     "explanationMixTerm4": "AUC (IV)",
     "explanationMixEnd": " كمرجع لحساب توافر الطرق الأخرى.",
     "googleBtn": "المتابعة باستخدام Google",
+    "signInCta": "تسجيل الدخول",
+    "registerCta": "إنشاء حساب",
+    "backToHome": "العودة إلى الرئيسية",
     "orLabel": "أو",
     "contactLabel": "التواصل والدعم"
   },

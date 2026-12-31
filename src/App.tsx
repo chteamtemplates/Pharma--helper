@@ -236,7 +236,10 @@ function PharmaHelperRoot() {
       setUser(null);
       setActiveExamAttempt(null);
       setAuthNotice(null);
-      navigate('home');
+      setActiveRoute('home');
+      if (typeof window !== 'undefined' && window.location.hash !== '#welcome') {
+        window.history.pushState(null, '', '#welcome');
+      }
       try {
         const setupRes = await apiFetch<{ adminClaimed: boolean }>('/api/auth/setup-status');
         setAdminClaimed(setupRes.adminClaimed);

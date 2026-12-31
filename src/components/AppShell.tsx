@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BrandMark, BrandWordmark } from './BrandMark';
 import { CommandPalette } from './CommandPalette';
-import { LifeBuoy, Send, Sparkles } from 'lucide-react';
+import { LifeBuoy, MoreHorizontal, Send, Sparkles } from 'lucide-react';
 import { ContactSupportModal } from './ContactSupportModal';
 import {
   IconAdmin,
@@ -59,8 +59,10 @@ export function AppShell({
   const { theme, toggleTheme } = useTheme();
   const [commandOpen, setCommandOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLDivElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [indicator, setIndicator] = useState<{ x: number; width: number; visible: boolean }>({
@@ -86,7 +88,7 @@ export function AppShell({
     { id: 'practice', label: t('nav.practice'), icon: IconPractice },
     { id: 'exams', label: t('nav.exams'), icon: IconExams },
     { id: 'revise', label: t('nav.revise'), icon: IconRevise },
-    { id: 'studio', label: locale === 'ar' ? 'الاستوديو' : 'Studio', icon: Sparkles },
+    { id: 'studio', label: t('nav.studio'), icon: Sparkles },
     { id: 'analytics', label: t('nav.analytics'), icon: IconAnalytics },
     { id: 'library', label: t('nav.library'), icon: IconLibrary },
   ];
@@ -137,14 +139,20 @@ export function AppShell({
   }, []);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !moreOpen) return;
     function onPointerDown(e: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (menuOpen && menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
+      }
+      if (moreOpen && moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
       }
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        setMoreOpen(false);
+      }
     }
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKey);
@@ -152,7 +160,7 @@ export function AppShell({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [menuOpen]);
+  }, [menuOpen, moreOpen]);
 
   const initials = (user.fullName || user.username || 'P')
     .trim()
@@ -165,15 +173,15 @@ export function AppShell({
     <div className="min-h-screen bg-[var(--ph-bg)] text-[var(--ph-text)] flex flex-col">
       {/* Single streamlined sticky translucent header */}
       <header className="sticky top-0 z-30 border-b border-[var(--ph-border)] ph-header-glass">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="mx-auto max-w-7xl px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
           {/* Brand */}
           <button
             type="button"
             onClick={() => onNavigate('home')}
-            className="group flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer rounded-[var(--ph-radius-control)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ph-primary)]"
+            className="group flex items-center gap-2 sm:gap-2.5 whitespace-nowrap min-w-0 cursor-pointer rounded-[var(--ph-radius-control)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ph-primary)]"
           >
             <BrandMark className="h-7 w-7 shrink-0 transition-transform duration-150 ph-ease group-hover:scale-[1.04] group-active:scale-[0.96]" />
-            <BrandWordmark className="text-[15px]" />
+            <BrandWordmark className="text-sm sm:text-[15px] truncate" />
           </button>
 
           {/* 5 Core student destinations with GPU sliding active indicator */}
@@ -418,7 +426,7 @@ export function AppShell({
       {/* Main content area with calm GPU enter animation */}
       <main
         key={activeRoute}
-        className="flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-12 ph-view-enter"
+        className="flex-1 mx-auto w-full max-w-7xl px-3.5 sm:px-6 py-5 sm:py-8 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-12 ph-view-enter"
       >
         {children}
       </main>
@@ -448,36 +456,150 @@ export function AppShell({
         </div>
       </footer>
 
-      {/* Mobile bottom tab navigation (exactly 5 core student destinations) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 border-t border-[var(--ph-border)] ph-header-glass grid grid-cols-7 px-1 pb-safe"
-      >
-        {coreNavItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeRoute === item.id;
-          return (
+      {/* Mobile bottom tab navigation (4 primary destinations + Plus menu) */}
+      <div ref={moreRef} className="md:hidden">
+        {moreOpen ? (
+          <div
+            role="menu"
+            aria-label={t('nav.moreTitle')}
+            className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] end-3 z-40 w-60 rounded-[var(--ph-radius-card)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] p-2 shadow-xl space-y-1"
+          >
+            {(
+              [
+                { id: 'practice' as AppRoute, label: t('nav.practice'), icon: IconPractice },
+                { id: 'analytics' as AppRoute, label: t('nav.analytics'), icon: IconAnalytics },
+                { id: 'library' as AppRoute, label: t('nav.library'), icon: IconLibrary },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeRoute === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onNavigate(item.id);
+                  }}
+                  className={`w-full min-h-[40px] flex items-center gap-2.5 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)] font-medium'
+                      : 'text-[var(--ph-text-muted)] hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)]'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+
             <button
-              key={item.id}
               type="button"
-              onClick={() => onNavigate(item.id)}
-              aria-current={isActive ? 'page' : undefined}
-              className={`relative flex flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors cursor-pointer active:scale-[0.96] ${
-                isActive ? 'text-[var(--ph-primary-text)]' : 'text-[var(--ph-text-muted)]'
-              }`}
+              role="menuitem"
+              onClick={() => {
+                setMoreOpen(false);
+                setContactOpen(true);
+              }}
+              className="w-full min-h-[40px] flex items-center gap-2.5 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm text-[var(--ph-text-muted)] transition-colors hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)] cursor-pointer"
             >
-              {isActive ? (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-[var(--ph-primary)]"
-                />
-              ) : null}
-              <Icon className="h-4.5 w-4.5 shrink-0" />
-              <span className="truncate max-w-[68px]">{item.label}</span>
+              <LifeBuoy className="h-4 w-4 shrink-0" />
+              <span>{t('nav.contact')}</span>
             </button>
-          );
-        })}
-      </nav>
+
+            {canAccessStaffConsole ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMoreOpen(false);
+                  onNavigate('admin');
+                }}
+                className={`w-full min-h-[40px] flex items-center gap-2.5 rounded-[var(--ph-radius-control)] px-2.5 py-2 text-start text-sm transition-colors cursor-pointer ${
+                  activeRoute === 'admin'
+                    ? 'bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)] font-medium'
+                    : 'text-[var(--ph-text-muted)] hover:bg-[var(--ph-surface)] hover:text-[var(--ph-text)]'
+                }`}
+              >
+                <IconAdmin className="h-4 w-4 shrink-0" />
+                <span>{user.role === 'admin' ? t('nav.admin') : t('nav.moderator')}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        <nav
+          aria-label="Mobile navigation"
+          className="fixed bottom-0 inset-x-0 z-30 border-t border-[var(--ph-border)] ph-header-glass pb-[env(safe-area-inset-bottom)]"
+        >
+          <div className="grid grid-cols-5 h-16 px-1">
+            {(
+              [
+                { id: 'home' as AppRoute, label: t('nav.home'), icon: IconHome },
+                { id: 'revise' as AppRoute, label: t('nav.revise'), icon: IconRevise },
+                { id: 'studio' as AppRoute, label: t('nav.studio'), icon: Sparkles },
+                { id: 'exams' as AppRoute, label: t('nav.exams'), icon: IconExams },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeRoute === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onNavigate(item.id);
+                  }}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative flex flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors cursor-pointer active:scale-[0.96] ${
+                    isActive ? 'text-[var(--ph-primary-text)]' : 'text-[var(--ph-text-muted)]'
+                  }`}
+                >
+                  {isActive ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-[var(--ph-primary)]"
+                    />
+                  ) : null}
+                  <Icon className="h-4.5 w-4.5 shrink-0" />
+                  <span className="truncate max-w-[68px]">{item.label}</span>
+                </button>
+              );
+            })}
+
+            {(() => {
+              const isMoreRouteActive =
+                activeRoute === 'practice' ||
+                activeRoute === 'analytics' ||
+                activeRoute === 'library' ||
+                activeRoute === 'admin';
+              return (
+                <button
+                  type="button"
+                  onClick={() => setMoreOpen((prev) => !prev)}
+                  aria-expanded={moreOpen}
+                  aria-haspopup="menu"
+                  className={`relative flex flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors cursor-pointer active:scale-[0.96] ${
+                    moreOpen || isMoreRouteActive
+                      ? 'text-[var(--ph-primary-text)]'
+                      : 'text-[var(--ph-text-muted)]'
+                  }`}
+                >
+                  {isMoreRouteActive ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-[var(--ph-primary)]"
+                    />
+                  ) : null}
+                  <MoreHorizontal className="h-4.5 w-4.5 shrink-0" />
+                  <span className="truncate max-w-[68px]">{t('common.more')}</span>
+                </button>
+              );
+            })()}
+          </div>
+        </nav>
+      </div>
 
       <CommandPalette
         open={commandOpen}

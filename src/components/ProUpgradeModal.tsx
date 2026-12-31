@@ -523,7 +523,7 @@ export function ProUpgradeModal({
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
                       placeholder={t('pro.messagePlaceholder')}
-                      className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-1.5 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
+                      className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-1.5 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--ph-primary-soft)] resize-y"
                     />
                   </div>
 

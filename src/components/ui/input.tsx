@@ -8,7 +8,7 @@ export const Input = React.forwardRef<
   <input
     ref={ref}
     className={cn(
-      'w-full min-h-[40px] rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
+      'w-full min-h-[40px] rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
       className
     )}
     {...props}
@@ -23,7 +23,7 @@ export const SelectField = React.forwardRef<
   <select
     ref={ref}
     className={cn(
-      'w-full min-h-[40px] rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
+      'w-full min-h-[40px] rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-base md:text-sm text-[var(--ph-text)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
       className
     )}
     {...props}
@@ -38,7 +38,7 @@ export const TextArea = React.forwardRef<
   <textarea
     ref={ref}
     className={cn(
-      'w-full rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
+      'w-full rounded-lg border border-[var(--ph-border-strong)] bg-[var(--ph-surface)] px-3 py-2 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ph-primary)] disabled:opacity-50',
       className
     )}
     {...props}

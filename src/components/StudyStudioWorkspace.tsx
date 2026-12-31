@@ -1660,7 +1660,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
             onChange={(e) => setTextInput(e.target.value.slice(0, MAX_TEXT_CHARS))}
             rows={5}
             placeholder={copy.fieldTextPlaceholder}
-            className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-2 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none resize-y"
+            className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-2 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none resize-y"
           />
           <p className="text-end text-[11px] text-[var(--ph-text-subtle)] tabular-nums">
             {textInput.length.toLocaleString()} / {MAX_TEXT_CHARS.toLocaleString()} {copy.charLimitHint}
@@ -1679,7 +1679,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
             onChange={(e) => setTitleInput(e.target.value)}
             maxLength={200}
             placeholder={copy.fieldTitlePlaceholder}
-            className="w-full h-9 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
+            className="w-full min-h-[40px] md:min-h-0 md:h-9 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
           />
         </div>
 
@@ -1693,7 +1693,7 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
             onChange={(e) => setModuleInput(e.target.value)}
             maxLength={120}
             placeholder={copy.fieldModulePlaceholder}
-            className="w-full h-9 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
+            className="w-full min-h-[40px] md:min-h-0 md:h-9 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
           />
         </div>
       </div>
@@ -2723,7 +2723,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                         onChange={(e) => setGenFocusTopic(e.target.value.slice(0, 200))}
                         maxLength={200}
                         placeholder={copy.settingsFocusPlaceholder}
-                        className="w-full h-8 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-2.5 text-xs text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
+                        className="w-full min-h-[40px] md:min-h-0 md:h-8 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] px-2.5 text-base md:text-xs text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none"
                       />
                     </div>
                   </div>
@@ -2862,7 +2862,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                 <iframe
                   title={linkedResource.title}
                   src={linkedResource.preview_url}
-                  className="w-full h-[68vh] rounded-lg border border-[var(--ph-border)] bg-white"
+                  className="w-full h-[65dvh] rounded-lg border border-[var(--ph-border)] bg-white"
                   sandbox="allow-scripts allow-same-origin allow-popups"
                   allow="autoplay"
                 />
