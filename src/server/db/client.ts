@@ -4,6 +4,7 @@ import { createClient, type Client, type InArgs, type ResultSet, type Transactio
 import { drizzle, type LibSQLDatabase } from 'drizzle-orm/libsql';
 import * as schema from './schema';
 import {
+  buildTursoInitDiagnostics,
   DatabaseConfigurationError,
   detectDatabaseDriverConfig,
   type DatabaseDriverConfig,
@@ -158,18 +159,35 @@ export async function createDatabase(customPathOrUrl?: string): Promise<Database
   });
 
   // Enforce foreign keys cleanly across both local SQLite/libSQL and Turso
-  await client.execute('PRAGMA foreign_keys = ON');
+  try {
+    await client.execute('PRAGMA foreign_keys = ON');
 
-  if (config.mode === 'local-sqlite') {
-    const isMem = config.sqlitePath === ':memory:';
-    if (!isMem) {
-      await client.execute('PRAGMA journal_mode = WAL');
-      await client.execute('PRAGMA synchronous = NORMAL');
+    if (config.mode === 'local-sqlite') {
+      const isMem = config.sqlitePath === ':memory:';
+      if (!isMem) {
+        await client.execute('PRAGMA journal_mode = WAL');
+        await client.execute('PRAGMA synchronous = NORMAL');
+      }
+      await client.execute('PRAGMA busy_timeout = 5000');
+    } else {
+      // Fail-closed connectivity handshake for remote Turso connections
+      await withDbRetry(() => client.execute('SELECT 1 AS ok'));
     }
-    await client.execute('PRAGMA busy_timeout = 5000');
-  } else {
-    // Fail-closed connectivity handshake for remote Turso connections
-    await withDbRetry(() => client.execute('SELECT 1 AS ok'));
+  } catch (err) {
+    if (config.mode === 'libsql-turso') {
+      const diag = buildTursoInitDiagnostics(err, {
+        url: config.tursoUrl,
+        rawUrl: customPathOrUrl ?? process.env.TURSO_DATABASE_URL,
+        rawToken: process.env.TURSO_AUTH_TOKEN,
+      });
+      console.error('[db] Turso initialization failed:', JSON.stringify(diag));
+    }
+    try {
+      client.close();
+    } catch {
+      // Ignore close error during failed initialization
+    }
+    throw err;
   }
 
   const db = drizzle(client, { schema });

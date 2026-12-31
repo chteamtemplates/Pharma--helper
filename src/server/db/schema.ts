@@ -1567,11 +1567,33 @@ export const studySources = sqliteTable(
     moduleName: text('module_name'),
     sourceHash: text('source_hash').notNull(),
     extractedText: text('extracted_text').notNull(),
+    sourceType: text('source_type', { enum: ['pdf', 'text'] })
+      .notNull()
+      .default('text'),
+    resourceId: text('resource_id'),
+    pageCount: integer('page_count'),
     createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
   },
   (table) => [
     uniqueIndex('uq_study_sources_user_hash').on(table.userId, table.sourceHash),
     index('idx_study_sources_user_created').on(table.userId, table.createdAt),
+  ]
+);
+
+export const revisionPdfCache = sqliteTable(
+  'revision_pdf_cache',
+  {
+    resourceId: text('resource_id')
+      .primaryKey()
+      .references(() => revisionResources.id, { onDelete: 'cascade' }),
+    driveFileId: text('drive_file_id').notNull(),
+    extractedText: text('extracted_text').notNull(),
+    charCount: integer('char_count').notNull(),
+    pageCount: integer('page_count').notNull().default(0),
+    extractedAt: text('extracted_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    index('idx_revision_pdf_cache_drive_file').on(table.driveFileId),
   ]
 );
 

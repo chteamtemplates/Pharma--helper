@@ -66,6 +66,7 @@ __export(schema_exports, {
   questions: () => questions,
   reports: () => reports,
   reviewLogs: () => reviewLogs,
+  revisionPdfCache: () => revisionPdfCache,
   revisionResources: () => revisionResources,
   revisionSessionItems: () => revisionSessionItems,
   revisionSessions: () => revisionSessions,
@@ -1398,11 +1399,28 @@ var studySources = sqliteTable(
     moduleName: text("module_name"),
     sourceHash: text("source_hash").notNull(),
     extractedText: text("extracted_text").notNull(),
+    sourceType: text("source_type", { enum: ["pdf", "text"] }).notNull().default("text"),
+    resourceId: text("resource_id"),
+    pageCount: integer("page_count"),
     createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
   },
   (table) => [
     uniqueIndex("uq_study_sources_user_hash").on(table.userId, table.sourceHash),
     index("idx_study_sources_user_created").on(table.userId, table.createdAt)
+  ]
+);
+var revisionPdfCache = sqliteTable(
+  "revision_pdf_cache",
+  {
+    resourceId: text("resource_id").primaryKey().references(() => revisionResources.id, { onDelete: "cascade" }),
+    driveFileId: text("drive_file_id").notNull(),
+    extractedText: text("extracted_text").notNull(),
+    charCount: integer("char_count").notNull(),
+    pageCount: integer("page_count").notNull().default(0),
+    extractedAt: text("extracted_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+  },
+  (table) => [
+    index("idx_revision_pdf_cache_drive_file").on(table.driveFileId)
   ]
 );
 var studyArtifacts = sqliteTable(
@@ -1600,7 +1618,7 @@ function isRemoteHttpOrLibsqlUrl(url) {
   return /^(libsql|https?|wss?):\/\//i.test(url.trim());
 }
 function stripOuterQuotes(value) {
-  let current = value.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  let current = value.replace(/[\u200B-\u200D\uFEFF\r\n]+/g, "").trim();
   for (let i = 0; i < 3; i += 1) {
     if (current.length >= 2 && (current.startsWith('"') && current.endsWith('"') || current.startsWith("'") && current.endsWith("'") || current.startsWith("`") && current.endsWith("`"))) {
       current = current.slice(1, -1).trim();
@@ -1609,6 +1627,65 @@ function stripOuterQuotes(value) {
     }
   }
   return current;
+}
+function inspectRawEnvFlags(raw) {
+  if (raw === void 0 || raw.length === 0) {
+    return {
+      present: false,
+      hadOuterWhitespace: false,
+      hadOuterQuotes: false,
+      hadLineBreaks: false
+    };
+  }
+  const hadLineBreaks = /[\r\n]/.test(raw);
+  const hadOuterWhitespace = raw !== raw.trim();
+  const trimmed = raw.replace(/[\u200B-\u200D\uFEFF\r\n]+/g, "").trim();
+  const hadOuterQuotes = trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'") || trimmed.startsWith("`") && trimmed.endsWith("`"));
+  return {
+    present: trimmed.length > 0,
+    hadOuterWhitespace,
+    hadOuterQuotes,
+    hadLineBreaks
+  };
+}
+function extractUrlSchemeOnly(rawUrl) {
+  if (!rawUrl) return "none";
+  const cleaned = stripOuterQuotes(rawUrl);
+  if (!cleaned) return "none";
+  if (/^turso:\/\//i.test(cleaned)) return "turso:";
+  try {
+    return new URL(cleaned).protocol.toLowerCase();
+  } catch {
+    const match = cleaned.match(/^([a-z][a-z0-9+.-]*:)/i);
+    if (match?.[1]) return match[1].toLowerCase();
+    return "invalid";
+  }
+}
+function buildTursoInitDiagnostics(err, options) {
+  const rawUrl = options?.rawUrl ?? process.env.TURSO_DATABASE_URL;
+  const rawToken = options?.rawToken ?? process.env.TURSO_AUTH_TOKEN;
+  const urlFlags = inspectRawEnvFlags(rawUrl);
+  const tokenFlags = inspectRawEnvFlags(rawToken);
+  const rawCode = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : null;
+  const rawStatus = err && typeof err === "object" && "status" in err && typeof err.status === "number" ? err.status : null;
+  const errMsg = err instanceof Error ? err.message : String(err ?? "");
+  const statusFromMsg = errMsg.match(/\bHTTP\s+status\s+(\d{3})\b/i)?.[1];
+  const status = rawStatus ?? (statusFromMsg ? Number(statusFromMsg) : null);
+  const hint = status === 401 ? "HTTP 401 from Turso usually means TURSO_AUTH_TOKEN is expired, revoked, rotated, or does not match TURSO_DATABASE_URL in Vercel env vars." : null;
+  return {
+    hasUrl: urlFlags.present || Boolean(options?.url),
+    urlScheme: extractUrlSchemeOnly(options?.url ?? rawUrl),
+    hasToken: tokenFlags.present,
+    urlHadOuterWhitespace: urlFlags.hadOuterWhitespace,
+    urlHadOuterQuotes: urlFlags.hadOuterQuotes,
+    urlHadLineBreaks: urlFlags.hadLineBreaks,
+    tokenHadOuterWhitespace: tokenFlags.hadOuterWhitespace,
+    tokenHadOuterQuotes: tokenFlags.hadOuterQuotes,
+    tokenHadLineBreaks: tokenFlags.hadLineBreaks,
+    status,
+    code: rawCode,
+    hint
+  };
 }
 function normalizeEnvValue(raw, expectedKey) {
   if (!raw) return void 0;
@@ -1864,16 +1941,32 @@ async function createDatabase(customPathOrUrl) {
     url: clientUrl,
     ...authToken ? { authToken } : {}
   });
-  await client.execute("PRAGMA foreign_keys = ON");
-  if (config.mode === "local-sqlite") {
-    const isMem = config.sqlitePath === ":memory:";
-    if (!isMem) {
-      await client.execute("PRAGMA journal_mode = WAL");
-      await client.execute("PRAGMA synchronous = NORMAL");
+  try {
+    await client.execute("PRAGMA foreign_keys = ON");
+    if (config.mode === "local-sqlite") {
+      const isMem = config.sqlitePath === ":memory:";
+      if (!isMem) {
+        await client.execute("PRAGMA journal_mode = WAL");
+        await client.execute("PRAGMA synchronous = NORMAL");
+      }
+      await client.execute("PRAGMA busy_timeout = 5000");
+    } else {
+      await withDbRetry(() => client.execute("SELECT 1 AS ok"));
     }
-    await client.execute("PRAGMA busy_timeout = 5000");
-  } else {
-    await withDbRetry(() => client.execute("SELECT 1 AS ok"));
+  } catch (err) {
+    if (config.mode === "libsql-turso") {
+      const diag = buildTursoInitDiagnostics(err, {
+        url: config.tursoUrl,
+        rawUrl: customPathOrUrl ?? process.env.TURSO_DATABASE_URL,
+        rawToken: process.env.TURSO_AUTH_TOKEN
+      });
+      console.error("[db] Turso initialization failed:", JSON.stringify(diag));
+    }
+    try {
+      client.close();
+    } catch {
+    }
+    throw err;
   }
   const db = drizzle(client, { schema: schema_exports });
   const execute = (sqlText, args) => withDbRetry(() => args !== void 0 ? client.execute({ sql: sqlText, args }) : client.execute(sqlText));
@@ -1953,28 +2046,28 @@ function getMigrationsDir() {
 var IDENT_PART = '(?:"([^"]+)"|`([^`]+)`|\\[([^\\]]+)\\]|([A-Za-z_][A-Za-z0-9_]*))';
 var SAFE_TABLE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var ALTER_ADD_COLUMN_RE = new RegExp(
-  `^ALTER\\s+TABLE\\s+(?:${IDENT_PART}\\s*\\.\\s*)?${IDENT_PART}\\s+ADD\\s+(?:COLUMN\\s+)?${IDENT_PART}\\b`,
+  `^ALTER\\s+TABLE\\s+(?:${IDENT_PART}\\s*\\.\\s*)?${IDENT_PART}\\s+ADD\\s+(?:COLUMN\\s+)?${IDENT_PART}(?=$|[\\s;])`,
   "i"
 );
 function pickIdentifier(match, startIndex) {
   return match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? match[startIndex + 3];
 }
-function splitSqlStatements(sql13) {
+function splitSqlStatements(sql14) {
   const statements = [];
   let start = 0;
   let i = 0;
-  const len = sql13.length;
+  const len = sql14.length;
   while (i < len) {
-    const ch = sql13[i];
-    const next = sql13[i + 1];
+    const ch = sql14[i];
+    const next = sql14[i + 1];
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < len && sql13[i] !== "\n") i += 1;
+      while (i < len && sql14[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < len && !(sql13[i] === "*" && sql13[i + 1] === "/")) i += 1;
+      while (i < len && !(sql14[i] === "*" && sql14[i + 1] === "/")) i += 1;
       i += 2;
       continue;
     }
@@ -1982,8 +2075,8 @@ function splitSqlStatements(sql13) {
       const quote = ch;
       i += 1;
       while (i < len) {
-        if (sql13[i] === quote) {
-          if (sql13[i + 1] === quote) {
+        if (sql14[i] === quote) {
+          if (sql14[i + 1] === quote) {
             i += 2;
             continue;
           }
@@ -1996,18 +2089,18 @@ function splitSqlStatements(sql13) {
     }
     if (ch === "[") {
       i += 1;
-      while (i < len && sql13[i] !== "]") i += 1;
+      while (i < len && sql14[i] !== "]") i += 1;
       i += 1;
       continue;
     }
     if (ch === ";") {
-      statements.push(sql13.slice(start, i + 1));
+      statements.push(sql14.slice(start, i + 1));
       start = i + 1;
     }
     i += 1;
   }
   if (start < len) {
-    statements.push(sql13.slice(start));
+    statements.push(sql14.slice(start));
   }
   return statements;
 }
@@ -2142,7 +2235,7 @@ async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
     const filtered = await conn.runWriteTransaction(async (_txDb, rawTx) => {
       const result = await filterExistingAddColumnStatements(
         sqlContent,
-        (sql13) => rawTx.execute(sql13),
+        (sql14) => rawTx.execute(sql14),
         tableColumnsCache
       );
       if (result.hasStatements && result.sql.trim().length > 0) {
@@ -42365,14 +42458,512 @@ var SlidingWindowRateLimiter = class {
 import { createHash, randomUUID } from "node:crypto";
 import path7 from "node:path";
 import { GoogleGenAI as GoogleGenAI3 } from "@google/genai";
-import { and as and18, desc as desc18, eq as eq27, inArray as inArray19, sql as sql10 } from "drizzle-orm";
+import { and as and18, desc as desc18, eq as eq28, inArray as inArray19, sql as sql11 } from "drizzle-orm";
 import express from "express";
 import multer, { MulterError } from "multer";
 import { z as z23 } from "zod";
 
+// src/server/services/drive-pdf-import.ts
+import { eq as eq26, sql as sql9 } from "drizzle-orm";
+
+// src/lib/googleDriveUrl.ts
+var DRIVE_FILE_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
+var GOOGLE_DRIVE_HOSTS = /* @__PURE__ */ new Set([
+  "drive.google.com",
+  "drive.usercontent.google.com"
+]);
+function extractDriveFileIdFromUrl(parsed) {
+  const hostname = parsed.hostname.toLowerCase();
+  if (!GOOGLE_DRIVE_HOSTS.has(hostname)) {
+    return null;
+  }
+  const filePathMatch = parsed.pathname.match(/\/file\/d\/([^/?#]+)/i);
+  if (filePathMatch?.[1]) {
+    const candidate = filePathMatch[1].trim();
+    return DRIVE_FILE_ID_RE.test(candidate) ? candidate : null;
+  }
+  if (/^\/(open|uc|download)\/?$/i.test(parsed.pathname)) {
+    const idParam = parsed.searchParams.get("id")?.trim();
+    if (idParam && DRIVE_FILE_ID_RE.test(idParam)) {
+      return idParam;
+    }
+  }
+  return null;
+}
+function parseGoogleDriveUrl(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new Error("URL is required");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid URL format");
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new Error("Only http:// and https:// URLs are allowed");
+  }
+  const driveFileId = extractDriveFileIdFromUrl(parsed);
+  if (driveFileId) {
+    return {
+      driveFileId,
+      viewUrl: `https://drive.google.com/file/d/${driveFileId}/view`,
+      previewUrl: `https://drive.google.com/file/d/${driveFileId}/preview`,
+      downloadUrl: `https://drive.google.com/uc?export=download&id=${driveFileId}`
+    };
+  }
+  return {
+    driveFileId: null,
+    viewUrl: parsed.toString(),
+    previewUrl: null,
+    downloadUrl: null
+  };
+}
+
+// src/server/services/drive-pdf-import.ts
+var DRIVE_PDF_MAX_BYTES = 10 * 1024 * 1024;
+var DRIVE_PDF_TIMEOUT_MS = 2e4;
+var DRIVE_PDF_MAX_TEXT_CHARS = 6e4;
+var DRIVE_PDF_MIN_READABLE_CHARS = 40;
+var MAX_REDIRECTS = 5;
+var PDF_MAGIC_BYTES = Buffer.from("%PDF-");
+var DrivePdfImportError = class extends Error {
+  constructor(code, status, message) {
+    super(message);
+    this.code = code;
+    this.status = status;
+    this.name = "DrivePdfImportError";
+  }
+};
+var ALLOWED_GOOGLE_DOWNLOAD_HOSTS = /* @__PURE__ */ new Set([
+  "drive.google.com",
+  "drive.usercontent.google.com",
+  "www.googleapis.com"
+]);
+function isAllowedGoogleDownloadUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_GOOGLE_DOWNLOAD_HOSTS.has(host)) return parsed;
+  if (host.endsWith(".googleusercontent.com")) return parsed;
+  return null;
+}
+function extractVerifiedDriveFileId(rawUrl) {
+  let parsed;
+  try {
+    parsed = parseGoogleDriveUrl(rawUrl);
+  } catch {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_INVALID_URL",
+      400,
+      "This resource does not have a valid Google Drive URL."
+    );
+  }
+  if (!parsed.driveFileId || !/^[A-Za-z0-9_-]{10,120}$/.test(parsed.driveFileId)) {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_INVALID_URL",
+      400,
+      "This resource is not hosted on a verified Google Drive file link."
+    );
+  }
+  return parsed.driveFileId;
+}
+function buildPublicDriveDownloadUrl(driveFileId) {
+  return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveFileId)}`;
+}
+function buildDriveApiDownloadUrl(driveFileId, apiKey) {
+  return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&key=${encodeURIComponent(apiKey)}`;
+}
+function decodeHtmlAttr(value) {
+  return value.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+function extractDriveVirusScanConfirmUrl(html, driveFileId) {
+  const lower = html.toLowerCase();
+  const looksLikeLoginWall = lower.includes("servicelogin") || lower.includes("accounts.google.com/signin") || lower.includes("you need access") || lower.includes("request access") || lower.includes("vous n'avez pas acc\xE8s") || lower.includes("demander l\u2019acc\xE8s") || lower.includes("demander l'acc\xE8s");
+  if (looksLikeLoginWall && !lower.includes("download-form")) {
+    return null;
+  }
+  const formMatch = html.match(
+    /<form[^>]*id=["']download-form["'][^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i
+  );
+  if (formMatch?.[1]) {
+    const actionUrl = isAllowedGoogleDownloadUrl(decodeHtmlAttr(formMatch[1]));
+    if (actionUrl) {
+      const inputs = formMatch[2] ?? "";
+      const inputRe = /<input[^>]*>/gi;
+      let inputMatch;
+      while ((inputMatch = inputRe.exec(inputs)) !== null) {
+        const tag = inputMatch[0];
+        const nameMatch = tag.match(/\bname=["']([^"']+)["']/i);
+        const valueMatch = tag.match(/\bvalue=["']([^"']*)["']/i);
+        if (nameMatch?.[1]) {
+          actionUrl.searchParams.set(nameMatch[1], decodeHtmlAttr(valueMatch?.[1] ?? ""));
+        }
+      }
+      if (!actionUrl.searchParams.has("id")) {
+        actionUrl.searchParams.set("id", driveFileId);
+      }
+      return actionUrl.toString();
+    }
+  }
+  const hrefMatch = html.match(/href=["']([^"']*confirm=[^"']+)["']/i);
+  if (hrefMatch?.[1]) {
+    const rawHref = decodeHtmlAttr(hrefMatch[1]);
+    const resolved = rawHref.startsWith("/") ? `https://drive.google.com${rawHref}` : rawHref;
+    const verified = isAllowedGoogleDownloadUrl(resolved);
+    if (verified) return verified.toString();
+  }
+  const confirmTokenMatch = html.match(/[?&]confirm=([0-9A-Za-z_-]{1,32})/);
+  if (confirmTokenMatch?.[1]) {
+    const uuidMatch = html.match(/[?&]uuid=([0-9A-Za-z_-]{1,100})/);
+    const url = new URL("https://drive.google.com/uc");
+    url.searchParams.set("export", "download");
+    url.searchParams.set("id", driveFileId);
+    url.searchParams.set("confirm", confirmTokenMatch[1]);
+    if (uuidMatch?.[1]) {
+      url.searchParams.set("uuid", uuidMatch[1]);
+    }
+    return url.toString();
+  }
+  return null;
+}
+async function readResponseWithLimit(res, maxBytes) {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => void 0);
+      throw new DrivePdfImportError(
+        "DRIVE_PDF_TOO_LARGE",
+        413,
+        "The Google Drive PDF exceeds the 10 MB limit."
+      );
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => void 0);
+          throw new DrivePdfImportError(
+            "DRIVE_PDF_TOO_LARGE",
+            413,
+            "The Google Drive PDF exceeds the 10 MB limit."
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_TOO_LARGE",
+      413,
+      "The Google Drive PDF exceeds the 10 MB limit."
+    );
+  }
+  return Buffer.from(ab);
+}
+function looksLikeHtmlBuffer(buffer) {
+  const head = buffer.subarray(0, 256).toString("utf8").trimStart().toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<head") || head.startsWith("<script");
+}
+function isRedirectStatus(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+async function fetchGoogleDrivePdfBuffer(driveFileId, options = {}) {
+  if (!/^[A-Za-z0-9_-]{10,120}$/.test(driveFileId)) {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_INVALID_URL",
+      400,
+      "Invalid Google Drive file ID."
+    );
+  }
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const maxBytes = options.maxBytes ?? DRIVE_PDF_MAX_BYTES;
+  const timeoutMs = options.timeoutMs ?? DRIVE_PDF_TIMEOUT_MS;
+  const trimmedApiKey = options.apiKey?.trim() || "";
+  const candidateUrls = [];
+  if (trimmedApiKey) {
+    candidateUrls.push(buildDriveApiDownloadUrl(driveFileId, trimmedApiKey));
+  }
+  candidateUrls.push(buildPublicDriveDownloadUrl(driveFileId));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let lastError = null;
+  try {
+    for (let cIdx = 0; cIdx < candidateUrls.length; cIdx++) {
+      let currentUrl = candidateUrls[cIdx];
+      let triedConfirmPage = false;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const verifiedUrl = isAllowedGoogleDownloadUrl(currentUrl);
+        if (!verifiedUrl) {
+          throw new DrivePdfImportError(
+            "DRIVE_PDF_NOT_PUBLIC",
+            422,
+            "Google Drive redirected outside allowed download domains."
+          );
+        }
+        let res;
+        try {
+          res = await fetchImpl(verifiedUrl.toString(), {
+            method: "GET",
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              Accept: "application/pdf,application/octet-stream,*/*;q=0.5",
+              "User-Agent": "PharmaHelper-Studio/1.0"
+            }
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError") {
+            throw new DrivePdfImportError(
+              "DRIVE_PDF_TIMEOUT",
+              504,
+              "Downloading the PDF from Google Drive timed out."
+            );
+          }
+          throw new DrivePdfImportError(
+            "DRIVE_PDF_FETCH_FAILED",
+            502,
+            "Unable to reach Google Drive to download this PDF."
+          );
+        }
+        if (isRedirectStatus(res.status)) {
+          const location = res.headers.get("location");
+          await res.body?.cancel().catch(() => void 0);
+          if (!location) {
+            throw new DrivePdfImportError(
+              "DRIVE_PDF_FETCH_FAILED",
+              502,
+              "Google Drive returned an incomplete redirect."
+            );
+          }
+          let resolved;
+          try {
+            resolved = new URL(location, verifiedUrl.toString());
+          } catch {
+            throw new DrivePdfImportError(
+              "DRIVE_PDF_NOT_PUBLIC",
+              422,
+              "Google Drive returned an invalid redirect target."
+            );
+          }
+          if (resolved.hostname.toLowerCase() === "accounts.google.com") {
+            throw new DrivePdfImportError(
+              "DRIVE_PDF_NOT_PUBLIC",
+              422,
+              "This Google Drive PDF is not publicly accessible."
+            );
+          }
+          if (!isAllowedGoogleDownloadUrl(resolved.toString())) {
+            throw new DrivePdfImportError(
+              "DRIVE_PDF_NOT_PUBLIC",
+              422,
+              "Google Drive redirected to an unverified host."
+            );
+          }
+          currentUrl = resolved.toString();
+          continue;
+        }
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          await res.body?.cancel().catch(() => void 0);
+          lastError = new DrivePdfImportError(
+            "DRIVE_PDF_NOT_PUBLIC",
+            422,
+            "This Google Drive PDF is not publicly accessible."
+          );
+          if (cIdx < candidateUrls.length - 1) {
+            break;
+          }
+          throw lastError;
+        }
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => void 0);
+          lastError = new DrivePdfImportError(
+            "DRIVE_PDF_FETCH_FAILED",
+            502,
+            `Google Drive returned HTTP ${res.status}.`
+          );
+          if (cIdx < candidateUrls.length - 1) {
+            break;
+          }
+          throw lastError;
+        }
+        const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+        const buffer = await readResponseWithLimit(res, maxBytes);
+        const isHtml = contentType.includes("text/html") || looksLikeHtmlBuffer(buffer);
+        if (isHtml) {
+          const html = buffer.subarray(0, Math.min(buffer.length, 64 * 1024)).toString("utf8");
+          if (!triedConfirmPage) {
+            const confirmUrl = extractDriveVirusScanConfirmUrl(html, driveFileId);
+            if (confirmUrl) {
+              triedConfirmPage = true;
+              currentUrl = confirmUrl;
+              continue;
+            }
+          }
+          throw new DrivePdfImportError(
+            "DRIVE_PDF_NOT_PUBLIC",
+            422,
+            "This Google Drive file returned an HTML page instead of a PDF (file may be private or restricted)."
+          );
+        }
+        if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
+          throw new DrivePdfImportError(
+            "DRIVE_PDF_INVALID_FORMAT",
+            422,
+            "The downloaded Google Drive file is not a valid PDF."
+          );
+        }
+        return buffer;
+      }
+      if (cIdx === candidateUrls.length - 1) {
+        break;
+      }
+    }
+    throw lastError ?? new DrivePdfImportError(
+      "DRIVE_PDF_FETCH_FAILED",
+      502,
+      "Unable to download the PDF from Google Drive."
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function countMeaningfulPdfChars(rawText) {
+  const stripped = rawText.replace(/--\s*\d+\s+(?:of|sur)\s+\d+\s*--/gi, " ").replace(/\s+/g, " ").trim();
+  return stripped.length;
+}
+async function ensureRevisionPdfCacheTable(conn) {
+  await conn.db.run(sql9`
+    CREATE TABLE IF NOT EXISTS revision_pdf_cache (
+      resource_id TEXT PRIMARY KEY NOT NULL REFERENCES revision_resources(id) ON DELETE CASCADE,
+      drive_file_id TEXT NOT NULL,
+      extracted_text TEXT NOT NULL,
+      char_count INTEGER NOT NULL,
+      page_count INTEGER NOT NULL DEFAULT 0,
+      extracted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )
+  `);
+  await conn.db.run(sql9`
+    CREATE INDEX IF NOT EXISTS idx_revision_pdf_cache_drive_file
+    ON revision_pdf_cache (drive_file_id)
+  `);
+}
+async function loadOrExtractRevisionPdf(conn, resource, extractPdf, fetchOptions = {}) {
+  if (resource.fileFormat.toLowerCase() !== "pdf") {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_NOT_PDF_RESOURCE",
+      400,
+      "Only PDF resources can be imported automatically."
+    );
+  }
+  const driveFileId = extractVerifiedDriveFileId(resource.fileUrl);
+  await ensureRevisionPdfCacheTable(conn);
+  const cachedRows = await withDbRetry(
+    () => conn.db.select({
+      driveFileId: revisionPdfCache.driveFileId,
+      extractedText: revisionPdfCache.extractedText,
+      charCount: revisionPdfCache.charCount,
+      pageCount: revisionPdfCache.pageCount,
+      extractedAt: revisionPdfCache.extractedAt
+    }).from(revisionPdfCache).where(eq26(revisionPdfCache.resourceId, resource.id)).limit(1)
+  );
+  const cached = cachedRows[0];
+  if (cached && cached.driveFileId === driveFileId && countMeaningfulPdfChars(cached.extractedText) >= DRIVE_PDF_MIN_READABLE_CHARS) {
+    return {
+      driveFileId,
+      extractedText: cached.extractedText,
+      charCount: Number(cached.charCount ?? cached.extractedText.length),
+      pageCount: Number(cached.pageCount ?? 0),
+      extractedAt: cached.extractedAt,
+      cacheHit: true
+    };
+  }
+  const pdfBuffer = await fetchGoogleDrivePdfBuffer(driveFileId, {
+    ...fetchOptions,
+    apiKey: fetchOptions.apiKey !== void 0 ? fetchOptions.apiKey : process.env.GOOGLE_DRIVE_API_KEY
+  });
+  let extraction;
+  try {
+    extraction = await extractPdf(pdfBuffer);
+  } catch (err) {
+    if (err instanceof DrivePdfImportError) throw err;
+    if (err instanceof Error && err.message === "INVALID_PDF_SIGNATURE") {
+      throw new DrivePdfImportError(
+        "DRIVE_PDF_INVALID_FORMAT",
+        422,
+        "The downloaded Google Drive file is not a valid PDF."
+      );
+    }
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_SCANNED_OR_EMPTY",
+      422,
+      "Unable to extract readable text from this PDF."
+    );
+  }
+  const cleanedText = extraction.text.trim().slice(0, DRIVE_PDF_MAX_TEXT_CHARS);
+  if (countMeaningfulPdfChars(cleanedText) < DRIVE_PDF_MIN_READABLE_CHARS) {
+    throw new DrivePdfImportError(
+      "DRIVE_PDF_SCANNED_OR_EMPTY",
+      422,
+      "This PDF appears to be scanned or contains no extractable text."
+    );
+  }
+  const charCount = cleanedText.length;
+  const pageCount = Math.max(0, Math.round(Number(extraction.pageCount) || 0));
+  const extractedAt = (/* @__PURE__ */ new Date()).toISOString();
+  await withDbRetry(
+    () => conn.db.insert(revisionPdfCache).values({
+      resourceId: resource.id,
+      driveFileId,
+      extractedText: cleanedText,
+      charCount,
+      pageCount,
+      extractedAt
+    }).onConflictDoUpdate({
+      target: revisionPdfCache.resourceId,
+      set: {
+        driveFileId,
+        extractedText: cleanedText,
+        charCount,
+        pageCount,
+        extractedAt
+      }
+    })
+  );
+  return {
+    driveFileId,
+    extractedText: cleanedText,
+    charCount,
+    pageCount,
+    extractedAt,
+    cacheHit: false
+  };
+}
+
 // src/server/services/subscription-service.ts
 import crypto26 from "node:crypto";
-import { and as and17, desc as desc17, eq as eq26, like as like4, or as or6, sql as sql9 } from "drizzle-orm";
+import { and as and17, desc as desc17, eq as eq27, like as like4, or as or6, sql as sql10 } from "drizzle-orm";
 import { z as z22 } from "zod";
 
 // src/server/services/mailer.ts
@@ -42853,7 +43444,7 @@ var SubscriptionService = class {
         proActivatedAt: users.proActivatedAt,
         dailyAiCount: users.dailyAiCount,
         dailyAiDate: users.dailyAiDate
-      }).from(users).where(eq26(users.id, userId)).get()
+      }).from(users).where(eq27(users.id, userId)).get()
     );
     if (!userRow) {
       throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
@@ -42862,13 +43453,13 @@ var SubscriptionService = class {
     const pendingRow = await withDbRetry(
       () => this.conn.db.select().from(subscriptionRequests).where(
         and17(
-          eq26(subscriptionRequests.userId, userId),
-          eq26(subscriptionRequests.status, "pending")
+          eq27(subscriptionRequests.userId, userId),
+          eq27(subscriptionRequests.status, "pending")
         )
       ).orderBy(desc17(subscriptionRequests.createdAt)).get()
     );
     const latestRow = pendingRow ? pendingRow : await withDbRetry(
-      () => this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.userId, userId)).orderBy(desc17(subscriptionRequests.createdAt)).get()
+      () => this.conn.db.select().from(subscriptionRequests).where(eq27(subscriptionRequests.userId, userId)).orderBy(desc17(subscriptionRequests.createdAt)).get()
     );
     return {
       ...quota,
@@ -42892,8 +43483,8 @@ var SubscriptionService = class {
     const existingPending = await withDbRetry(
       () => this.conn.db.select().from(subscriptionRequests).where(
         and17(
-          eq26(subscriptionRequests.userId, userId),
-          eq26(subscriptionRequests.status, "pending")
+          eq27(subscriptionRequests.userId, userId),
+          eq27(subscriptionRequests.status, "pending")
         )
       ).orderBy(desc17(subscriptionRequests.createdAt)).get()
     );
@@ -42907,13 +43498,13 @@ var SubscriptionService = class {
           updatedAt: nowIso
         }).where(
           and17(
-            eq26(subscriptionRequests.id, existingPending.id),
-            eq26(subscriptionRequests.userId, userId)
+            eq27(subscriptionRequests.id, existingPending.id),
+            eq27(subscriptionRequests.userId, userId)
           )
         ).run()
       );
       const refreshed = await withDbRetry(
-        () => this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, existingPending.id)).get()
+        () => this.conn.db.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, existingPending.id)).get()
       );
       return {
         request: toRequestDTO(refreshed ?? { ...existingPending, updatedAt: nowIso }),
@@ -42937,7 +43528,7 @@ var SubscriptionService = class {
           createdAt: nowIso,
           updatedAt: nowIso
         }).run();
-        created = await this.conn.db.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, id)).get();
+        created = await this.conn.db.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, id)).get();
         break;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? "");
@@ -42969,9 +43560,9 @@ var SubscriptionService = class {
       planTier: users.planTier,
       plan: users.plan,
       proExpiresAt: users.proExpiresAt
-    }).from(subscriptionRequests).innerJoin(users, eq26(subscriptionRequests.userId, users.id));
+    }).from(subscriptionRequests).innerJoin(users, eq27(subscriptionRequests.userId, users.id));
     const rows = statusFilter === "all" ? await withDbRetry(() => baseQuery.orderBy(desc17(subscriptionRequests.createdAt)).limit(200)) : await withDbRetry(
-      () => baseQuery.where(eq26(subscriptionRequests.status, statusFilter)).orderBy(desc17(subscriptionRequests.createdAt)).limit(200)
+      () => baseQuery.where(eq27(subscriptionRequests.status, statusFilter)).orderBy(desc17(subscriptionRequests.createdAt)).limit(200)
     );
     return rows.map(({ req, username, email, fullName, planTier, plan, proExpiresAt }) => ({
       ...toRequestDTO(req),
@@ -42996,7 +43587,7 @@ var SubscriptionService = class {
     const nowIso = now.toISOString();
     const adminNote = parsed.data.adminNote?.trim() || null;
     const txResult = await this.conn.runWriteTransaction(async (tx) => {
-      const reqRow = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      const reqRow = await tx.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, requestId)).get();
       if (!reqRow) {
         throw new SubscriptionError("Subscription request not found", 404, "REQUEST_NOT_FOUND");
       }
@@ -43007,7 +43598,7 @@ var SubscriptionService = class {
           "REQUEST_ALREADY_REVIEWED"
         );
       }
-      const targetUser = await tx.select().from(users).where(eq26(users.id, reqRow.userId)).get();
+      const targetUser = await tx.select().from(users).where(eq27(users.id, reqRow.userId)).get();
       if (!targetUser) {
         throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
       }
@@ -43023,7 +43614,7 @@ var SubscriptionService = class {
         reviewedBy: adminUserId,
         reviewedAt: nowIso,
         updatedAt: nowIso
-      }).where(eq26(subscriptionRequests.id, requestId)).run();
+      }).where(eq27(subscriptionRequests.id, requestId)).run();
       await tx.update(users).set({
         plan: "pro",
         planTier: "pro",
@@ -43031,7 +43622,7 @@ var SubscriptionService = class {
         proExpiresAt: newExpiry,
         proNotes: updatedNotes,
         updatedAt: nowIso
-      }).where(eq26(users.id, targetUser.id)).run();
+      }).where(eq27(users.id, targetUser.id)).run();
       await tx.insert(auditLog).values({
         id: `aud-${crypto26.randomUUID()}`,
         actorUserId: adminUserId,
@@ -43045,7 +43636,7 @@ var SubscriptionService = class {
           proExpiresAt: newExpiry
         })
       }).run();
-      const updatedReq = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      const updatedReq = await tx.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, requestId)).get();
       return {
         reqRow: updatedReq,
         targetUser,
@@ -43108,7 +43699,7 @@ var SubscriptionService = class {
     const nowIso = this.nowProvider().toISOString();
     const adminNote = parsed.data.adminNote?.trim() || null;
     return this.conn.runWriteTransaction(async (tx) => {
-      const reqRow = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      const reqRow = await tx.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, requestId)).get();
       if (!reqRow) {
         throw new SubscriptionError("Subscription request not found", 404, "REQUEST_NOT_FOUND");
       }
@@ -43125,7 +43716,7 @@ var SubscriptionService = class {
         reviewedBy: adminUserId,
         reviewedAt: nowIso,
         updatedAt: nowIso
-      }).where(eq26(subscriptionRequests.id, requestId)).run();
+      }).where(eq27(subscriptionRequests.id, requestId)).run();
       await tx.insert(auditLog).values({
         id: `aud-${crypto26.randomUUID()}`,
         actorUserId: adminUserId,
@@ -43144,8 +43735,8 @@ var SubscriptionService = class {
         planTier: users.planTier,
         plan: users.plan,
         proExpiresAt: users.proExpiresAt
-      }).from(users).where(eq26(users.id, reqRow.userId)).get();
-      const updatedReq = await tx.select().from(subscriptionRequests).where(eq26(subscriptionRequests.id, requestId)).get();
+      }).from(users).where(eq27(users.id, reqRow.userId)).get();
+      const updatedReq = await tx.select().from(subscriptionRequests).where(eq27(subscriptionRequests.id, requestId)).get();
       return {
         ...toRequestDTO(updatedReq),
         username: targetUser?.username ?? "unknown",
@@ -43169,7 +43760,7 @@ var SubscriptionService = class {
     const now = this.nowProvider();
     const nowIso = now.toISOString();
     return this.conn.runWriteTransaction(async (tx) => {
-      const targetUser = await tx.select().from(users).where(eq26(users.id, targetUserId)).get();
+      const targetUser = await tx.select().from(users).where(eq27(users.id, targetUserId)).get();
       if (!targetUser) {
         throw new SubscriptionError("User not found", 404, "USER_NOT_FOUND");
       }
@@ -43185,7 +43776,7 @@ var SubscriptionService = class {
         proExpiresAt: newExpiry,
         proNotes,
         updatedAt: nowIso
-      }).where(eq26(users.id, targetUserId)).run();
+      }).where(eq27(users.id, targetUserId)).run();
       await tx.insert(auditLog).values({
         id: `aud-${crypto26.randomUUID()}`,
         actorUserId: adminUserId,
@@ -43198,7 +43789,7 @@ var SubscriptionService = class {
           proExpiresAt: newExpiry
         })
       }).run();
-      const updated = await tx.select().from(users).where(eq26(users.id, targetUserId)).get();
+      const updated = await tx.select().from(users).where(eq27(users.id, targetUserId)).get();
       const quota = computeUserQuota(updated, now);
       return {
         id: updated.id,
@@ -43222,9 +43813,9 @@ var SubscriptionService = class {
     const rows = cleaned ? await withDbRetry(
       () => this.conn.db.select().from(users).where(
         or6(
-          like4(sql9`lower(${users.username})`, `%${cleaned}%`),
-          like4(sql9`lower(coalesce(${users.email}, ''))`, `%${cleaned}%`),
-          like4(sql9`lower(${users.fullName})`, `%${cleaned}%`)
+          like4(sql10`lower(${users.username})`, `%${cleaned}%`),
+          like4(sql10`lower(coalesce(${users.email}, ''))`, `%${cleaned}%`),
+          like4(sql10`lower(${users.fullName})`, `%${cleaned}%`)
         )
       ).orderBy(desc17(users.createdAt)).limit(40)
     ) : await withDbRetry(
@@ -43254,7 +43845,7 @@ var MAX_PDF_BYTES = 10 * 1024 * 1024;
 var MAX_TEXT_CHARS = 6e4;
 var MAX_TITLE_CHARS = 200;
 var MAX_MODULE_NAME_CHARS = 120;
-var PDF_MAGIC_BYTES = Buffer.from("%PDF-");
+var PDF_MAGIC_BYTES2 = Buffer.from("%PDF-");
 var DEFAULT_PRIMARY_GEMINI_MODEL = "gemini-helium";
 var DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
 var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
@@ -43375,6 +43966,9 @@ var textSourceSchema = z23.object({
   title: z23.string().trim().min(1).max(MAX_TITLE_CHARS),
   moduleName: z23.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
   text: z23.string().trim().min(1)
+});
+var fromRevisionResourceBodySchema = z23.object({
+  resourceId: z23.string().trim().min(1).max(160)
 });
 var resourceContextSchema = z23.object({
   id: z23.string().trim().min(1).max(160),
@@ -43945,8 +44539,8 @@ async function ensurePdfWorkerConfigured(pdfParseMod) {
     }
   }
 }
-async function extractTextFromPdfBuffer(buffer) {
-  if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
+async function extractPdfFromBuffer(buffer) {
+  if (buffer.length < PDF_MAGIC_BYTES2.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES2)) {
     throw new Error("INVALID_PDF_SIGNATURE");
   }
   ensurePdfCanvasPolyfills();
@@ -43965,14 +44559,16 @@ async function extractTextFromPdfBuffer(buffer) {
       });
       try {
         const result = await parser.getText();
-        return (result.text ?? "").trim();
+        const pageCount = typeof result.total === "number" && Number.isFinite(result.total) ? result.total : Array.isArray(result.pages) ? result.pages.length : 0;
+        return { text: (result.text ?? "").trim(), pageCount: Math.max(0, Math.round(pageCount)) };
       } finally {
         await parser.destroy().catch(() => void 0);
       }
     }
     if (typeof pdfParseMod.default === "function") {
       const result = await pdfParseMod.default(uint8Data);
-      return (result.text ?? "").trim();
+      const pageCount = typeof result.numpages === "number" && Number.isFinite(result.numpages) ? result.numpages : 0;
+      return { text: (result.text ?? "").trim(), pageCount: Math.max(0, Math.round(pageCount)) };
     }
     throw new Error("UNSUPPORTED_PDF_PARSE_MODULE");
   } catch (err) {
@@ -44100,7 +44696,7 @@ function createTableInitializer(conn) {
   return () => {
     if (!initPromise) {
       initPromise = (async () => {
-        await conn.db.run(sql10`
+        await conn.db.run(sql11`
           CREATE TABLE IF NOT EXISTS study_sources (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -44108,18 +44704,42 @@ function createTableInitializer(conn) {
             module_name TEXT,
             source_hash TEXT NOT NULL,
             extracted_text TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'text',
+            resource_id TEXT,
+            page_count INTEGER,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
         `);
-        await conn.db.run(sql10`
+        const srcCols = await conn.queryAll('PRAGMA table_info("study_sources")');
+        const colNames = new Set(
+          srcCols.map((c) => typeof c.name === "string" ? c.name.toLowerCase() : "").filter(Boolean)
+        );
+        if (!colNames.has("source_type")) {
+          await conn.db.run(
+            sql11`ALTER TABLE study_sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'text'`
+          );
+        }
+        if (!colNames.has("resource_id")) {
+          await conn.db.run(sql11`ALTER TABLE study_sources ADD COLUMN resource_id TEXT`);
+        }
+        if (!colNames.has("page_count")) {
+          await conn.db.run(sql11`ALTER TABLE study_sources ADD COLUMN page_count INTEGER`);
+        }
+        const revTableExists = await conn.queryGet(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'revision_resources'"
+        );
+        if (revTableExists?.name) {
+          await ensureRevisionPdfCacheTable(conn);
+        }
+        await conn.db.run(sql11`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_sources_user_hash
           ON study_sources (user_id, source_hash)
         `);
-        await conn.db.run(sql10`
+        await conn.db.run(sql11`
           CREATE INDEX IF NOT EXISTS idx_study_sources_user_created
           ON study_sources (user_id, created_at)
         `);
-        await conn.db.run(sql10`
+        await conn.db.run(sql11`
           CREATE TABLE IF NOT EXISTS study_artifacts (
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
@@ -44129,13 +44749,13 @@ function createTableInitializer(conn) {
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
         `);
-        const tableMeta = await conn.db.all(sql10`
+        const tableMeta = await conn.db.all(sql11`
           SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'study_artifacts'
         `);
         const createSql = tableMeta[0]?.sql ?? "";
         if (createSql && (!createSql.includes("'summary'") || !createSql.includes("'en'") || !createSql.includes("'mix'"))) {
           await conn.runWriteTransaction(async (tx) => {
-            await tx.run(sql10`
+            await tx.run(sql11`
               CREATE TABLE IF NOT EXISTS study_artifacts_new (
                 id TEXT PRIMARY KEY,
                 source_id TEXT NOT NULL REFERENCES study_sources(id) ON DELETE CASCADE,
@@ -44145,19 +44765,19 @@ function createTableInitializer(conn) {
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
               )
             `);
-            await tx.run(sql10`
+            await tx.run(sql11`
               INSERT INTO study_artifacts_new (id, source_id, type, language, payload_json, created_at)
               SELECT id, source_id, type, language, payload_json, created_at FROM study_artifacts
             `);
-            await tx.run(sql10`DROP TABLE study_artifacts`);
-            await tx.run(sql10`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
+            await tx.run(sql11`DROP TABLE study_artifacts`);
+            await tx.run(sql11`ALTER TABLE study_artifacts_new RENAME TO study_artifacts`);
           });
         }
-        await conn.db.run(sql10`
+        await conn.db.run(sql11`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_artifacts_source_type_lang
           ON study_artifacts (source_id, type, language)
         `);
-        await conn.db.run(sql10`
+        await conn.db.run(sql11`
           CREATE INDEX IF NOT EXISTS idx_study_artifacts_source
           ON study_artifacts (source_id)
         `);
@@ -44173,6 +44793,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
   const router = express.Router();
   const ensureTables = createTableInitializer(conn);
   const burstRateLimiter = new SlidingWindowRateLimiter(12, 60 * 1e3);
+  const driveImportRateLimiter = new SlidingWindowRateLimiter(10, 60 * 1e3);
   router.use(requireAuth);
   router.use((_req, res, next) => {
     ensureTables().then(
@@ -44192,12 +44813,17 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         let title;
         let moduleName;
         let rawText;
+        let sourceType = "text";
+        let pageCount = null;
         if (req.file) {
+          sourceType = "pdf";
           const formTitle = typeof req.body?.title === "string" ? req.body.title : "";
           title = sanitizeTitle(formTitle || req.file.originalname);
           moduleName = sanitizeModuleName(req.body?.moduleName);
           try {
-            rawText = await extractTextFromPdfBuffer(req.file.buffer);
+            const pdfResult = await extractPdfFromBuffer(req.file.buffer);
+            rawText = pdfResult.text;
+            pageCount = pdfResult.pageCount > 0 ? pdfResult.pageCount : null;
           } catch (err) {
             console.error("[study-studio] PDF extraction failed:", err);
             if (err instanceof Error && err.message === "INVALID_PDF_SIGNATURE") {
@@ -44230,9 +44856,12 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
           title: studySources.title,
           moduleName: studySources.moduleName,
           sourceHash: studySources.sourceHash,
+          sourceType: studySources.sourceType,
+          resourceId: studySources.resourceId,
+          pageCount: studySources.pageCount,
           createdAt: studySources.createdAt,
           extractedText: studySources.extractedText
-        }).from(studySources).where(and18(eq27(studySources.userId, userId), eq27(studySources.sourceHash, sourceHash))).limit(1);
+        }).from(studySources).where(and18(eq28(studySources.userId, userId), eq28(studySources.sourceHash, sourceHash))).limit(1);
         if (existingRows.length > 0) {
           const existing = existingRows[0];
           res.status(200).json({
@@ -44242,6 +44871,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               title: existing.title,
               moduleName: existing.moduleName,
               sourceHash: existing.sourceHash,
+              sourceType: existing.sourceType === "pdf" ? "pdf" : "text",
+              resourceId: existing.resourceId ?? null,
+              pageCount: existing.pageCount ?? null,
               textLength: existing.extractedText.length,
               createdAt: existing.createdAt
             }
@@ -44250,7 +44882,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         }
         const isUnlimitedSourceUser = Boolean(req.currentUser.isPro) || Boolean(req.currentUser.isAdmin);
         if (!isUnlimitedSourceUser) {
-          const countRows = await conn.db.select({ count: sql10`count(*)` }).from(studySources).where(eq27(studySources.userId, userId));
+          const countRows = await conn.db.select({ count: sql11`count(*)` }).from(studySources).where(eq28(studySources.userId, userId));
           const currentCount = Number(countRows[0]?.count ?? 0);
           if (currentCount >= FREE_MAX_SOURCES) {
             res.status(403).json({
@@ -44270,6 +44902,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             moduleName,
             sourceHash,
             extractedText,
+            sourceType,
+            resourceId: null,
+            pageCount,
             createdAt
           }).onConflictDoNothing()
         );
@@ -44279,9 +44914,12 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             title: studySources.title,
             moduleName: studySources.moduleName,
             sourceHash: studySources.sourceHash,
+            sourceType: studySources.sourceType,
+            resourceId: studySources.resourceId,
+            pageCount: studySources.pageCount,
             createdAt: studySources.createdAt,
             extractedText: studySources.extractedText
-          }).from(studySources).where(and18(eq27(studySources.userId, userId), eq27(studySources.sourceHash, sourceHash))).limit(1)
+          }).from(studySources).where(and18(eq28(studySources.userId, userId), eq28(studySources.sourceHash, sourceHash))).limit(1)
         );
         const stored = storedRows[0];
         if (stored && stored.id !== id) {
@@ -44292,6 +44930,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               title: stored.title,
               moduleName: stored.moduleName,
               sourceHash: stored.sourceHash,
+              sourceType: stored.sourceType === "pdf" ? "pdf" : "text",
+              resourceId: stored.resourceId ?? null,
+              pageCount: stored.pageCount ?? null,
               textLength: stored.extractedText.length,
               createdAt: stored.createdAt
             }
@@ -44305,6 +44946,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             title: stored?.title ?? title,
             moduleName: stored?.moduleName ?? moduleName,
             sourceHash: stored?.sourceHash ?? sourceHash,
+            sourceType: (stored?.sourceType ?? sourceType) === "pdf" ? "pdf" : "text",
+            resourceId: stored?.resourceId ?? null,
+            pageCount: stored?.pageCount ?? pageCount,
             textLength: stored ? stored.extractedText.length : extractedText.length,
             createdAt: stored?.createdAt ?? createdAt
           }
@@ -44312,6 +44956,176 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
       } catch (err) {
         console.error("[study-studio] Failed to save study source:", err);
         res.status(500).json({ error: "Failed to save study source." });
+      }
+    }
+  );
+  router.post(
+    "/sources/from-revision-resource",
+    async (req, res) => {
+      try {
+        const userId = req.currentUser.id;
+        const isAdmin = req.currentUser.role === "admin" || Array.isArray(req.currentUser.permissions) && req.currentUser.permissions.includes("admin:console");
+        const parsed = fromRevisionResourceBodySchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error: "Invalid body. Expected { resourceId }.",
+            code: "INVALID_RESOURCE_ID"
+          });
+          return;
+        }
+        const burst = driveImportRateLimiter.check(`drive-import:${userId}`);
+        if (!burst.allowed) {
+          res.setHeader("Retry-After", String(burst.retryAfterSeconds));
+          res.status(429).json({
+            error: "Too many PDF imports in a short time. Please wait a moment.",
+            code: "DRIVE_IMPORT_RATE_LIMITED"
+          });
+          return;
+        }
+        const resourceConditions = [eq28(revisionResources.id, parsed.data.resourceId)];
+        if (!isAdmin) {
+          resourceConditions.push(eq28(revisionResources.isPublished, true));
+        }
+        const resourceRow = await withDbRetry(
+          () => conn.db.select({
+            id: revisionResources.id,
+            title: revisionResources.title,
+            fileUrl: revisionResources.fileUrl,
+            fileFormat: revisionResources.fileFormat,
+            moduleName: modules.titleFr,
+            moduleCode: modules.code
+          }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and18(...resourceConditions)).limit(1)
+        );
+        const resource = resourceRow[0];
+        if (!resource) {
+          res.status(404).json({
+            error: "Revision resource not found.",
+            code: "RESOURCE_NOT_FOUND"
+          });
+          return;
+        }
+        const extracted = await loadOrExtractRevisionPdf(
+          conn,
+          {
+            id: resource.id,
+            fileUrl: resource.fileUrl,
+            fileFormat: resource.fileFormat
+          },
+          extractPdfFromBuffer
+        );
+        const title = sanitizeTitle(resource.title);
+        const moduleName = sanitizeModuleName(resource.moduleName || resource.moduleCode);
+        const pageCount = extracted.pageCount > 0 ? extracted.pageCount : null;
+        const sourceHash = computeSourceHash(extracted.extractedText);
+        const existingRows = await withDbRetry(
+          () => conn.db.select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            sourceHash: studySources.sourceHash,
+            sourceType: studySources.sourceType,
+            resourceId: studySources.resourceId,
+            pageCount: studySources.pageCount,
+            createdAt: studySources.createdAt,
+            extractedText: studySources.extractedText
+          }).from(studySources).where(and18(eq28(studySources.userId, userId), eq28(studySources.sourceHash, sourceHash))).limit(1)
+        );
+        if (existingRows.length > 0) {
+          const existing = existingRows[0];
+          if (existing.sourceType !== "pdf" || existing.resourceId !== resource.id || existing.pageCount == null && pageCount !== null) {
+            await withDbRetry(
+              () => conn.db.update(studySources).set({
+                sourceType: "pdf",
+                resourceId: resource.id,
+                pageCount: existing.pageCount ?? pageCount
+              }).where(and18(eq28(studySources.id, existing.id), eq28(studySources.userId, userId)))
+            );
+          }
+          res.status(200).json({
+            deduplicated: true,
+            cached: extracted.cacheHit,
+            source: {
+              id: existing.id,
+              title: existing.title,
+              moduleName: existing.moduleName,
+              sourceHash: existing.sourceHash,
+              sourceType: "pdf",
+              resourceId: resource.id,
+              pageCount: existing.pageCount ?? pageCount,
+              textLength: existing.extractedText.length,
+              createdAt: existing.createdAt
+            }
+          });
+          return;
+        }
+        const isUnlimitedSourceUser = Boolean(req.currentUser.isPro) || Boolean(req.currentUser.isAdmin);
+        if (!isUnlimitedSourceUser) {
+          const countRows = await conn.db.select({ count: sql11`count(*)` }).from(studySources).where(eq28(studySources.userId, userId));
+          const currentCount = Number(countRows[0]?.count ?? 0);
+          if (currentCount >= FREE_MAX_SOURCES) {
+            res.status(403).json({
+              error: `Limite atteinte : le plan Gratuit permet au maximum ${FREE_MAX_SOURCES} sources enregistr\xE9es. Passez en Pro pour un acc\xE8s illimit\xE9.`,
+              code: "FREE_SOURCE_LIMIT_REACHED"
+            });
+            return;
+          }
+        }
+        const id = randomUUID();
+        const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+        await withDbRetry(
+          () => conn.db.insert(studySources).values({
+            id,
+            userId,
+            title,
+            moduleName,
+            sourceHash,
+            extractedText: extracted.extractedText,
+            sourceType: "pdf",
+            resourceId: resource.id,
+            pageCount,
+            createdAt
+          }).onConflictDoNothing()
+        );
+        const storedRows = await withDbRetry(
+          () => conn.db.select({
+            id: studySources.id,
+            title: studySources.title,
+            moduleName: studySources.moduleName,
+            sourceHash: studySources.sourceHash,
+            sourceType: studySources.sourceType,
+            resourceId: studySources.resourceId,
+            pageCount: studySources.pageCount,
+            createdAt: studySources.createdAt,
+            extractedText: studySources.extractedText
+          }).from(studySources).where(and18(eq28(studySources.userId, userId), eq28(studySources.sourceHash, sourceHash))).limit(1)
+        );
+        const stored = storedRows[0];
+        const deduplicated = Boolean(stored && stored.id !== id);
+        res.status(deduplicated ? 200 : 201).json({
+          deduplicated,
+          cached: extracted.cacheHit,
+          source: {
+            id: stored?.id ?? id,
+            title: stored?.title ?? title,
+            moduleName: stored?.moduleName ?? moduleName,
+            sourceHash: stored?.sourceHash ?? sourceHash,
+            sourceType: "pdf",
+            resourceId: stored?.resourceId ?? resource.id,
+            pageCount: stored?.pageCount ?? pageCount,
+            textLength: stored ? stored.extractedText.length : extracted.charCount,
+            createdAt: stored?.createdAt ?? createdAt
+          }
+        });
+      } catch (err) {
+        if (err instanceof DrivePdfImportError) {
+          res.status(err.status).json({ error: err.message, code: err.code });
+          return;
+        }
+        console.error("[study-studio] Failed to import PDF from revision resource:", err);
+        res.status(500).json({
+          error: "Failed to import the PDF from Google Drive.",
+          code: "DRIVE_PDF_FETCH_FAILED"
+        });
       }
     }
   );
@@ -44323,9 +45137,12 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         title: studySources.title,
         moduleName: studySources.moduleName,
         sourceHash: studySources.sourceHash,
-        textLength: sql10`length(${studySources.extractedText})`,
+        sourceType: studySources.sourceType,
+        resourceId: studySources.resourceId,
+        pageCount: studySources.pageCount,
+        textLength: sql11`length(${studySources.extractedText})`,
         createdAt: studySources.createdAt
-      }).from(studySources).where(eq27(studySources.userId, userId)).orderBy(desc18(studySources.createdAt));
+      }).from(studySources).where(eq28(studySources.userId, userId)).orderBy(desc18(studySources.createdAt));
       if (rows.length === 0) {
         res.json({ sources: [] });
         return;
@@ -44358,6 +45175,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             title: r.title,
             moduleName: r.moduleName,
             sourceHash: r.sourceHash,
+            sourceType: r.sourceType === "pdf" ? "pdf" : "text",
+            resourceId: r.resourceId ?? null,
+            pageCount: r.pageCount ?? null,
             textLength: Number(r.textLength ?? 0),
             createdAt: r.createdAt,
             artifactTypes,
@@ -44405,7 +45225,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             proActivatedAt: users.proActivatedAt,
             dailyAiCount: users.dailyAiCount,
             dailyAiDate: users.dailyAiDate
-          }).from(users).where(eq27(users.id, userId)).limit(1)
+          }).from(users).where(eq28(users.id, userId)).limit(1)
         );
         const dbUser = userRows[0];
         if (!dbUser) {
@@ -44428,7 +45248,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             title: studySources.title,
             moduleName: studySources.moduleName,
             extractedText: studySources.extractedText
-          }).from(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId))).limit(1)
+          }).from(studySources).where(and18(eq28(studySources.id, sourceId), eq28(studySources.userId, userId))).limit(1)
         );
         if (sourceRows.length === 0) {
           res.status(404).json({ error: "Study source not found." });
@@ -44444,9 +45264,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               createdAt: studyArtifacts.createdAt
             }).from(studyArtifacts).where(
               and18(
-                eq27(studyArtifacts.sourceId, sourceId),
-                eq27(studyArtifacts.type, type),
-                eq27(studyArtifacts.language, language)
+                eq28(studyArtifacts.sourceId, sourceId),
+                eq28(studyArtifacts.type, type),
+                eq28(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -44653,9 +45473,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
           const existingRows = await withDbRetry(
             () => conn.db.select({ id: studyArtifacts.id }).from(studyArtifacts).where(
               and18(
-                eq27(studyArtifacts.sourceId, sourceId),
-                eq27(studyArtifacts.type, type),
-                eq27(studyArtifacts.language, language)
+                eq28(studyArtifacts.sourceId, sourceId),
+                eq28(studyArtifacts.type, type),
+                eq28(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -44665,7 +45485,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               () => conn.db.update(studyArtifacts).set({
                 payloadJson,
                 createdAt
-              }).where(and18(eq27(studyArtifacts.id, savedId), eq27(studyArtifacts.sourceId, sourceId)))
+              }).where(and18(eq28(studyArtifacts.id, savedId), eq28(studyArtifacts.sourceId, sourceId)))
             );
             responseStatus = 200;
             responseCached = false;
@@ -44687,9 +45507,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
                 createdAt: studyArtifacts.createdAt
               }).from(studyArtifacts).where(
                 and18(
-                  eq27(studyArtifacts.sourceId, sourceId),
-                  eq27(studyArtifacts.type, type),
-                  eq27(studyArtifacts.language, language)
+                  eq28(studyArtifacts.sourceId, sourceId),
+                  eq28(studyArtifacts.type, type),
+                  eq28(studyArtifacts.language, language)
                 )
               ).limit(1)
             );
@@ -44699,7 +45519,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               savedCreatedAt = stored.createdAt;
               if (stored.id !== artifactId) {
                 await withDbRetry(
-                  () => conn.db.update(studyArtifacts).set({ payloadJson, createdAt }).where(and18(eq27(studyArtifacts.id, stored.id), eq27(studyArtifacts.sourceId, sourceId)))
+                  () => conn.db.update(studyArtifacts).set({ payloadJson, createdAt }).where(and18(eq28(studyArtifacts.id, stored.id), eq28(studyArtifacts.sourceId, sourceId)))
                 );
                 savedCreatedAt = createdAt;
                 responseStatus = 200;
@@ -44724,9 +45544,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
               createdAt: studyArtifacts.createdAt
             }).from(studyArtifacts).where(
               and18(
-                eq27(studyArtifacts.sourceId, sourceId),
-                eq27(studyArtifacts.type, type),
-                eq27(studyArtifacts.language, language)
+                eq28(studyArtifacts.sourceId, sourceId),
+                eq28(studyArtifacts.type, type),
+                eq28(studyArtifacts.language, language)
               )
             ).limit(1)
           );
@@ -44746,10 +45566,10 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
           const today = getAlgiersDateString(nowProvider());
           const updatedUsers = await withDbRetry(
             () => conn.db.update(users).set({
-              dailyAiCount: sql10`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
+              dailyAiCount: sql11`CASE WHEN ${users.dailyAiDate} = ${today} THEN ${users.dailyAiCount} + 1 ELSE 1 END`,
               dailyAiDate: today,
               updatedAt: createdAt
-            }).where(eq27(users.id, userId)).returning({
+            }).where(eq28(users.id, userId)).returning({
               dailyAiCount: users.dailyAiCount,
               dailyAiDate: users.dailyAiDate
             })
@@ -44800,13 +45620,13 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         res.status(400).json({ error: "Invalid source ID." });
         return;
       }
-      const existing = await conn.db.select({ id: studySources.id }).from(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId))).limit(1);
+      const existing = await conn.db.select({ id: studySources.id }).from(studySources).where(and18(eq28(studySources.id, sourceId), eq28(studySources.userId, userId))).limit(1);
       if (existing.length === 0) {
         res.status(404).json({ error: "Study source not found." });
         return;
       }
-      await conn.db.delete(studyArtifacts).where(eq27(studyArtifacts.sourceId, sourceId));
-      await conn.db.delete(studySources).where(and18(eq27(studySources.id, sourceId), eq27(studySources.userId, userId)));
+      await conn.db.delete(studyArtifacts).where(eq28(studyArtifacts.sourceId, sourceId));
+      await conn.db.delete(studySources).where(and18(eq28(studySources.id, sourceId), eq28(studySources.userId, userId)));
       res.json({ ok: true, id: sourceId });
     } catch (err) {
       console.error("[study-studio] Failed to delete study source:", err);
@@ -45106,68 +45926,12 @@ import { z as z27 } from "zod";
 
 // src/server/services/revision-hub-service.ts
 import crypto30 from "node:crypto";
-import { and as and20, asc as asc13, desc as desc20, eq as eq29, inArray as inArray21, or as or8, sql as sql12 } from "drizzle-orm";
+import { and as and20, asc as asc13, desc as desc20, eq as eq30, inArray as inArray21, or as or8, sql as sql13 } from "drizzle-orm";
 import { z as z26 } from "zod";
-
-// src/lib/googleDriveUrl.ts
-var DRIVE_FILE_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
-var GOOGLE_DRIVE_HOSTS = /* @__PURE__ */ new Set([
-  "drive.google.com",
-  "drive.usercontent.google.com"
-]);
-function extractDriveFileIdFromUrl(parsed) {
-  const hostname = parsed.hostname.toLowerCase();
-  if (!GOOGLE_DRIVE_HOSTS.has(hostname)) {
-    return null;
-  }
-  const filePathMatch = parsed.pathname.match(/\/file\/d\/([^/?#]+)/i);
-  if (filePathMatch?.[1]) {
-    const candidate = filePathMatch[1].trim();
-    return DRIVE_FILE_ID_RE.test(candidate) ? candidate : null;
-  }
-  if (/^\/(open|uc|download)\/?$/i.test(parsed.pathname)) {
-    const idParam = parsed.searchParams.get("id")?.trim();
-    if (idParam && DRIVE_FILE_ID_RE.test(idParam)) {
-      return idParam;
-    }
-  }
-  return null;
-}
-function parseGoogleDriveUrl(rawUrl) {
-  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!trimmed) {
-    throw new Error("URL is required");
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error("Invalid URL format");
-  }
-  const protocol = parsed.protocol.toLowerCase();
-  if (protocol !== "https:" && protocol !== "http:") {
-    throw new Error("Only http:// and https:// URLs are allowed");
-  }
-  const driveFileId = extractDriveFileIdFromUrl(parsed);
-  if (driveFileId) {
-    return {
-      driveFileId,
-      viewUrl: `https://drive.google.com/file/d/${driveFileId}/view`,
-      previewUrl: `https://drive.google.com/file/d/${driveFileId}/preview`,
-      downloadUrl: `https://drive.google.com/uc?export=download&id=${driveFileId}`
-    };
-  }
-  return {
-    driveFileId: null,
-    viewUrl: parsed.toString(),
-    previewUrl: null,
-    downloadUrl: null
-  };
-}
 
 // src/server/services/studio-publication-service.ts
 import crypto28 from "node:crypto";
-import { and as and19, asc as asc12, desc as desc19, eq as eq28, inArray as inArray20, or as or7, sql as sql11 } from "drizzle-orm";
+import { and as and19, asc as asc12, desc as desc19, eq as eq29, inArray as inArray20, or as or7, sql as sql12 } from "drizzle-orm";
 import { z as z25 } from "zod";
 var StudioPublicationError = class extends Error {
   constructor(message, statusCode = 400, code = "STUDIO_PUBLICATION_ERROR") {
@@ -45344,14 +46108,14 @@ var StudioPublicationService = class {
       );
     }
     const { q, module: moduleFilter, limit } = parsed.data;
-    const conditions = [eq28(modules.isActive, true)];
+    const conditions = [eq29(modules.isActive, true)];
     if (q.length > 0) {
       const pattern = `%${q.replace(/[%_]/g, "")}%`;
       conditions.push(
         or7(
-          sql11`lower(${revisionResources.title}) like lower(${pattern})`,
-          sql11`lower(${modules.titleFr}) like lower(${pattern})`,
-          sql11`lower(${modules.code}) like lower(${pattern})`
+          sql12`lower(${revisionResources.title}) like lower(${pattern})`,
+          sql12`lower(${modules.titleFr}) like lower(${pattern})`,
+          sql12`lower(${modules.code}) like lower(${pattern})`
         )
       );
     }
@@ -45359,10 +46123,10 @@ var StudioPublicationService = class {
       const modPattern = `%${moduleFilter.replace(/[%_]/g, "")}%`;
       conditions.push(
         or7(
-          eq28(modules.id, moduleFilter),
-          eq28(modules.slug, moduleFilter.toLowerCase()),
-          eq28(modules.code, moduleFilter.toUpperCase()),
-          sql11`lower(${modules.titleFr}) like lower(${modPattern})`
+          eq29(modules.id, moduleFilter),
+          eq29(modules.slug, moduleFilter.toLowerCase()),
+          eq29(modules.code, moduleFilter.toUpperCase()),
+          sql12`lower(${modules.titleFr}) like lower(${modPattern})`
         )
       );
     }
@@ -45380,8 +46144,8 @@ var StudioPublicationService = class {
         moduleCode: modules.code,
         moduleSlug: modules.slug,
         yearLevel: modules.studyYear
-      }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).orderBy(
-        asc12(sql11`CASE WHEN ${revisionResources.type} = 'cours' THEN 0 ELSE 1 END`),
+      }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(and19(...conditions)).orderBy(
+        asc12(sql12`CASE WHEN ${revisionResources.type} = 'cours' THEN 0 ELSE 1 END`),
         asc12(modules.studyYear),
         asc12(modules.titleFr),
         asc12(revisionResources.chapterOrder),
@@ -45396,11 +46160,11 @@ var StudioPublicationService = class {
       withDbRetry(
         () => this.conn.db.select({
           resourceId: questions.resourceId,
-          count: sql11`count(*)`
+          count: sql12`count(*)`
         }).from(questions).where(
           and19(
             inArray20(questions.resourceId, resourceIds),
-            eq28(questions.status, "published")
+            eq29(questions.status, "published")
           )
         ).groupBy(questions.resourceId).all()
       ),
@@ -45456,7 +46220,7 @@ var StudioPublicationService = class {
       id: studyArtifacts.id,
       type: studyArtifacts.type,
       userId: studySources.userId
-    }).from(studyArtifacts).innerJoin(studySources, eq28(studyArtifacts.sourceId, studySources.id)).where(and19(eq28(studyArtifacts.id, trimmedId), eq28(studySources.userId, adminUserId))).get();
+    }).from(studyArtifacts).innerJoin(studySources, eq29(studyArtifacts.sourceId, studySources.id)).where(and19(eq29(studyArtifacts.id, trimmedId), eq29(studySources.userId, adminUserId))).get();
     if (!artifact) {
       throw new StudioPublicationError("Study artifact not found", 404, "ARTIFACT_NOT_FOUND");
     }
@@ -45477,7 +46241,7 @@ var StudioPublicationService = class {
       moduleNameAr: modules.titleAr,
       moduleSlug: modules.slug,
       yearLevel: modules.studyYear
-    }).from(studioChapterPublications).innerJoin(revisionResources, eq28(studioChapterPublications.resourceId, revisionResources.id)).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(eq28(studioChapterPublications.artifactId, trimmedId)).orderBy(desc19(studioChapterPublications.updatedAt)).all();
+    }).from(studioChapterPublications).innerJoin(revisionResources, eq29(studioChapterPublications.resourceId, revisionResources.id)).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(eq29(studioChapterPublications.artifactId, trimmedId)).orderBy(desc19(studioChapterPublications.updatedAt)).all();
     return {
       publications: rows.map((row) => ({
         id: row.id,
@@ -45521,8 +46285,8 @@ var StudioPublicationService = class {
       language: studyArtifacts.language,
       payloadJson: studyArtifacts.payloadJson,
       sourceTitle: studySources.title
-    }).from(studyArtifacts).innerJoin(studySources, eq28(studyArtifacts.sourceId, studySources.id)).where(
-      and19(eq28(studyArtifacts.id, trimmedArtifactId), eq28(studySources.userId, adminUserId))
+    }).from(studyArtifacts).innerJoin(studySources, eq29(studyArtifacts.sourceId, studySources.id)).where(
+      and19(eq29(studyArtifacts.id, trimmedArtifactId), eq29(studySources.userId, adminUserId))
     ).get();
     if (!artifact) {
       throw new StudioPublicationError("Study artifact not found", 404, "ARTIFACT_NOT_FOUND");
@@ -45539,7 +46303,7 @@ var StudioPublicationService = class {
       moduleId: revisionResources.moduleId,
       title: revisionResources.title,
       yearLevel: modules.studyYear
-    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(eq28(revisionResources.id, resourceId)).get();
+    }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(eq29(revisionResources.id, resourceId)).get();
     if (!resource) {
       throw new StudioPublicationError("Target chapter not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -45567,7 +46331,7 @@ var StudioPublicationService = class {
       const summaryMarkdown = buildSummaryMarkdown(summary);
       const summaryJson = JSON.stringify(summary);
       const txResult2 = await this.conn.runWriteTransaction(async (txDb) => {
-        const existingSummary = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, resourceId)).get();
+        const existingSummary = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId }).from(chapterPublishedSummaries).where(eq29(chapterPublishedSummaries.resourceId, resourceId)).get();
         if (existingSummary && !replaceSummary) {
           throw new StudioPublicationError(
             "A published summary already exists for this chapter",
@@ -45577,8 +46341,8 @@ var StudioPublicationService = class {
         }
         const existingPub = await txDb.select({ id: studioChapterPublications.id }).from(studioChapterPublications).where(
           and19(
-            eq28(studioChapterPublications.artifactId, artifact.id),
-            eq28(studioChapterPublications.resourceId, resourceId)
+            eq29(studioChapterPublications.artifactId, artifact.id),
+            eq29(studioChapterPublications.resourceId, resourceId)
           )
         ).get();
         const publicationId = existingPub?.id ?? `spub-${crypto28.randomUUID()}`;
@@ -45589,7 +46353,7 @@ var StudioPublicationService = class {
             summaryMarkdown,
             publishedBy: adminUserId,
             updatedAt: nowIso
-          }).where(eq28(studioChapterPublications.id, publicationId)).run();
+          }).where(eq29(studioChapterPublications.id, publicationId)).run();
         } else {
           await txDb.insert(studioChapterPublications).values({
             id: publicationId,
@@ -45628,7 +46392,7 @@ var StudioPublicationService = class {
             updatedAt: nowIso
           }
         }).run();
-        const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, resourceId), eq28(questions.status, "published"))).get();
+        const linkedRow = await txDb.select({ count: sql12`count(*)` }).from(questions).where(and19(eq29(questions.resourceId, resourceId), eq29(questions.status, "published"))).get();
         return {
           publicationId,
           replacedExisting: Boolean(existingSummary),
@@ -45713,8 +46477,8 @@ var StudioPublicationService = class {
         publishedCount: studioChapterPublications.publishedCount
       }).from(studioChapterPublications).where(
         and19(
-          eq28(studioChapterPublications.artifactId, artifact.id),
-          eq28(studioChapterPublications.resourceId, resourceId)
+          eq29(studioChapterPublications.artifactId, artifact.id),
+          eq29(studioChapterPublications.resourceId, resourceId)
         )
       ).get();
       const publicationId = existingPub?.id ?? `spub-${crypto28.randomUUID()}`;
@@ -45731,13 +46495,13 @@ var StudioPublicationService = class {
           updatedAt: nowIso
         }).run();
       }
-      const existingTrackedHashes = await txDb.select({ itemHash: studioPublishedQuestions.itemHash }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.resourceId, resourceId)).all();
+      const existingTrackedHashes = await txDb.select({ itemHash: studioPublishedQuestions.itemHash }).from(studioPublishedQuestions).where(eq29(studioPublishedQuestions.resourceId, resourceId)).all();
       const seenHashes = new Set(existingTrackedHashes.map((r) => r.itemHash));
       const existingQuestionHashes = await txDb.select({ contentHash: questions.contentHash }).from(questions).where(
         and19(
-          eq28(questions.resourceId, resourceId),
-          sql11`${questions.contentHash} IS NOT NULL`,
-          eq28(questions.status, "published")
+          eq29(questions.resourceId, resourceId),
+          sql12`${questions.contentHash} IS NOT NULL`,
+          eq29(questions.status, "published")
         )
       ).all();
       for (const row of existingQuestionHashes) {
@@ -45798,15 +46562,15 @@ var StudioPublicationService = class {
         }).run();
         publishedCount += 1;
       }
-      const totalForPubRow = await txDb.select({ count: sql11`count(*)` }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.publicationId, publicationId)).get();
+      const totalForPubRow = await txDb.select({ count: sql12`count(*)` }).from(studioPublishedQuestions).where(eq29(studioPublishedQuestions.publicationId, publicationId)).get();
       const totalForPub = Number(totalForPubRow?.count ?? 0);
       await txDb.update(studioChapterPublications).set({
         language: artifact.language,
         publishedCount: totalForPub,
         publishedBy: adminUserId,
         updatedAt: nowIso
-      }).where(eq28(studioChapterPublications.id, publicationId)).run();
-      const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, resourceId), eq28(questions.status, "published"))).get();
+      }).where(eq29(studioChapterPublications.id, publicationId)).run();
+      const linkedRow = await txDb.select({ count: sql12`count(*)` }).from(questions).where(and19(eq29(questions.resourceId, resourceId), eq29(questions.status, "published"))).get();
       return {
         publicationId,
         publishedCount,
@@ -45836,7 +46600,7 @@ var StudioPublicationService = class {
     if (!trimmedId) {
       throw new StudioPublicationError("Invalid publication ID", 400, "VALIDATION_ERROR");
     }
-    const existing = await this.conn.db.select().from(studioChapterPublications).where(eq28(studioChapterPublications.id, trimmedId)).get();
+    const existing = await this.conn.db.select().from(studioChapterPublications).where(eq29(studioChapterPublications.id, trimmedId)).get();
     if (!existing) {
       throw new StudioPublicationError("Publication not found", 404, "PUBLICATION_NOT_FOUND");
     }
@@ -45846,31 +46610,31 @@ var StudioPublicationService = class {
       let retiredQuestionsCount = 0;
       let removedSummary = false;
       if (existing.kind === "summary") {
-        const sumRow = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId, publicationId: chapterPublishedSummaries.publicationId }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, existing.resourceId)).get();
+        const sumRow = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId, publicationId: chapterPublishedSummaries.publicationId }).from(chapterPublishedSummaries).where(eq29(chapterPublishedSummaries.resourceId, existing.resourceId)).get();
         if (sumRow && sumRow.publicationId === existing.id) {
-          await txDb.delete(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, existing.resourceId)).run();
+          await txDb.delete(chapterPublishedSummaries).where(eq29(chapterPublishedSummaries.resourceId, existing.resourceId)).run();
           removedSummary = true;
         }
       } else {
-        const tracked = await txDb.select({ questionId: studioPublishedQuestions.questionId }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.publicationId, existing.id)).all();
+        const tracked = await txDb.select({ questionId: studioPublishedQuestions.questionId }).from(studioPublishedQuestions).where(eq29(studioPublishedQuestions.publicationId, existing.id)).all();
         for (const row of tracked) {
           const qId = row.questionId;
           const [attRow, stateRow, mistakeRow] = await Promise.all([
-            txDb.select({ id: attemptItems.id }).from(attemptItems).where(eq28(attemptItems.questionId, qId)).limit(1).get(),
-            txDb.select({ questionId: userQuestionState.questionId }).from(userQuestionState).where(eq28(userQuestionState.questionId, qId)).limit(1).get(),
-            txDb.select({ id: mistakeEntries.id }).from(mistakeEntries).where(eq28(mistakeEntries.questionId, qId)).limit(1).get()
+            txDb.select({ id: attemptItems.id }).from(attemptItems).where(eq29(attemptItems.questionId, qId)).limit(1).get(),
+            txDb.select({ questionId: userQuestionState.questionId }).from(userQuestionState).where(eq29(userQuestionState.questionId, qId)).limit(1).get(),
+            txDb.select({ id: mistakeEntries.id }).from(mistakeEntries).where(eq29(mistakeEntries.questionId, qId)).limit(1).get()
           ]);
           if (attRow || stateRow || mistakeRow) {
-            await txDb.update(questions).set({ status: "retired", updatedAt: nowIso }).where(eq28(questions.id, qId)).run();
+            await txDb.update(questions).set({ status: "retired", updatedAt: nowIso }).where(eq29(questions.id, qId)).run();
             retiredQuestionsCount += 1;
           } else {
-            await txDb.delete(questions).where(eq28(questions.id, qId)).run();
+            await txDb.delete(questions).where(eq29(questions.id, qId)).run();
             deletedQuestionsCount += 1;
           }
         }
       }
-      await txDb.delete(studioChapterPublications).where(eq28(studioChapterPublications.id, existing.id)).run();
-      const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, existing.resourceId), eq28(questions.status, "published"))).get();
+      await txDb.delete(studioChapterPublications).where(eq29(studioChapterPublications.id, existing.id)).run();
+      const linkedRow = await txDb.select({ count: sql12`count(*)` }).from(questions).where(and19(eq29(questions.resourceId, existing.resourceId), eq29(questions.status, "published"))).get();
       return {
         deletedQuestionsCount,
         retiredQuestionsCount,
@@ -45892,9 +46656,9 @@ var StudioPublicationService = class {
     if (!trimmedId) {
       throw new StudioPublicationError("Invalid resource ID", 400, "VALIDATION_ERROR");
     }
-    const resConditions = [eq28(revisionResources.id, trimmedId)];
+    const resConditions = [eq29(revisionResources.id, trimmedId)];
     if (!includeUnpublished) {
-      resConditions.push(eq28(revisionResources.isPublished, true));
+      resConditions.push(eq29(revisionResources.isPublished, true));
     }
     const resource = await this.conn.db.select({ id: revisionResources.id, title: revisionResources.title }).from(revisionResources).where(and19(...resConditions)).get();
     if (!resource) {
@@ -45907,7 +46671,7 @@ var StudioPublicationService = class {
       summaryMarkdown: chapterPublishedSummaries.summaryMarkdown,
       payloadJson: chapterPublishedSummaries.payloadJson,
       updatedAt: chapterPublishedSummaries.updatedAt
-    }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, trimmedId)).get();
+    }).from(chapterPublishedSummaries).where(eq29(chapterPublishedSummaries.resourceId, trimmedId)).get();
     if (!row) {
       return { summary: null };
     }
@@ -46991,7 +47755,7 @@ var RevisionHubService = class {
   }
   async listModulesWithStats(userId, yearLevel) {
     await ensureRevisionHubSchema(this.conn);
-    const moduleRows = await this.conn.db.select().from(modules).where(and20(eq29(modules.studyYear, yearLevel), eq29(modules.isActive, true))).orderBy(asc13(modules.sortOrder), asc13(modules.titleFr)).all();
+    const moduleRows = await this.conn.db.select().from(modules).where(and20(eq30(modules.studyYear, yearLevel), eq30(modules.isActive, true))).orderBy(asc13(modules.sortOrder), asc13(modules.titleFr)).all();
     if (moduleRows.length === 0) {
       return { year: yearLevel, modules: [] };
     }
@@ -46999,33 +47763,33 @@ var RevisionHubService = class {
     const resourceCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
       type: revisionResources.type,
-      count: sql12`count(*)`
+      count: sql13`count(*)`
     }).from(revisionResources).where(
-      and20(inArray21(revisionResources.moduleId, moduleIds), eq29(revisionResources.isPublished, true))
+      and20(inArray21(revisionResources.moduleId, moduleIds), eq30(revisionResources.isPublished, true))
     ).groupBy(revisionResources.moduleId, revisionResources.type).all();
     const completedCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
-      count: sql12`count(*)`
-    }).from(userResourceProgress).innerJoin(revisionResources, eq29(userResourceProgress.resourceId, revisionResources.id)).where(
+      count: sql13`count(*)`
+    }).from(userResourceProgress).innerJoin(revisionResources, eq30(userResourceProgress.resourceId, revisionResources.id)).where(
       and20(
-        eq29(userResourceProgress.userId, userId),
-        eq29(userResourceProgress.status, "done"),
-        eq29(revisionResources.isPublished, true),
+        eq30(userResourceProgress.userId, userId),
+        eq30(userResourceProgress.status, "done"),
+        eq30(revisionResources.isPublished, true),
         inArray21(revisionResources.moduleId, moduleIds)
       )
     ).groupBy(revisionResources.moduleId).all();
     const questionCounts = await this.conn.db.select({
       moduleId: questions.moduleId,
-      count: sql12`count(*)`
-    }).from(questions).where(and20(inArray21(questions.moduleId, moduleIds), eq29(questions.status, "published"))).groupBy(questions.moduleId).all();
+      count: sql13`count(*)`
+    }).from(questions).where(and20(inArray21(questions.moduleId, moduleIds), eq30(questions.status, "published"))).groupBy(questions.moduleId).all();
     const userQuestionAgg = await this.conn.db.select({
       moduleId: questions.moduleId,
-      totalCorrect: sql12`coalesce(sum(${userQuestionState.correctCount}), 0)`,
-      totalWrong: sql12`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
-      wrongQuestionsCount: sql12`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
-      bookmarkedCount: sql12`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
-    }).from(userQuestionState).innerJoin(questions, eq29(userQuestionState.questionId, questions.id)).where(
-      and20(eq29(userQuestionState.userId, userId), inArray21(questions.moduleId, moduleIds))
+      totalCorrect: sql13`coalesce(sum(${userQuestionState.correctCount}), 0)`,
+      totalWrong: sql13`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
+      wrongQuestionsCount: sql13`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
+      bookmarkedCount: sql13`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
+    }).from(userQuestionState).innerJoin(questions, eq30(userQuestionState.questionId, questions.id)).where(
+      and20(eq30(userQuestionState.userId, userId), inArray21(questions.moduleId, moduleIds))
     ).groupBy(questions.moduleId).all();
     const resourceCountMap = /* @__PURE__ */ new Map();
     for (const row of resourceCounts) {
@@ -47101,17 +47865,17 @@ var RevisionHubService = class {
     const lowered = normalized.toLowerCase();
     const mod = await this.conn.db.select().from(modules).where(
       or8(
-        eq29(modules.slug, lowered),
-        eq29(modules.slug, normalized),
-        eq29(modules.code, normalized.toUpperCase()),
-        eq29(modules.code, normalized),
-        eq29(modules.id, normalized)
+        eq30(modules.slug, lowered),
+        eq30(modules.slug, normalized),
+        eq30(modules.code, normalized.toUpperCase()),
+        eq30(modules.code, normalized),
+        eq30(modules.id, normalized)
       )
     ).get();
     if (!mod) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    const resourceFilter = includeUnpublished ? eq29(revisionResources.moduleId, mod.id) : and20(eq29(revisionResources.moduleId, mod.id), eq29(revisionResources.isPublished, true));
+    const resourceFilter = includeUnpublished ? eq30(revisionResources.moduleId, mod.id) : and20(eq30(revisionResources.moduleId, mod.id), eq30(revisionResources.isPublished, true));
     const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc13(revisionResources.chapterOrder), desc20(revisionResources.examYear), asc13(revisionResources.title)).all();
     const resourceIds = resourceRows.map((r) => r.id);
     const progressMap = /* @__PURE__ */ new Map();
@@ -47122,17 +47886,17 @@ var RevisionHubService = class {
       const [progressRows, qCounts, summaryRows] = await Promise.all([
         this.conn.db.select().from(userResourceProgress).where(
           and20(
-            eq29(userResourceProgress.userId, userId),
+            eq30(userResourceProgress.userId, userId),
             inArray21(userResourceProgress.resourceId, resourceIds)
           )
         ).all(),
         this.conn.db.select({
           resourceId: questions.resourceId,
-          count: sql12`count(*)`
+          count: sql13`count(*)`
         }).from(questions).where(
           and20(
             inArray21(questions.resourceId, resourceIds),
-            eq29(questions.status, "published")
+            eq30(questions.status, "published")
           )
         ).groupBy(questions.resourceId).all(),
         this.conn.db.select({
@@ -47219,9 +47983,9 @@ var RevisionHubService = class {
     if (!trimmed) {
       throw new RevisionHubError("Resource ID is required", 400, "INVALID_RESOURCE_ID");
     }
-    const conditions = [eq29(revisionResources.id, trimmed)];
+    const conditions = [eq30(revisionResources.id, trimmed)];
     if (!includeUnpublished) {
-      conditions.push(eq29(revisionResources.isPublished, true));
+      conditions.push(eq30(revisionResources.isPublished, true));
     }
     const row = await this.conn.db.select({
       id: revisionResources.id,
@@ -47245,7 +48009,7 @@ var RevisionHubService = class {
       examYear: revisionResources.examYear,
       sessionType: revisionResources.sessionType,
       isPublished: revisionResources.isPublished
-    }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(and20(...conditions)).get();
+    }).from(revisionResources).innerJoin(modules, eq30(revisionResources.moduleId, modules.id)).where(and20(...conditions)).get();
     if (!row) {
       throw new RevisionHubError("Resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -47281,14 +48045,14 @@ var RevisionHubService = class {
     }
     const pattern = `%${trimmed.replace(/[%_]/g, "")}%`;
     const conditions = [
-      eq29(modules.isActive, true),
-      sql12`lower(${revisionResources.title}) like lower(${pattern})`
+      eq30(modules.isActive, true),
+      sql13`lower(${revisionResources.title}) like lower(${pattern})`
     ];
     if (yearLevel !== void 0) {
-      conditions.push(eq29(modules.studyYear, yearLevel));
+      conditions.push(eq30(modules.studyYear, yearLevel));
     }
     if (!includeUnpublished) {
-      conditions.push(eq29(revisionResources.isPublished, true));
+      conditions.push(eq30(revisionResources.isPublished, true));
     }
     const rows = await this.conn.db.select({
       id: revisionResources.id,
@@ -47301,7 +48065,7 @@ var RevisionHubService = class {
       moduleCode: modules.code,
       moduleName: modules.titleFr,
       yearLevel: modules.studyYear
-    }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(and20(...conditions)).orderBy(asc13(revisionResources.chapterOrder), asc13(revisionResources.title)).limit(12).all();
+    }).from(revisionResources).innerJoin(modules, eq30(revisionResources.moduleId, modules.id)).where(and20(...conditions)).orderBy(asc13(revisionResources.chapterOrder), asc13(revisionResources.title)).limit(12).all();
     return {
       results: rows.map((r) => ({
         id: r.id,
@@ -47326,7 +48090,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq29(revisionResources.id, parsed.data.resourceId)).get();
+    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq30(revisionResources.id, parsed.data.resourceId)).get();
     if (!resource) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -47364,32 +48128,32 @@ var RevisionHubService = class {
       );
     }
     const { moduleId, resourceId, mode, limit } = parsed.data;
-    const baseConditions = [eq29(questions.status, "published")];
-    if (moduleId) baseConditions.push(eq29(questions.moduleId, moduleId));
-    if (resourceId) baseConditions.push(eq29(questions.resourceId, resourceId));
+    const baseConditions = [eq30(questions.status, "published")];
+    if (moduleId) baseConditions.push(eq30(questions.moduleId, moduleId));
+    if (resourceId) baseConditions.push(eq30(questions.resourceId, resourceId));
     let rows;
     if (mode === "errors") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
         and20(
-          eq29(userQuestionState.questionId, questions.id),
-          eq29(userQuestionState.userId, userId)
+          eq30(userQuestionState.questionId, questions.id),
+          eq30(userQuestionState.userId, userId)
         )
-      ).where(and20(...baseConditions, sql12`${userQuestionState.wrongCount} > 0`)).orderBy(desc20(userQuestionState.wrongCount), desc20(userQuestionState.lastAttemptAt)).limit(limit).all();
+      ).where(and20(...baseConditions, sql13`${userQuestionState.wrongCount} > 0`)).orderBy(desc20(userQuestionState.wrongCount), desc20(userQuestionState.lastAttemptAt)).limit(limit).all();
     } else if (mode === "bookmarks") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
         and20(
-          eq29(userQuestionState.questionId, questions.id),
-          eq29(userQuestionState.userId, userId)
+          eq30(userQuestionState.questionId, questions.id),
+          eq30(userQuestionState.userId, userId)
         )
-      ).where(and20(...baseConditions, eq29(userQuestionState.isBookmarked, true))).orderBy(desc20(userQuestionState.lastAttemptAt), desc20(questions.updatedAt)).limit(limit).all();
+      ).where(and20(...baseConditions, eq30(userQuestionState.isBookmarked, true))).orderBy(desc20(userQuestionState.lastAttemptAt), desc20(questions.updatedAt)).limit(limit).all();
     } else {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).leftJoin(
         userQuestionState,
         and20(
-          eq29(userQuestionState.questionId, questions.id),
-          eq29(userQuestionState.userId, userId)
+          eq30(userQuestionState.questionId, questions.id),
+          eq30(userQuestionState.userId, userId)
         )
       ).where(and20(...baseConditions)).orderBy(asc13(questions.createdAt)).limit(limit).all();
     }
@@ -47435,12 +48199,12 @@ var RevisionHubService = class {
   }
   async toggleBookmark(userId, questionId) {
     await ensureRevisionHubSchema(this.conn);
-    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq29(questions.id, questionId)).get();
+    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq30(questions.id, questionId)).get();
     if (!question) {
       throw new RevisionHubError("Question not found", 404, "QUESTION_NOT_FOUND");
     }
     const existing = await this.conn.db.select().from(userQuestionState).where(
-      and20(eq29(userQuestionState.userId, userId), eq29(userQuestionState.questionId, questionId))
+      and20(eq30(userQuestionState.userId, userId), eq30(userQuestionState.questionId, questionId))
     ).get();
     const nextBookmarked = !Boolean(existing?.isBookmarked);
     await this.conn.db.insert(userQuestionState).values({
@@ -47504,7 +48268,7 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const created = await this.conn.db.select().from(modules).where(eq29(modules.id, id)).get();
+    const created = await this.conn.db.select().from(modules).where(eq30(modules.id, id)).get();
     return formatModuleDto(created);
   }
   async adminUpdateModule(moduleId, input) {
@@ -47517,7 +48281,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(modules).where(eq29(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select().from(modules).where(eq30(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
@@ -47545,7 +48309,7 @@ var RevisionHubService = class {
     if (data.hoursTd !== void 0) updates.hoursTd = data.hoursTd;
     if (data.sortOrder !== void 0) updates.sortOrder = data.sortOrder;
     try {
-      await this.conn.db.update(modules).set(updates).where(eq29(modules.id, moduleId)).run();
+      await this.conn.db.update(modules).set(updates).where(eq30(modules.id, moduleId)).run();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "");
       if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
@@ -47557,16 +48321,16 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const updated = await this.conn.db.select().from(modules).where(eq29(modules.id, moduleId)).get();
+    const updated = await this.conn.db.select().from(modules).where(eq30(modules.id, moduleId)).get();
     return formatModuleDto(updated);
   }
   async adminDeleteModule(moduleId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq30(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    await this.conn.db.delete(modules).where(eq29(modules.id, moduleId)).run();
+    await this.conn.db.delete(modules).where(eq30(modules.id, moduleId)).run();
     return { deleted: true, id: moduleId };
   }
   async adminCreateResource(input) {
@@ -47580,7 +48344,7 @@ var RevisionHubService = class {
       );
     }
     const data = parsed.data;
-    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, data.moduleId)).get();
+    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq30(modules.id, data.moduleId)).get();
     if (!mod) {
       throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
     }
@@ -47609,7 +48373,7 @@ var RevisionHubService = class {
       createdAt: nowIso,
       updatedAt: nowIso
     }).run();
-    const created = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, id)).get();
+    const created = await this.conn.db.select().from(revisionResources).where(eq30(revisionResources.id, id)).get();
     return created;
   }
   async adminUpdateResource(resourceId, input) {
@@ -47622,13 +48386,13 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select().from(revisionResources).where(eq30(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
     const data = parsed.data;
     if (data.moduleId !== void 0) {
-      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, data.moduleId)).get();
+      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq30(modules.id, data.moduleId)).get();
       if (!mod) {
         throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
       }
@@ -47662,17 +48426,17 @@ var RevisionHubService = class {
     if (data.isExternalShared !== void 0) updates.isExternalShared = data.isExternalShared;
     if (data.summaryMd !== void 0) updates.summaryMd = data.summaryMd;
     if (data.isPublished !== void 0) updates.isPublished = data.isPublished;
-    await this.conn.db.update(revisionResources).set(updates).where(eq29(revisionResources.id, resourceId)).run();
-    const updated = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
+    await this.conn.db.update(revisionResources).set(updates).where(eq30(revisionResources.id, resourceId)).run();
+    const updated = await this.conn.db.select().from(revisionResources).where(eq30(revisionResources.id, resourceId)).get();
     return updated;
   }
   async adminDeleteResource(resourceId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq30(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
-    await this.conn.db.delete(revisionResources).where(eq29(revisionResources.id, resourceId)).run();
+    await this.conn.db.delete(revisionResources).where(eq30(revisionResources.id, resourceId)).run();
     return { deleted: true, id: resourceId };
   }
   async adminSyncExistingContent() {

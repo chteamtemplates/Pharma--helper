@@ -11,7 +11,7 @@ export function getMigrationsDir(): string {
 const IDENT_PART = '(?:"([^"]+)"|`([^`]+)`|\\[([^\\]]+)\\]|([A-Za-z_][A-Za-z0-9_]*))';
 const SAFE_TABLE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ALTER_ADD_COLUMN_RE = new RegExp(
-  `^ALTER\\s+TABLE\\s+(?:${IDENT_PART}\\s*\\.\\s*)?${IDENT_PART}\\s+ADD\\s+(?:COLUMN\\s+)?${IDENT_PART}\\b`,
+  `^ALTER\\s+TABLE\\s+(?:${IDENT_PART}\\s*\\.\\s*)?${IDENT_PART}\\s+ADD\\s+(?:COLUMN\\s+)?${IDENT_PART}(?=$|[\\s;])`,
   'i'
 );
 

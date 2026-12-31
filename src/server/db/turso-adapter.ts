@@ -42,7 +42,7 @@ function isRemoteHttpOrLibsqlUrl(url: string): boolean {
 }
 
 function stripOuterQuotes(value: string): string {
-  let current = value.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  let current = value.replace(/[\u200B-\u200D\uFEFF\r\n]+/g, '').trim();
   for (let i = 0; i < 3; i += 1) {
     if (
       current.length >= 2 &&
@@ -56,6 +56,115 @@ function stripOuterQuotes(value: string): string {
     }
   }
   return current;
+}
+
+export interface RawEnvSanitizationFlags {
+  present: boolean;
+  hadOuterWhitespace: boolean;
+  hadOuterQuotes: boolean;
+  hadLineBreaks: boolean;
+}
+
+export function inspectRawEnvFlags(raw: string | undefined): RawEnvSanitizationFlags {
+  if (raw === undefined || raw.length === 0) {
+    return {
+      present: false,
+      hadOuterWhitespace: false,
+      hadOuterQuotes: false,
+      hadLineBreaks: false,
+    };
+  }
+  const hadLineBreaks = /[\r\n]/.test(raw);
+  const hadOuterWhitespace = raw !== raw.trim();
+  const trimmed = raw.replace(/[\u200B-\u200D\uFEFF\r\n]+/g, '').trim();
+  const hadOuterQuotes =
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('`') && trimmed.endsWith('`')));
+  return {
+    present: trimmed.length > 0,
+    hadOuterWhitespace,
+    hadOuterQuotes,
+    hadLineBreaks,
+  };
+}
+
+function extractUrlSchemeOnly(rawUrl: string | undefined): string {
+  if (!rawUrl) return 'none';
+  const cleaned = stripOuterQuotes(rawUrl);
+  if (!cleaned) return 'none';
+  if (/^turso:\/\//i.test(cleaned)) return 'turso:';
+  try {
+    return new URL(cleaned).protocol.toLowerCase();
+  } catch {
+    const match = cleaned.match(/^([a-z][a-z0-9+.-]*:)/i);
+    if (match?.[1]) return match[1].toLowerCase();
+    return 'invalid';
+  }
+}
+
+export interface TursoInitDiagnostics {
+  hasUrl: boolean;
+  urlScheme: string;
+  hasToken: boolean;
+  urlHadOuterWhitespace: boolean;
+  urlHadOuterQuotes: boolean;
+  urlHadLineBreaks: boolean;
+  tokenHadOuterWhitespace: boolean;
+  tokenHadOuterQuotes: boolean;
+  tokenHadLineBreaks: boolean;
+  status: number | null;
+  code: string | null;
+  hint: string | null;
+}
+
+/**
+ * Builds a strictly secret-free diagnostic payload for Turso initialization failures.
+ * NEVER includes raw URLs, hostnames, tokens, or partial tokens.
+ */
+export function buildTursoInitDiagnostics(
+  err: unknown,
+  options?: { url?: string; rawUrl?: string; rawToken?: string }
+): TursoInitDiagnostics {
+  const rawUrl = options?.rawUrl ?? process.env.TURSO_DATABASE_URL;
+  const rawToken = options?.rawToken ?? process.env.TURSO_AUTH_TOKEN;
+  const urlFlags = inspectRawEnvFlags(rawUrl);
+  const tokenFlags = inspectRawEnvFlags(rawToken);
+
+  const rawCode =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : null;
+
+  const rawStatus =
+    err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : null;
+
+  const errMsg = err instanceof Error ? err.message : String(err ?? '');
+  const statusFromMsg = errMsg.match(/\bHTTP\s+status\s+(\d{3})\b/i)?.[1];
+  const status = rawStatus ?? (statusFromMsg ? Number(statusFromMsg) : null);
+
+  const hint =
+    status === 401
+      ? 'HTTP 401 from Turso usually means TURSO_AUTH_TOKEN is expired, revoked, rotated, or does not match TURSO_DATABASE_URL in Vercel env vars.'
+      : null;
+
+  return {
+    hasUrl: urlFlags.present || Boolean(options?.url),
+    urlScheme: extractUrlSchemeOnly(options?.url ?? rawUrl),
+    hasToken: tokenFlags.present,
+    urlHadOuterWhitespace: urlFlags.hadOuterWhitespace,
+    urlHadOuterQuotes: urlFlags.hadOuterQuotes,
+    urlHadLineBreaks: urlFlags.hadLineBreaks,
+    tokenHadOuterWhitespace: tokenFlags.hadOuterWhitespace,
+    tokenHadOuterQuotes: tokenFlags.hadOuterQuotes,
+    tokenHadLineBreaks: tokenFlags.hadLineBreaks,
+    status,
+    code: rawCode,
+    hint,
+  };
 }
 
 function normalizeEnvValue(raw: string | undefined, expectedKey?: string): string | undefined {

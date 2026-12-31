@@ -11,6 +11,7 @@ import {
   detectDatabaseDriverConfig,
   withDbRetry,
 } from './client';
+import { buildTursoInitDiagnostics } from './turso-adapter';
 import { runMigrations } from './migrate';
 import { seedDatabase } from './seed';
 import { exportConnectionToSqliteFile, importSqliteFileIntoConnection } from './snapshot-export';
@@ -765,3 +766,94 @@ test('libSQL provider: AdminControlService.getSystemHealth and GET /api/health r
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('libSQL provider: runMigrations skips already-existing quoted ADD COLUMN statements (backticks, double quotes, brackets)', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ph-mig-quoted-'));
+  const migDir = path.join(tempRoot, 'migrations');
+  fs.mkdirSync(migDir, { recursive: true });
+  const conn = await createDatabase(':memory:');
+
+  try {
+    await conn.execute(`
+      CREATE TABLE items (
+        id TEXT PRIMARY KEY NOT NULL,
+        col_bt TEXT,
+        col_dq TEXT,
+        col_br TEXT,
+        col_unq TEXT
+      );
+    `);
+
+    fs.writeFileSync(
+      path.join(migDir, '0001_quoted_add_cols.sql'),
+      [
+        'ALTER TABLE `items` ADD COLUMN `col_bt` text NOT NULL DEFAULT \'a\';',
+        'ALTER TABLE "items" ADD COLUMN "col_dq" text;',
+        'ALTER TABLE [items] ADD [col_br] text;',
+        'ALTER TABLE main.`items` ADD COLUMN `col_unq` text;',
+        'ALTER TABLE `items` ADD COLUMN `col_new`;',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const applied = await runMigrations(conn, migDir);
+    assert.deepEqual(applied, ['0001_quoted_add_cols.sql']);
+
+    const tableInfo = await conn.queryAll<{ name: string }>('PRAGMA table_info("items")');
+    const colNames = tableInfo.map((row) => row.name);
+    assert.ok(colNames.includes('col_new'));
+    assert.equal(colNames.length, 6);
+  } finally {
+    conn.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('libSQL provider: sanitizes stray CR/LF, quotes, and whitespace in Turso URL/token and builds secret-free 401 diagnostics', async () => {
+  const dirtyUrl = '  "libsql://pharma-prod\r\n.turso.io"  ';
+  const dirtyToken = "\n'eyJhbGciOiJFZERTQSI.\r\npayload.signature'\r\n ";
+
+  await withEnv(
+    {
+      DATABASE_PROVIDER: 'turso',
+      TURSO_DATABASE_URL: dirtyUrl,
+      TURSO_AUTH_TOKEN: dirtyToken,
+      NODE_ENV: 'production',
+    },
+    () => {
+      const cfg = detectDatabaseDriverConfig();
+      assert.equal(cfg.mode, 'libsql-turso');
+      assert.equal(cfg.tursoUrl, 'libsql://pharma-prod.turso.io');
+      assert.equal(cfg.tursoAuthToken, 'eyJhbGciOiJFZERTQSI.payload.signature');
+
+      const fake401 = Object.assign(new Error('SERVER_ERROR: Server returned HTTP status 401'), {
+        code: 'SERVER_ERROR',
+      });
+      const diag = buildTursoInitDiagnostics(fake401, {
+        url: cfg.tursoUrl,
+        rawUrl: dirtyUrl,
+        rawToken: dirtyToken,
+      });
+
+      assert.equal(diag.hasUrl, true);
+      assert.equal(diag.urlScheme, 'libsql:');
+      assert.equal(diag.hasToken, true);
+      assert.equal(diag.urlHadOuterWhitespace, true);
+      assert.equal(diag.urlHadOuterQuotes, true);
+      assert.equal(diag.urlHadLineBreaks, true);
+      assert.equal(diag.tokenHadOuterWhitespace, true);
+      assert.equal(diag.tokenHadOuterQuotes, true);
+      assert.equal(diag.tokenHadLineBreaks, true);
+      assert.equal(diag.status, 401);
+      assert.equal(diag.code, 'SERVER_ERROR');
+      assert.ok(diag.hint?.includes('TURSO_AUTH_TOKEN'));
+
+      const serialized = JSON.stringify(diag);
+      assert.equal(serialized.includes('pharma-prod'), false);
+      assert.equal(serialized.includes('eyJhbGci'), false);
+      assert.equal(serialized.includes('signature'), false);
+    }
+  );
+});
+
+

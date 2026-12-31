@@ -7,7 +7,7 @@ import multer, { MulterError } from 'multer';
 import { z } from 'zod';
 import { requireAuth } from '../auth/middleware';
 import { withDbRetry, type DatabaseConnection } from '../db/client';
-import { studyArtifacts, studySources, users } from '../db/schema';
+import { modules, revisionResources, studyArtifacts, studySources, users } from '../db/schema';
 import {
   FREE_DAILY_AI_LIMIT,
   FREE_MAX_ITEMS,
@@ -15,6 +15,12 @@ import {
   computeUserQuota,
   getAlgiersDateString,
 } from '../services/auth-service';
+import {
+  DrivePdfImportError,
+  ensureRevisionPdfCacheTable,
+  loadOrExtractRevisionPdf,
+  type PdfExtractionResult,
+} from '../services/drive-pdf-import';
 import { SlidingWindowRateLimiter } from '../services/rate-limit';
 import { ensureSubscriptionSchema } from '../services/subscription-service';
 
@@ -210,6 +216,10 @@ const textSourceSchema = z.object({
   title: z.string().trim().min(1).max(MAX_TITLE_CHARS),
   moduleName: z.string().trim().max(MAX_MODULE_NAME_CHARS).optional().nullable(),
   text: z.string().trim().min(1),
+});
+
+const fromRevisionResourceBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(160),
 });
 
 const resourceContextSchema = z.object({
@@ -894,7 +904,7 @@ async function ensurePdfWorkerConfigured(pdfParseMod: {
   }
 }
 
-async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
+async function extractPdfFromBuffer(buffer: Buffer): Promise<PdfExtractionResult> {
   if (buffer.length < PDF_MAGIC_BYTES.length || !buffer.subarray(0, 5).equals(PDF_MAGIC_BYTES)) {
     throw new Error('INVALID_PDF_SIGNATURE');
   }
@@ -905,12 +915,12 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
     const pdfParseMod = (await import('pdf-parse')) as unknown as {
       PDFParse?: {
         new (options: Record<string, unknown>): {
-          getText: () => Promise<{ text?: string }>;
+          getText: () => Promise<{ text?: string; total?: number; pages?: unknown[] }>;
           destroy: () => Promise<void>;
         };
         setWorker?: (workerSrc?: string) => string;
       };
-      default?: (data: Buffer | Uint8Array) => Promise<{ text?: string }>;
+      default?: (data: Buffer | Uint8Array) => Promise<{ text?: string; numpages?: number }>;
     };
 
     await ensurePdfWorkerConfigured(pdfParseMod);
@@ -927,7 +937,13 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
       });
       try {
         const result = await parser.getText();
-        return (result.text ?? '').trim();
+        const pageCount =
+          typeof result.total === 'number' && Number.isFinite(result.total)
+            ? result.total
+            : Array.isArray(result.pages)
+              ? result.pages.length
+              : 0;
+        return { text: (result.text ?? '').trim(), pageCount: Math.max(0, Math.round(pageCount)) };
       } finally {
         await parser.destroy().catch(() => undefined);
       }
@@ -935,7 +951,11 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
 
     if (typeof pdfParseMod.default === 'function') {
       const result = await pdfParseMod.default(uint8Data);
-      return (result.text ?? '').trim();
+      const pageCount =
+        typeof result.numpages === 'number' && Number.isFinite(result.numpages)
+          ? result.numpages
+          : 0;
+      return { text: (result.text ?? '').trim(), pageCount: Math.max(0, Math.round(pageCount)) };
     }
 
     throw new Error('UNSUPPORTED_PDF_PARSE_MODULE');
@@ -1116,9 +1136,36 @@ function createTableInitializer(conn: DatabaseConnection): () => Promise<void> {
             module_name TEXT,
             source_hash TEXT NOT NULL,
             extracted_text TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'text',
+            resource_id TEXT,
+            page_count INTEGER,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )
         `);
+        // Safely add additive metadata columns to pre-existing study_sources tables
+        const srcCols = await conn.queryAll<{ name?: string }>('PRAGMA table_info("study_sources")');
+        const colNames = new Set(
+          srcCols
+            .map((c) => (typeof c.name === 'string' ? c.name.toLowerCase() : ''))
+            .filter(Boolean)
+        );
+        if (!colNames.has('source_type')) {
+          await conn.db.run(
+            sql`ALTER TABLE study_sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'text'`
+          );
+        }
+        if (!colNames.has('resource_id')) {
+          await conn.db.run(sql`ALTER TABLE study_sources ADD COLUMN resource_id TEXT`);
+        }
+        if (!colNames.has('page_count')) {
+          await conn.db.run(sql`ALTER TABLE study_sources ADD COLUMN page_count INTEGER`);
+        }
+        const revTableExists = await conn.queryGet<{ name?: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'revision_resources'"
+        );
+        if (revTableExists?.name) {
+          await ensureRevisionPdfCacheTable(conn);
+        }
         await conn.db.run(sql`
           CREATE UNIQUE INDEX IF NOT EXISTS uq_study_sources_user_hash
           ON study_sources (user_id, source_hash)
@@ -1191,6 +1238,7 @@ export function createStudyStudioRouter(
   const router = express.Router();
   const ensureTables = createTableInitializer(conn);
   const burstRateLimiter = new SlidingWindowRateLimiter(12, 60 * 1000);
+  const driveImportRateLimiter = new SlidingWindowRateLimiter(10, 60 * 1000);
 
   router.use(requireAuth);
   router.use((_req, res, next) => {
@@ -1213,13 +1261,18 @@ export function createStudyStudioRouter(
         let title: string;
         let moduleName: string | null;
         let rawText: string;
+        let sourceType: 'pdf' | 'text' = 'text';
+        let pageCount: number | null = null;
 
         if (req.file) {
+          sourceType = 'pdf';
           const formTitle = typeof req.body?.title === 'string' ? req.body.title : '';
           title = sanitizeTitle(formTitle || req.file.originalname);
           moduleName = sanitizeModuleName(req.body?.moduleName);
           try {
-            rawText = await extractTextFromPdfBuffer(req.file.buffer);
+            const pdfResult = await extractPdfFromBuffer(req.file.buffer);
+            rawText = pdfResult.text;
+            pageCount = pdfResult.pageCount > 0 ? pdfResult.pageCount : null;
           } catch (err) {
             console.error('[study-studio] PDF extraction failed:', err);
             if (err instanceof Error && err.message === 'INVALID_PDF_SIGNATURE') {
@@ -1256,6 +1309,9 @@ export function createStudyStudioRouter(
             title: studySources.title,
             moduleName: studySources.moduleName,
             sourceHash: studySources.sourceHash,
+            sourceType: studySources.sourceType,
+            resourceId: studySources.resourceId,
+            pageCount: studySources.pageCount,
             createdAt: studySources.createdAt,
             extractedText: studySources.extractedText,
           })
@@ -1272,6 +1328,9 @@ export function createStudyStudioRouter(
               title: existing.title,
               moduleName: existing.moduleName,
               sourceHash: existing.sourceHash,
+              sourceType: existing.sourceType === 'pdf' ? 'pdf' : 'text',
+              resourceId: existing.resourceId ?? null,
+              pageCount: existing.pageCount ?? null,
               textLength: existing.extractedText.length,
               createdAt: existing.createdAt,
             },
@@ -1310,6 +1369,9 @@ export function createStudyStudioRouter(
               moduleName,
               sourceHash,
               extractedText,
+              sourceType,
+              resourceId: null,
+              pageCount,
               createdAt,
             })
             .onConflictDoNothing()
@@ -1322,6 +1384,9 @@ export function createStudyStudioRouter(
               title: studySources.title,
               moduleName: studySources.moduleName,
               sourceHash: studySources.sourceHash,
+              sourceType: studySources.sourceType,
+              resourceId: studySources.resourceId,
+              pageCount: studySources.pageCount,
               createdAt: studySources.createdAt,
               extractedText: studySources.extractedText,
             })
@@ -1339,6 +1404,9 @@ export function createStudyStudioRouter(
               title: stored.title,
               moduleName: stored.moduleName,
               sourceHash: stored.sourceHash,
+              sourceType: stored.sourceType === 'pdf' ? 'pdf' : 'text',
+              resourceId: stored.resourceId ?? null,
+              pageCount: stored.pageCount ?? null,
               textLength: stored.extractedText.length,
               createdAt: stored.createdAt,
             },
@@ -1353,6 +1421,9 @@ export function createStudyStudioRouter(
             title: stored?.title ?? title,
             moduleName: stored?.moduleName ?? moduleName,
             sourceHash: stored?.sourceHash ?? sourceHash,
+            sourceType: (stored?.sourceType ?? sourceType) === 'pdf' ? 'pdf' : 'text',
+            resourceId: stored?.resourceId ?? null,
+            pageCount: stored?.pageCount ?? pageCount,
             textLength: stored ? stored.extractedText.length : extractedText.length,
             createdAt: stored?.createdAt ?? createdAt,
           },
@@ -1360,6 +1431,225 @@ export function createStudyStudioRouter(
       } catch (err) {
         console.error('[study-studio] Failed to save study source:', err);
         res.status(500).json({ error: 'Failed to save study source.' });
+      }
+    }
+  );
+
+  // POST /api/studio/sources/from-revision-resource
+  // Imports a verified public Google Drive PDF linked from Révision Hub directly as a real PDF source.
+  // Does NOT charge the daily AI generation quota.
+  router.post(
+    '/sources/from-revision-resource',
+    async (req: Request, res: Response): Promise<void> => {
+      try {
+        const userId = req.currentUser!.id;
+        const isAdmin =
+          req.currentUser!.role === 'admin' ||
+          (Array.isArray(req.currentUser!.permissions) &&
+            req.currentUser!.permissions.includes('admin:console'));
+
+        const parsed = fromRevisionResourceBodySchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error: 'Invalid body. Expected { resourceId }.',
+            code: 'INVALID_RESOURCE_ID',
+          });
+          return;
+        }
+
+        const burst = driveImportRateLimiter.check(`drive-import:${userId}`);
+        if (!burst.allowed) {
+          res.setHeader('Retry-After', String(burst.retryAfterSeconds));
+          res.status(429).json({
+            error: 'Too many PDF imports in a short time. Please wait a moment.',
+            code: 'DRIVE_IMPORT_RATE_LIMITED',
+          });
+          return;
+        }
+
+        const resourceConditions = [eq(revisionResources.id, parsed.data.resourceId)];
+        if (!isAdmin) {
+          resourceConditions.push(eq(revisionResources.isPublished, true));
+        }
+
+        const resourceRow = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: revisionResources.id,
+              title: revisionResources.title,
+              fileUrl: revisionResources.fileUrl,
+              fileFormat: revisionResources.fileFormat,
+              moduleName: modules.titleFr,
+              moduleCode: modules.code,
+            })
+            .from(revisionResources)
+            .innerJoin(modules, eq(revisionResources.moduleId, modules.id))
+            .where(and(...resourceConditions))
+            .limit(1)
+        );
+
+        const resource = resourceRow[0];
+        if (!resource) {
+          res.status(404).json({
+            error: 'Revision resource not found.',
+            code: 'RESOURCE_NOT_FOUND',
+          });
+          return;
+        }
+
+        const extracted = await loadOrExtractRevisionPdf(
+          conn,
+          {
+            id: resource.id,
+            fileUrl: resource.fileUrl,
+            fileFormat: resource.fileFormat,
+          },
+          extractPdfFromBuffer
+        );
+
+        const title = sanitizeTitle(resource.title);
+        const moduleName = sanitizeModuleName(resource.moduleName || resource.moduleCode);
+        const pageCount = extracted.pageCount > 0 ? extracted.pageCount : null;
+        const sourceHash = computeSourceHash(extracted.extractedText);
+
+        const existingRows = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: studySources.id,
+              title: studySources.title,
+              moduleName: studySources.moduleName,
+              sourceHash: studySources.sourceHash,
+              sourceType: studySources.sourceType,
+              resourceId: studySources.resourceId,
+              pageCount: studySources.pageCount,
+              createdAt: studySources.createdAt,
+              extractedText: studySources.extractedText,
+            })
+            .from(studySources)
+            .where(and(eq(studySources.userId, userId), eq(studySources.sourceHash, sourceHash)))
+            .limit(1)
+        );
+
+        if (existingRows.length > 0) {
+          const existing = existingRows[0];
+          // Upgrade legacy metadata if this row previously lacked PDF/resource linkage
+          if (
+            existing.sourceType !== 'pdf' ||
+            existing.resourceId !== resource.id ||
+            (existing.pageCount == null && pageCount !== null)
+          ) {
+            await withDbRetry(() =>
+              conn.db
+                .update(studySources)
+                .set({
+                  sourceType: 'pdf',
+                  resourceId: resource.id,
+                  pageCount: existing.pageCount ?? pageCount,
+                })
+                .where(and(eq(studySources.id, existing.id), eq(studySources.userId, userId)))
+            );
+          }
+          res.status(200).json({
+            deduplicated: true,
+            cached: extracted.cacheHit,
+            source: {
+              id: existing.id,
+              title: existing.title,
+              moduleName: existing.moduleName,
+              sourceHash: existing.sourceHash,
+              sourceType: 'pdf',
+              resourceId: resource.id,
+              pageCount: existing.pageCount ?? pageCount,
+              textLength: existing.extractedText.length,
+              createdAt: existing.createdAt,
+            },
+          });
+          return;
+        }
+
+        const isUnlimitedSourceUser =
+          Boolean(req.currentUser!.isPro) || Boolean(req.currentUser!.isAdmin);
+        if (!isUnlimitedSourceUser) {
+          const countRows = await conn.db
+            .select({ count: sql<number>`count(*)` })
+            .from(studySources)
+            .where(eq(studySources.userId, userId));
+          const currentCount = Number(countRows[0]?.count ?? 0);
+          if (currentCount >= FREE_MAX_SOURCES) {
+            res.status(403).json({
+              error: `Limite atteinte : le plan Gratuit permet au maximum ${FREE_MAX_SOURCES} sources enregistrées. Passez en Pro pour un accès illimité.`,
+              code: 'FREE_SOURCE_LIMIT_REACHED',
+            });
+            return;
+          }
+        }
+
+        const id = randomUUID();
+        const createdAt = new Date().toISOString();
+
+        await withDbRetry(() =>
+          conn.db
+            .insert(studySources)
+            .values({
+              id,
+              userId,
+              title,
+              moduleName,
+              sourceHash,
+              extractedText: extracted.extractedText,
+              sourceType: 'pdf',
+              resourceId: resource.id,
+              pageCount,
+              createdAt,
+            })
+            .onConflictDoNothing()
+        );
+
+        const storedRows = await withDbRetry(() =>
+          conn.db
+            .select({
+              id: studySources.id,
+              title: studySources.title,
+              moduleName: studySources.moduleName,
+              sourceHash: studySources.sourceHash,
+              sourceType: studySources.sourceType,
+              resourceId: studySources.resourceId,
+              pageCount: studySources.pageCount,
+              createdAt: studySources.createdAt,
+              extractedText: studySources.extractedText,
+            })
+            .from(studySources)
+            .where(and(eq(studySources.userId, userId), eq(studySources.sourceHash, sourceHash)))
+            .limit(1)
+        );
+
+        const stored = storedRows[0];
+        const deduplicated = Boolean(stored && stored.id !== id);
+        res.status(deduplicated ? 200 : 201).json({
+          deduplicated,
+          cached: extracted.cacheHit,
+          source: {
+            id: stored?.id ?? id,
+            title: stored?.title ?? title,
+            moduleName: stored?.moduleName ?? moduleName,
+            sourceHash: stored?.sourceHash ?? sourceHash,
+            sourceType: 'pdf',
+            resourceId: stored?.resourceId ?? resource.id,
+            pageCount: stored?.pageCount ?? pageCount,
+            textLength: stored ? stored.extractedText.length : extracted.charCount,
+            createdAt: stored?.createdAt ?? createdAt,
+          },
+        });
+      } catch (err) {
+        if (err instanceof DrivePdfImportError) {
+          res.status(err.status).json({ error: err.message, code: err.code });
+          return;
+        }
+        console.error('[study-studio] Failed to import PDF from revision resource:', err);
+        res.status(500).json({
+          error: 'Failed to import the PDF from Google Drive.',
+          code: 'DRIVE_PDF_FETCH_FAILED',
+        });
       }
     }
   );
@@ -1374,6 +1664,9 @@ export function createStudyStudioRouter(
           title: studySources.title,
           moduleName: studySources.moduleName,
           sourceHash: studySources.sourceHash,
+          sourceType: studySources.sourceType,
+          resourceId: studySources.resourceId,
+          pageCount: studySources.pageCount,
           textLength: sql<number>`length(${studySources.extractedText})`,
           createdAt: studySources.createdAt,
         })
@@ -1422,6 +1715,9 @@ export function createStudyStudioRouter(
             title: r.title,
             moduleName: r.moduleName,
             sourceHash: r.sourceHash,
+            sourceType: r.sourceType === 'pdf' ? 'pdf' : 'text',
+            resourceId: r.resourceId ?? null,
+            pageCount: r.pageCount ?? null,
             textLength: Number(r.textLength ?? 0),
             createdAt: r.createdAt,
             artifactTypes,

@@ -111,10 +111,21 @@ interface StudySourceSummary {
   title: string;
   moduleName: string | null;
   sourceHash: string;
+  sourceType?: 'pdf' | 'text';
+  resourceId?: string | null;
+  pageCount?: number | null;
   textLength: number;
   createdAt: string;
   artifactTypes: ArtifactType[];
   artifacts: StudyArtifactMeta[];
+}
+
+function isLinkedPdfResource(res: LinkedRevisionResource | null): boolean {
+  if (!res) return false;
+  return (
+    res.file_format?.toLowerCase() === 'pdf' &&
+    Boolean(res.download_url || res.preview_url || /drive\.google\.com/i.test(res.view_url))
+  );
 }
 
 interface MindmapPayload {
@@ -1459,11 +1470,13 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
   copy,
   prefill,
   prefillNotice,
+  forcePdfTabNonce,
   onSourceSaved,
 }: {
   copy: StudioCopy;
   prefill: SourcePrefill | null;
   prefillNotice?: string;
+  forcePdfTabNonce?: number;
   onSourceSaved: (sourceId: string) => Promise<void>;
 }) {
   const { locale } = useI18n();
@@ -1477,6 +1490,12 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!forcePdfTabNonce) return;
+    setInputMode('pdf');
+    setUploadError(null);
+  }, [forcePdfTabNonce]);
 
   useEffect(() => {
     if (!prefill) return;
@@ -1745,6 +1764,14 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
   const [linkedResourceError, setLinkedResourceError] = useState<string | null>(null);
   const [linkedPreviewOpen, setLinkedPreviewOpen] = useState(false);
   const [sourcePrefill, setSourcePrefill] = useState<SourcePrefill | null>(null);
+  const [importingLinkedPdf, setImportingLinkedPdf] = useState(false);
+  const [linkedImportError, setLinkedImportError] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
+  const [linkedImportNotice, setLinkedImportNotice] = useState<string | null>(null);
+  const [forcePdfTabNonce, setForcePdfTabNonce] = useState(0);
+  const uploadPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Sources state
   const [sources, setSources] = useState<StudySourceSummary[]>([]);
@@ -1912,6 +1939,8 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
     let active = true;
     setLoadingLinkedResource(true);
     setLinkedResourceError(null);
+    setLinkedImportError(null);
+    setLinkedImportNotice(null);
     fetch(`/api/revision/resources/${encodeURIComponent(linkedResourceId)}`, {
       credentials: 'same-origin',
     })
@@ -1924,6 +1953,9 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
       .then((data) => {
         if (!active) return;
         setLinkedResource(data);
+        if (isLinkedPdfResource(data)) {
+          setForcePdfTabNonce((n) => n + 1);
+        }
       })
       .catch((err) => {
         if (!active) return;
@@ -1944,12 +1976,20 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
     setLinkedResourceId(null);
     setLinkedResource(null);
     setLinkedResourceError(null);
+    setLinkedImportError(null);
+    setLinkedImportNotice(null);
     setLinkedPreviewOpen(false);
     clearStudioResourceIdFromUrl();
   }, []);
 
+  const handleFocusManualPdfUpload = useCallback(() => {
+    setForcePdfTabNonce((n) => n + 1);
+    uploadPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, []);
+
   const handleUseLinkedSummary = useCallback(() => {
     if (!linkedResource || !linkedResource.summary_md?.trim()) return;
+    setLinkedImportError(null);
     setSourcePrefill({
       title: linkedResource.title,
       moduleName: localizeModuleName(
@@ -2010,6 +2050,91 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
     },
     [loadSources]
   );
+
+  const handleImportLinkedPdf = useCallback(async () => {
+    if (!linkedResource || importingLinkedPdf) return;
+    setImportingLinkedPdf(true);
+    setLinkedImportError(null);
+    setLinkedImportNotice(null);
+    setForcePdfTabNonce((n) => n + 1);
+    try {
+      const res = await fetch('/api/studio/sources/from-revision-resource', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ resourceId: linkedResource.id }),
+      });
+
+      if (!res.ok) {
+        let code = 'DRIVE_PDF_FETCH_FAILED';
+        let serverError = '';
+        try {
+          const payload = (await res.json()) as { code?: string; error?: string };
+          if (payload.code) code = payload.code;
+          if (payload.error) serverError = payload.error;
+        } catch {
+          // Ignore non-JSON body
+        }
+        const message =
+          code === 'DRIVE_PDF_NOT_PUBLIC'
+            ? t('studioPhase4.drivePdfErrorNotPublic')
+            : code === 'DRIVE_PDF_TOO_LARGE'
+              ? t('studioPhase4.drivePdfErrorTooLarge')
+              : code === 'DRIVE_PDF_SCANNED_OR_EMPTY'
+                ? t('studioPhase4.drivePdfErrorScanned')
+                : code === 'DRIVE_IMPORT_RATE_LIMITED'
+                  ? t('studioPhase4.linkedImportRateLimit')
+                  : code === 'FREE_SOURCE_LIMIT_REACHED' && serverError
+                    ? serverError
+                    : t('studioPhase4.drivePdfErrorGeneric');
+        setLinkedImportError({ code, message });
+        return;
+      }
+
+      const data = await readJsonSafe<{
+        deduplicated: boolean;
+        cached: boolean;
+        source: {
+          id: string;
+          textLength: number;
+          pageCount?: number | null;
+        };
+      }>(res, copy);
+
+      const formattedChars = data.source.textLength.toLocaleString();
+      const pages = data.source.pageCount ?? 0;
+      const notice =
+        pages > 0
+          ? data.cached
+            ? t('studioPhase4.drivePdfImportedCachedWithPages', {
+                pages: String(pages),
+                chars: formattedChars,
+              })
+            : t('studioPhase4.drivePdfImportedWithPages', {
+                pages: String(pages),
+                chars: formattedChars,
+              })
+          : data.cached
+            ? t('studioPhase4.drivePdfImportedCached', { chars: formattedChars })
+            : t('studioPhase4.drivePdfImportedSuccess', { chars: formattedChars });
+
+      setLinkedImportNotice(notice);
+      setGenerateError(null);
+      await handleSourceSaved(data.source.id);
+    } catch {
+      setLinkedImportError({
+        code: 'DRIVE_PDF_FETCH_FAILED',
+        message: t('studioPhase4.drivePdfErrorGeneric'),
+      });
+    } finally {
+      setImportingLinkedPdf(false);
+    }
+  }, [linkedResource, importingLinkedPdf, copy, t, handleSourceSaved]);
+
+  const linkedIsPdf = isLinkedPdfResource(linkedResource);
 
   const selectedSource = useMemo(
     () => sources.find((s) => s.id === selectedSourceId) ?? null,
@@ -2284,7 +2409,10 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                       {formatResourceFormatLabel(linkedResource.file_format, locale)}
                     </span>
                     {linkedResource.file_size_mb !== null ? (
-                      <span className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]">
+                      <span
+                        dir="ltr"
+                        className="rounded px-1.5 py-0.5 border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]"
+                      >
                         {formatSizeMb(linkedResource.file_size_mb, locale)}
                       </span>
                     ) : null}
@@ -2308,13 +2436,32 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {linkedIsPdf ? (
+                    <button
+                      type="button"
+                      disabled={importingLinkedPdf}
+                      onClick={() => void handleImportLinkedPdf()}
+                      className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-3 text-xs font-medium text-white hover:opacity-95 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {importingLinkedPdf ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {importingLinkedPdf
+                          ? t('studioPhase4.importingDrivePdfBtn')
+                          : t('studioPhase4.importDrivePdfBtn')}
+                      </span>
+                    </button>
+                  ) : null}
                   {linkedResource.preview_url ? (
                     <button
                       type="button"
                       onClick={() => setLinkedPreviewOpen(true)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 cursor-pointer"
+                      className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 text-xs font-medium text-[var(--ph-primary-text)] hover:opacity-90 cursor-pointer"
                     >
-                      <Eye className="h-3.5 w-3.5" />
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
                       <span>{t('studioPhase4.linkedPreviewBtn')}</span>
                     </button>
                   ) : null}
@@ -2322,53 +2469,107 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                     href={linkedResource.view_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-2.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface)] transition-colors"
+                    className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border-strong)] bg-[var(--ph-surface-elevated)] px-2.5 text-xs font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface)] transition-colors"
                   >
-                    <ExternalLink className="h-3.5 w-3.5" />
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('studioPhase4.linkedOpenDriveBtn')}</span>
                   </a>
                   {linkedResource.summary_md?.trim() ? (
                     <button
                       type="button"
                       onClick={handleUseLinkedSummary}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-2.5 text-xs font-medium text-white hover:opacity-95 cursor-pointer"
+                      className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-2.5 text-xs font-medium text-[var(--ph-text-muted)] hover:border-[var(--ph-border-strong)] hover:text-[var(--ph-text)] cursor-pointer"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>{t('studioPhase4.linkedUseAsSourceBtn')}</span>
+                      <FileText className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t('studioPhase4.useShortSnippetBtn')}</span>
                     </button>
                   ) : null}
                   <button
                     type="button"
                     onClick={handleUnlinkResource}
-                    className="inline-flex h-8 items-center gap-1 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-2.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
+                    className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] px-2.5 text-xs font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
                     aria-label={t('studioPhase4.linkedUnlinkBtn')}
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('studioPhase4.linkedUnlinkBtn')}</span>
                   </button>
                 </div>
               </div>
 
-              {linkedResource.is_scanned || !linkedResource.summary_md?.trim() ? (
-                <div className="flex items-start gap-2 rounded-[var(--ph-radius-control)] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <p className="leading-relaxed">
-                    {t('studioPhase4.linkedScannedOrEmptyHint')}{' '}
+              {linkedImportNotice ? (
+                <div className="flex items-start gap-2 rounded-[var(--ph-radius-control)] border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{linkedImportNotice}</span>
+                </div>
+              ) : null}
+
+              {linkedImportError ? (
+                <div
+                  role="alert"
+                  className="rounded-[var(--ph-radius-control)] border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 space-y-2 text-xs text-amber-900 dark:text-amber-100"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <p className="leading-relaxed">{linkedImportError.message}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 ps-6">
                     <a
                       href={linkedResource.view_url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="underline font-semibold"
+                      className="inline-flex min-h-[36px] sm:min-h-0 sm:h-7 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-amber-500/40 bg-[var(--ph-surface-elevated)] px-2.5 font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface)]"
                     >
-                      {t('studioPhase4.linkedOpenDriveBtn')}
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span>{t('studioPhase4.linkedOpenDriveBtn')}</span>
                     </a>
-                  </p>
+                    <button
+                      type="button"
+                      onClick={handleFocusManualPdfUpload}
+                      className="inline-flex min-h-[36px] sm:min-h-0 sm:h-7 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-amber-500/40 bg-[var(--ph-surface-elevated)] px-2.5 font-medium text-[var(--ph-text)] hover:bg-[var(--ph-surface)] cursor-pointer"
+                    >
+                      <Upload className="h-3 w-3 shrink-0" />
+                      <span>{t('studioPhase4.drivePdfErrorUploadManualBtn')}</span>
+                    </button>
+                    {linkedResource.summary_md?.trim() ? (
+                      <button
+                        type="button"
+                        onClick={handleUseLinkedSummary}
+                        className="inline-flex min-h-[36px] sm:min-h-0 sm:h-7 items-center gap-1.5 rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-2.5 font-medium text-[var(--ph-text-muted)] hover:text-[var(--ph-text)] cursor-pointer"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" />
+                        <span>{t('studioPhase4.useShortSnippetBtn')}</span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              ) : (
-                <p className="text-xs text-[var(--ph-text-muted)]">
-                  {t('studioPhase4.linkedUsingContextHint')}
-                </p>
-              )}
+              ) : null}
+
+              {!linkedImportNotice && !linkedImportError ? (
+                linkedIsPdf ? (
+                  <p className="text-xs text-[var(--ph-text-muted)]">
+                    {t('studioPhase4.drivePdfReadyHint')}
+                  </p>
+                ) : linkedResource.is_scanned || !linkedResource.summary_md?.trim() ? (
+                  <div className="flex items-start gap-2 rounded-[var(--ph-radius-control)] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <p className="leading-relaxed">
+                      {t('studioPhase4.linkedScannedOrEmptyHint')}{' '}
+                      <a
+                        href={linkedResource.view_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline font-semibold"
+                      >
+                        {t('studioPhase4.linkedOpenDriveBtn')}
+                      </a>
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-[var(--ph-text-muted)]">
+                    {t('studioPhase4.linkedUsingContextHint')}
+                  </p>
+                )
+              ) : null}
             </>
           ) : null}
         </div>
@@ -2378,12 +2579,15 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
         {/* Left column: Upload + Saved Sources */}
         <aside className="lg:col-span-4 space-y-5">
           {/* Upload Panel */}
-          <SourceUploadForm
-            copy={copy}
-            prefill={sourcePrefill}
-            prefillNotice={t('studioPhase4.prefillAppliedNotice')}
-            onSourceSaved={handleSourceSaved}
-          />
+          <div ref={uploadPanelRef}>
+            <SourceUploadForm
+              copy={copy}
+              prefill={sourcePrefill}
+              prefillNotice={t('studioPhase4.linkedShortSnippetAppliedNotice')}
+              forcePdfTabNonce={forcePdfTabNonce}
+              onSourceSaved={handleSourceSaved}
+            />
+          </div>
 
           {/* Saved Sources List */}
           <div className="ph-card p-5 space-y-3">
@@ -2434,8 +2638,22 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                           {src.title}
                         </p>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--ph-text-subtle)]">
+                          {src.sourceType === 'pdf' ? (
+                            <span
+                              dir="ltr"
+                              className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--ph-primary-text)]"
+                            >
+                              <FileText className="h-2.5 w-2.5 shrink-0" />
+                              <span>{t('studioPhase4.sourcePdfBadge')}</span>
+                            </span>
+                          ) : null}
                           {src.moduleName ? <span className="truncate">{src.moduleName}</span> : null}
-                          <span className="tabular-nums">
+                          {src.pageCount && src.pageCount > 0 ? (
+                            <span dir="ltr" className="tabular-nums">
+                              {t('studioPhase4.sourcePagesShort', { count: String(src.pageCount) })}
+                            </span>
+                          ) : null}
+                          <span dir="ltr" className="tabular-nums">
                             {src.textLength.toLocaleString()} {copy.chars}
                           </span>
                           <span>{formatCompactDate(src.createdAt, locale)}</span>
@@ -2503,8 +2721,24 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                     {selectedSource.title}
                   </h2>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ph-text-subtle)]">
+                    {selectedSource.sourceType === 'pdf' ? (
+                      <span
+                        dir="ltr"
+                        className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2 py-0.5 text-[11px] font-semibold uppercase text-[var(--ph-primary-text)]"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" />
+                        <span>{t('studioPhase4.sourcePdfBadge')}</span>
+                      </span>
+                    ) : null}
                     {selectedSource.moduleName ? <span>{selectedSource.moduleName}</span> : null}
-                    <span className="tabular-nums">
+                    {selectedSource.pageCount && selectedSource.pageCount > 0 ? (
+                      <span dir="ltr" className="tabular-nums">
+                        {t('studioPhase4.sourcePagesShort', {
+                          count: String(selectedSource.pageCount),
+                        })}
+                      </span>
+                    ) : null}
+                    <span dir="ltr" className="tabular-nums">
                       {selectedSource.textLength.toLocaleString()} {copy.chars}
                     </span>
                     {selectedSource.textLength >= 1000 ? (
