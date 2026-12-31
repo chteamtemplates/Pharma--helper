@@ -131,6 +131,7 @@ import {
   verifyOAuthState,
 } from './src/server/services/google-oauth';
 import { createRevisionHubRouter } from './src/server/routes/revision-hub-routes';
+import { createStudioPublicationRouter } from './src/server/routes/studio-publication-routes';
 import { ensureRevisionHubSchema } from './src/server/services/revision-hub-service';
 import { createSubscriptionRouter } from './src/server/routes/subscription-routes';
 import { ensureSubscriptionSchema } from './src/server/services/subscription-service';
@@ -290,6 +291,7 @@ export async function createApiApp(
   );
   app.use('/api', attachCurrentUser(authService));
   app.use('/api/studio', createStudyStudioRouter(conn, options?.nowProvider));
+  app.use('/api', createStudioPublicationRouter(conn));
   app.use('/api', createRevisionHubRouter(conn));
   app.use('/api', createSubscriptionRouter(conn, { nowProvider: options?.nowProvider }));
 

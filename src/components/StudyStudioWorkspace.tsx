@@ -23,6 +23,7 @@ import {
   Quote,
   RefreshCw,
   RotateCcw,
+  Send,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -41,6 +42,10 @@ import {
 } from '../lib/i18nFormat';
 import { Dialog, DialogContent } from './ui/dialog';
 import { ProUpgradeModal } from './ProUpgradeModal';
+import {
+  StudioPublishModal,
+  type ArtifactPublicationRecord,
+} from './StudioPublishModal';
 import type { ApiUser, SubscriptionStatusResponse } from '../lib/api';
 
 type ArtifactType = 'mindmap' | 'flashcards' | 'quiz' | 'summary';
@@ -1764,9 +1769,16 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
   const [proModalOpen, setProModalOpen] = useState(false);
   const [proModalQuotaReason, setProModalQuotaReason] = useState(false);
   const [loadingStepIdx, setLoadingStepIdx] = useState(0);
+  const [publishModalOpen, setPublishModalOpen] = useState(false);
+  const [artifactPubs, setArtifactPubs] = useState<Record<string, ArtifactPublicationRecord[]>>({});
   const prefsHydratedRef = useRef(false);
   const savedTimerRef = useRef<number | null>(null);
 
+  const isAdminUser = Boolean(
+    user &&
+      (user.role === 'admin' ||
+        (Array.isArray(user.permissions) && user.permissions.includes('admin:console')))
+  );
   const isUnlimitedPlan = Boolean(quota && (quota.isPro || quota.plan === 'pro' || quota.isAdmin));
 
   useEffect(() => {
@@ -2010,6 +2022,36 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
   const activeKey = selectedSource ? cacheKey(selectedSource.id, activeTab, genLanguage) : null;
   const activeArtifact = activeKey ? artifactCache[activeKey] ?? null : null;
   const isGeneratingActive = Boolean(activeKey && generatingKey === activeKey);
+  const activePublishableArtifactId =
+    isAdminUser &&
+    activeArtifact &&
+    (activeTab === 'quiz' || activeTab === 'summary')
+      ? activeArtifact.id
+      : null;
+  const activeArtifactPublications = activePublishableArtifactId
+    ? artifactPubs[activePublishableArtifactId] ?? []
+    : [];
+
+  useEffect(() => {
+    if (!isAdminUser || !activePublishableArtifactId) return;
+    let active = true;
+    fetch(
+      `/api/admin/studio/artifacts/${encodeURIComponent(activePublishableArtifactId)}/publications`,
+      { credentials: 'same-origin' }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { publications?: ArtifactPublicationRecord[] } | null) => {
+        if (!active || !data?.publications) return;
+        setArtifactPubs((prev) => ({
+          ...prev,
+          [activePublishableArtifactId]: data.publications ?? [],
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [isAdminUser, activePublishableArtifactId]);
 
   useEffect(() => {
     if (!isGeneratingActive) {
@@ -2596,7 +2638,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                   })}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {progressSavedVisible ? (
                     <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                       <CheckCircle2 className="h-3 w-3" />
@@ -2604,10 +2646,28 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                     </span>
                   ) : null}
                   {activeArtifact ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ph-text-muted)]">
                         {activeArtifact.cached ? copy.cachedBadge : copy.freshBadge}
                       </span>
+                      {isAdminUser && (activeTab === 'quiz' || activeTab === 'summary') ? (
+                        <>
+                          {activeArtifactPublications.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>{t('studioPublish.alreadyPublishedBadge')}</span>
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => setPublishModalOpen(true)}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--ph-radius-control)] bg-[var(--ph-primary)] px-2.5 text-xs font-medium text-white transition-opacity hover:opacity-95 cursor-pointer"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>{t('studioPublish.publishBtn')}</span>
+                          </button>
+                        </>
+                      ) : null}
                       <button
                         type="button"
                         disabled={isGeneratingActive}
@@ -2835,6 +2895,35 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
           });
         }}
       />
+
+      {/* Admin-only Publish to Chapter Modal */}
+      {isAdminUser && activePublishableArtifactId && activeArtifact ? (
+        <StudioPublishModal
+          open={publishModalOpen}
+          onOpenChange={setPublishModalOpen}
+          artifactId={activePublishableArtifactId}
+          kind={activeTab === 'summary' ? 'summary' : 'quiz'}
+          language={activeArtifact.language}
+          quizQuestions={
+            activeTab === 'quiz'
+              ? (activeArtifact.payload as QuizPayload).questions
+              : undefined
+          }
+          summaryPayload={
+            activeTab === 'summary'
+              ? (activeArtifact.payload as SummaryPayload)
+              : undefined
+          }
+          linkedResource={linkedResource}
+          existingPublications={activeArtifactPublications}
+          onPublished={(nextPubs) => {
+            setArtifactPubs((prev) => ({
+              ...prev,
+              [activePublishableArtifactId]: nextPubs,
+            }));
+          }}
+        />
+      ) : null}
 
       {/* Linked Resource Preview Modal */}
       <Dialog open={linkedPreviewOpen} onOpenChange={setLinkedPreviewOpen}>

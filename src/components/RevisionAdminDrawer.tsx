@@ -74,6 +74,8 @@ export interface RevisionResourceItem {
     completedAt: string | null;
   };
   linkedQuestionCount: number;
+  hasPublishedSummary?: boolean;
+  summaryLanguage?: 'mix' | 'fr' | 'ar' | 'en' | null;
 }
 
 interface RevisionAdminDrawerProps {

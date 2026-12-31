@@ -15,6 +15,7 @@ import {
   FolderOpen,
   GraduationCap,
   Layers,
+  Loader2,
   Pencil,
   RefreshCw,
   Search,
@@ -55,6 +56,7 @@ import {
   type RevisionModuleSummary,
   type RevisionResourceItem,
 } from './RevisionAdminDrawer';
+import { ChapterSummaryModal } from './ChapterSummaryModal';
 
 interface ModuleDetailResponse {
   module: Omit<RevisionModuleSummary, 'stats'>;
@@ -119,6 +121,7 @@ interface RevisionHubProps {
     studyYear: number;
     moduleId: string;
   }) => void;
+  onStartPracticeQuestions?: (questionIds: string[]) => void;
   onOpenClassicSrs: () => void;
 }
 
@@ -178,6 +181,7 @@ export function RevisionHub({
   onNavigate,
   onOpenPracticeTarget,
   onOpenExamTarget,
+  onStartPracticeQuestions,
   onOpenClassicSrs,
 }: RevisionHubProps) {
   const { locale, t } = useI18n();
@@ -213,6 +217,11 @@ export function RevisionHub({
 
   // Drive preview modal
   const [previewResource, setPreviewResource] = useState<RevisionResourceItem | null>(null);
+  const [summaryModalResource, setSummaryModalResource] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [startingPracticeResourceId, setStartingPracticeResourceId] = useState<string | null>(null);
 
   // Admin drawer
   const [adminOpen, setAdminOpen] = useState(false);
@@ -507,6 +516,40 @@ export function RevisionHub({
     setPreviewResource(resource);
   }
 
+  async function handlePracticeResourceMcqs(resource: RevisionResourceItem) {
+    if (resource.type === 'exam') {
+      onOpenExamTarget({ studyYear: year, moduleId: resource.moduleId });
+      return;
+    }
+    if (!onStartPracticeQuestions) {
+      setQResourceId(resource.id);
+      setQMode('all');
+      setDetailTab('errors');
+      return;
+    }
+    setStartingPracticeResourceId(resource.id);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ questions: Array<{ id: string }> }>(
+        `/api/revision/questions?resourceId=${encodeURIComponent(resource.id)}&mode=all&limit=50`
+      );
+      const ids = res.questions.map((q) => q.id).filter(Boolean);
+      if (ids.length > 0) {
+        onStartPracticeQuestions(ids);
+      } else {
+        setQResourceId(resource.id);
+        setQMode('all');
+        setDetailTab('errors');
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.message : t('revisionHub.loadQuestionsError')
+      );
+    } finally {
+      setStartingPracticeResourceId(null);
+    }
+  }
+
   function renderResourceCard(resource: RevisionResourceItem) {
     const isDone = resource.progress.status === 'done';
     return (
@@ -626,33 +669,52 @@ export function RevisionHub({
             </a>
           ) : null}
 
+          {resource.hasPublishedSummary ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="min-h-[40px]"
+              onClick={() =>
+                setSummaryModalResource({ id: resource.id, title: resource.title })
+              }
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--ph-primary-text)]" />
+              <span>{t('studioPublish.hubSummaryBtn')}</span>
+              {resource.summaryLanguage ? (
+                <span
+                  dir="ltr"
+                  className="rounded px-1 py-0.5 text-[10px] font-semibold bg-[var(--ph-primary-soft)] text-[var(--ph-primary-text)]"
+                >
+                  {resource.summaryLanguage === 'mix'
+                    ? 'Mix'
+                    : resource.summaryLanguage.toUpperCase()}
+                </span>
+              ) : null}
+            </Button>
+          ) : null}
+
           {resource.linkedQuestionCount > 0 ? (
             <Button
               type="button"
               size="sm"
               variant="outline"
               className="min-h-[40px]"
-              onClick={() => {
-                if (resource.type === 'exam') {
-                  onOpenExamTarget({ studyYear: year, moduleId: resource.moduleId });
-                } else {
-                  setQResourceId(resource.id);
-                  setQMode('all');
-                  setDetailTab('errors');
-                }
-              }}
+              disabled={startingPracticeResourceId === resource.id}
+              onClick={() => void handlePracticeResourceMcqs(resource)}
             >
-              {resource.type === 'exam' ? (
-                <>
-                  <Clock className="h-3.5 w-3.5 shrink-0" />
-                  <span>{formatLinkedExamQcmButton(resource.linkedQuestionCount, locale)}</span>
-                </>
+              {startingPracticeResourceId === resource.id ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              ) : resource.type === 'exam' ? (
+                <Clock className="h-3.5 w-3.5 shrink-0" />
               ) : (
-                <>
-                  <Layers className="h-3.5 w-3.5 shrink-0" />
-                  <span>{formatModuleQcmButton(resource.linkedQuestionCount, locale)}</span>
-                </>
+                <Layers className="h-3.5 w-3.5 shrink-0" />
               )}
+              <span>
+                {resource.type === 'exam'
+                  ? formatLinkedExamQcmButton(resource.linkedQuestionCount, locale)
+                  : formatModuleQcmButton(resource.linkedQuestionCount, locale)}
+              </span>
             </Button>
           ) : resource.type === 'cours' ? (
             <Button type="button" size="sm" variant="ghost" className="min-h-[40px]" disabled>
@@ -1351,6 +1413,13 @@ export function RevisionHub({
           ) : null}
         </DialogContent>
       </Dialog>
+
+      {/* Published Chapter Summary Modal */}
+      <ChapterSummaryModal
+        resourceId={summaryModalResource?.id ?? null}
+        resourceTitle={summaryModalResource?.title ?? ''}
+        onClose={() => setSummaryModalResource(null)}
+      />
 
       {/* Admin-only Quick Add / Edit Drawer */}
       {isAdmin ? (

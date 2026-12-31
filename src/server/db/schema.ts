@@ -1732,5 +1732,76 @@ export const subscriptionRequests = sqliteTable(
   ]
 );
 
+// ============================================================================
+// STUDIO CHAPTER PUBLICATIONS (ADDITIVE: QUIZ QCM & RÉSUMÉ -> RÉVISION HUB)
+// ============================================================================
+
+export const studioChapterPublications = sqliteTable(
+  'studio_chapter_publications',
+  {
+    id: text('id').primaryKey(),
+    artifactId: text('artifact_id'),
+    resourceId: text('resource_id')
+      .notNull()
+      .references(() => revisionResources.id, { onDelete: 'cascade' }),
+    kind: text('kind', { enum: ['quiz', 'summary'] }).notNull(),
+    language: text('language', { enum: ['mix', 'fr', 'ar', 'en'] }).notNull(),
+    publishedCount: integer('published_count').notNull().default(0),
+    summaryMarkdown: text('summary_markdown'),
+    publishedBy: text('published_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+    updatedAt: text('updated_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    index('idx_studio_chapter_pub_resource').on(table.resourceId),
+    index('idx_studio_chapter_pub_artifact').on(table.artifactId),
+  ]
+);
+
+export const chapterPublishedSummaries = sqliteTable('chapter_published_summaries', {
+  resourceId: text('resource_id')
+    .primaryKey()
+    .references(() => revisionResources.id, { onDelete: 'cascade' }),
+  publicationId: text('publication_id').references(() => studioChapterPublications.id, {
+    onDelete: 'set null',
+  }),
+  artifactId: text('artifact_id'),
+  language: text('language', { enum: ['mix', 'fr', 'ar', 'en'] }).notNull(),
+  title: text('title').notNull(),
+  summaryMarkdown: text('summary_markdown').notNull(),
+  payloadJson: text('payload_json'),
+  publishedBy: text('published_by').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  updatedAt: text('updated_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+});
+
+export const studioPublishedQuestions = sqliteTable(
+  'studio_published_questions',
+  {
+    id: text('id').primaryKey(),
+    publicationId: text('publication_id')
+      .notNull()
+      .references(() => studioChapterPublications.id, { onDelete: 'cascade' }),
+    questionId: text('question_id')
+      .notNull()
+      .references(() => questions.id, { onDelete: 'cascade' }),
+    resourceId: text('resource_id')
+      .notNull()
+      .references(() => revisionResources.id, { onDelete: 'cascade' }),
+    itemIndex: integer('item_index').notNull(),
+    itemHash: text('item_hash').notNull(),
+    createdAt: text('created_at').notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  },
+  (table) => [
+    uniqueIndex('uq_studio_pub_q_resource_hash').on(table.resourceId, table.itemHash),
+    uniqueIndex('uq_studio_pub_q_question').on(table.questionId),
+    index('idx_studio_pub_q_publication').on(table.publicationId),
+  ]
+);
+
 
 

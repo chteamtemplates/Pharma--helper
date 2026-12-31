@@ -5,13 +5,13 @@ var __export = (target, all) => {
 };
 
 // server.ts
-import crypto30 from "node:crypto";
+import crypto31 from "node:crypto";
 import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 import express3 from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
-import { z as z27 } from "zod";
+import { z as z28 } from "zod";
 
 // src/server/db/client.ts
 import fs from "node:fs";
@@ -28,6 +28,7 @@ __export(schema_exports, {
   backupRecords: () => backupRecords,
   bookmarks: () => bookmarks,
   cardStates: () => cardStates,
+  chapterPublishedSummaries: () => chapterPublishedSummaries,
   chapters: () => chapters,
   contactMessages: () => contactMessages,
   crawlSources: () => crawlSources,
@@ -71,6 +72,8 @@ __export(schema_exports, {
   sessions: () => sessions,
   settings: () => settings,
   sources: () => sources,
+  studioChapterPublications: () => studioChapterPublications,
+  studioPublishedQuestions: () => studioPublishedQuestions,
   studyArtifacts: () => studyArtifacts,
   studySources: () => studySources,
   subscriptionRequests: () => subscriptionRequests,
@@ -1521,6 +1524,60 @@ var subscriptionRequests = sqliteTable(
     index("idx_subscription_requests_status_created").on(table.status, table.createdAt)
   ]
 );
+var studioChapterPublications = sqliteTable(
+  "studio_chapter_publications",
+  {
+    id: text("id").primaryKey(),
+    artifactId: text("artifact_id"),
+    resourceId: text("resource_id").notNull().references(() => revisionResources.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["quiz", "summary"] }).notNull(),
+    language: text("language", { enum: ["mix", "fr", "ar", "en"] }).notNull(),
+    publishedCount: integer("published_count").notNull().default(0),
+    summaryMarkdown: text("summary_markdown"),
+    publishedBy: text("published_by").references(() => users.id, {
+      onDelete: "set null"
+    }),
+    createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+    updatedAt: text("updated_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+  },
+  (table) => [
+    index("idx_studio_chapter_pub_resource").on(table.resourceId),
+    index("idx_studio_chapter_pub_artifact").on(table.artifactId)
+  ]
+);
+var chapterPublishedSummaries = sqliteTable("chapter_published_summaries", {
+  resourceId: text("resource_id").primaryKey().references(() => revisionResources.id, { onDelete: "cascade" }),
+  publicationId: text("publication_id").references(() => studioChapterPublications.id, {
+    onDelete: "set null"
+  }),
+  artifactId: text("artifact_id"),
+  language: text("language", { enum: ["mix", "fr", "ar", "en"] }).notNull(),
+  title: text("title").notNull(),
+  summaryMarkdown: text("summary_markdown").notNull(),
+  payloadJson: text("payload_json"),
+  publishedBy: text("published_by").references(() => users.id, {
+    onDelete: "set null"
+  }),
+  createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`),
+  updatedAt: text("updated_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+});
+var studioPublishedQuestions = sqliteTable(
+  "studio_published_questions",
+  {
+    id: text("id").primaryKey(),
+    publicationId: text("publication_id").notNull().references(() => studioChapterPublications.id, { onDelete: "cascade" }),
+    questionId: text("question_id").notNull().references(() => questions.id, { onDelete: "cascade" }),
+    resourceId: text("resource_id").notNull().references(() => revisionResources.id, { onDelete: "cascade" }),
+    itemIndex: integer("item_index").notNull(),
+    itemHash: text("item_hash").notNull(),
+    createdAt: text("created_at").notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+  },
+  (table) => [
+    uniqueIndex("uq_studio_pub_q_resource_hash").on(table.resourceId, table.itemHash),
+    uniqueIndex("uq_studio_pub_q_question").on(table.questionId),
+    index("idx_studio_pub_q_publication").on(table.publicationId)
+  ]
+);
 
 // src/server/db/turso-adapter.ts
 import path from "node:path";
@@ -1902,22 +1959,22 @@ var ALTER_ADD_COLUMN_RE = new RegExp(
 function pickIdentifier(match, startIndex) {
   return match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? match[startIndex + 3];
 }
-function splitSqlStatements(sql12) {
+function splitSqlStatements(sql13) {
   const statements = [];
   let start = 0;
   let i = 0;
-  const len = sql12.length;
+  const len = sql13.length;
   while (i < len) {
-    const ch = sql12[i];
-    const next = sql12[i + 1];
+    const ch = sql13[i];
+    const next = sql13[i + 1];
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < len && sql12[i] !== "\n") i += 1;
+      while (i < len && sql13[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i < len && !(sql12[i] === "*" && sql12[i + 1] === "/")) i += 1;
+      while (i < len && !(sql13[i] === "*" && sql13[i + 1] === "/")) i += 1;
       i += 2;
       continue;
     }
@@ -1925,8 +1982,8 @@ function splitSqlStatements(sql12) {
       const quote = ch;
       i += 1;
       while (i < len) {
-        if (sql12[i] === quote) {
-          if (sql12[i + 1] === quote) {
+        if (sql13[i] === quote) {
+          if (sql13[i + 1] === quote) {
             i += 2;
             continue;
           }
@@ -1939,18 +1996,18 @@ function splitSqlStatements(sql12) {
     }
     if (ch === "[") {
       i += 1;
-      while (i < len && sql12[i] !== "]") i += 1;
+      while (i < len && sql13[i] !== "]") i += 1;
       i += 1;
       continue;
     }
     if (ch === ";") {
-      statements.push(sql12.slice(start, i + 1));
+      statements.push(sql13.slice(start, i + 1));
       start = i + 1;
     }
     i += 1;
   }
   if (start < len) {
-    statements.push(sql12.slice(start));
+    statements.push(sql13.slice(start));
   }
   return statements;
 }
@@ -2085,7 +2142,7 @@ async function runMigrations(conn, migrationsDir = getMigrationsDir()) {
     const filtered = await conn.runWriteTransaction(async (_txDb, rawTx) => {
       const result = await filterExistingAddColumnStatements(
         sqlContent,
-        (sql12) => rawTx.execute(sql12),
+        (sql13) => rawTx.execute(sql13),
         tableColumnsCache
       );
       if (result.hasStatements && result.sql.trim().length > 0) {
@@ -43824,14 +43881,14 @@ function ensurePdfCanvasPolyfills() {
   }
   if (typeof g.DOMPoint === "undefined") {
     g.DOMPoint = class DOMPoint {
-      constructor(x = 0, y = 0, z28 = 0, w = 1) {
+      constructor(x = 0, y = 0, z29 = 0, w = 1) {
         this.x = 0;
         this.y = 0;
         this.z = 0;
         this.w = 1;
         this.x = x;
         this.y = y;
-        this.z = z28;
+        this.z = z29;
         this.w = w;
       }
     };
@@ -45045,12 +45102,12 @@ function ensureAuthAndContactSchema(conn) {
 
 // src/server/routes/revision-hub-routes.ts
 import { Router } from "express";
-import { z as z26 } from "zod";
+import { z as z27 } from "zod";
 
 // src/server/services/revision-hub-service.ts
-import crypto29 from "node:crypto";
-import { and as and19, asc as asc12, desc as desc19, eq as eq28, inArray as inArray20, or as or7, sql as sql11 } from "drizzle-orm";
-import { z as z25 } from "zod";
+import crypto30 from "node:crypto";
+import { and as and20, asc as asc13, desc as desc20, eq as eq29, inArray as inArray21, or as or8, sql as sql12 } from "drizzle-orm";
+import { z as z26 } from "zod";
 
 // src/lib/googleDriveUrl.ts
 var DRIVE_FILE_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
@@ -45107,6 +45164,775 @@ function parseGoogleDriveUrl(rawUrl) {
     downloadUrl: null
   };
 }
+
+// src/server/services/studio-publication-service.ts
+import crypto28 from "node:crypto";
+import { and as and19, asc as asc12, desc as desc19, eq as eq28, inArray as inArray20, or as or7, sql as sql11 } from "drizzle-orm";
+import { z as z25 } from "zod";
+var StudioPublicationError = class extends Error {
+  constructor(message, statusCode = 400, code = "STUDIO_PUBLICATION_ERROR") {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+};
+var editedQuizItemSchema = z25.object({
+  index: z25.number().int().min(0).max(50),
+  question: z25.string().trim().min(1).max(2e3),
+  options: z25.array(z25.string().trim().min(1).max(1e3)).length(4).optional(),
+  correctIndex: z25.number().int().min(0).max(3).optional(),
+  explanation: z25.string().trim().max(4e3).optional(),
+  sourceQuote: z25.string().trim().max(2e3).optional()
+});
+var publishArtifactBodySchema = z25.object({
+  resourceId: z25.string().trim().min(1).max(160),
+  selectedIndices: z25.array(z25.number().int().min(0).max(50)).max(50).optional(),
+  editedItems: z25.array(editedQuizItemSchema).max(50).optional(),
+  replaceSummary: z25.boolean().optional().default(true)
+});
+var searchResourcesQuerySchema = z25.object({
+  q: z25.string().trim().max(160).optional().default(""),
+  module: z25.string().trim().max(160).optional().default(""),
+  limit: z25.coerce.number().int().min(1).max(50).default(25)
+});
+var quizPayloadParseSchema = z25.object({
+  questions: z25.array(
+    z25.object({
+      question: z25.string().trim().min(1),
+      options: z25.array(z25.string().trim().min(1)).length(4),
+      correctIndex: z25.number().int().min(0).max(3),
+      explanation: z25.string().trim().min(1),
+      sourceQuote: z25.string().trim().optional()
+    })
+  ).min(1)
+});
+var summaryPayloadParseSchema = z25.object({
+  hookTitle: z25.string().trim().min(1),
+  storyIntro: z25.string().trim().min(1),
+  bigPicture: z25.string().trim().min(1),
+  keyTakeaways: z25.array(z25.string().trim().min(1)).min(1),
+  whyItMatters: z25.string().trim().min(1)
+});
+var OPTION_LABELS = ["A", "B", "C", "D"];
+var schemaReadyByConn3 = /* @__PURE__ */ new WeakMap();
+function ensurePublicationSchema(conn) {
+  const existing = schemaReadyByConn3.get(conn);
+  if (existing) {
+    return existing;
+  }
+  const initPromise = (async () => {
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "studio_chapter_publications" (
+        "id" text PRIMARY KEY NOT NULL,
+        "artifact_id" text,
+        "resource_id" text NOT NULL REFERENCES "revision_resources"("id") ON UPDATE no action ON DELETE cascade,
+        "kind" text NOT NULL CHECK ("kind" IN ('quiz', 'summary')),
+        "language" text NOT NULL CHECK ("language" IN ('mix', 'fr', 'ar', 'en')),
+        "published_count" integer NOT NULL DEFAULT 0,
+        "summary_markdown" text,
+        "published_by" text REFERENCES "users"("id") ON UPDATE no action ON DELETE set null,
+        "created_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `);
+    await conn.execute(`
+      CREATE UNIQUE INDEX IF NOT EXISTS "uq_studio_chapter_pub_artifact_resource"
+      ON "studio_chapter_publications" ("artifact_id", "resource_id")
+      WHERE "artifact_id" IS NOT NULL
+    `);
+    await conn.execute(`
+      CREATE INDEX IF NOT EXISTS "idx_studio_chapter_pub_resource"
+      ON "studio_chapter_publications" ("resource_id")
+    `);
+    await conn.execute(`
+      CREATE INDEX IF NOT EXISTS "idx_studio_chapter_pub_artifact"
+      ON "studio_chapter_publications" ("artifact_id")
+    `);
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "chapter_published_summaries" (
+        "resource_id" text PRIMARY KEY NOT NULL REFERENCES "revision_resources"("id") ON UPDATE no action ON DELETE cascade,
+        "publication_id" text REFERENCES "studio_chapter_publications"("id") ON UPDATE no action ON DELETE set null,
+        "artifact_id" text,
+        "language" text NOT NULL CHECK ("language" IN ('mix', 'fr', 'ar', 'en')),
+        "title" text NOT NULL,
+        "summary_markdown" text NOT NULL,
+        "payload_json" text,
+        "published_by" text REFERENCES "users"("id") ON UPDATE no action ON DELETE set null,
+        "created_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updated_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `);
+    await conn.execute(`
+      CREATE TABLE IF NOT EXISTS "studio_published_questions" (
+        "id" text PRIMARY KEY NOT NULL,
+        "publication_id" text NOT NULL REFERENCES "studio_chapter_publications"("id") ON UPDATE no action ON DELETE cascade,
+        "question_id" text NOT NULL REFERENCES "questions"("id") ON UPDATE no action ON DELETE cascade,
+        "resource_id" text NOT NULL REFERENCES "revision_resources"("id") ON UPDATE no action ON DELETE cascade,
+        "item_index" integer NOT NULL,
+        "item_hash" text NOT NULL,
+        "created_at" text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `);
+    await conn.execute(`
+      CREATE UNIQUE INDEX IF NOT EXISTS "uq_studio_pub_q_resource_hash"
+      ON "studio_published_questions" ("resource_id", "item_hash")
+    `);
+    await conn.execute(`
+      CREATE UNIQUE INDEX IF NOT EXISTS "uq_studio_pub_q_question"
+      ON "studio_published_questions" ("question_id")
+    `);
+    await conn.execute(`
+      CREATE INDEX IF NOT EXISTS "idx_studio_pub_q_publication"
+      ON "studio_published_questions" ("publication_id")
+    `);
+  })().catch((err) => {
+    schemaReadyByConn3.delete(conn);
+    throw err;
+  });
+  schemaReadyByConn3.set(conn, initPromise);
+  return initPromise;
+}
+function normalizeForHash2(input) {
+  return input.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+function computePublishedQuestionHash(resourceId, stem, options, correctIndex) {
+  const normalizedOptions = options.map((opt) => normalizeForHash2(opt));
+  const correctText = normalizedOptions[correctIndex] ?? "";
+  const payload = `${normalizeForHash2(resourceId)}|${normalizeForHash2(stem)}|${[...normalizedOptions].sort().join("||")}|${correctText}`;
+  return crypto28.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+function buildSummaryMarkdown(summary) {
+  const lines = [
+    `## ${summary.hookTitle.trim()}`,
+    "",
+    summary.storyIntro.trim(),
+    "",
+    "### Big Picture",
+    summary.bigPicture.trim(),
+    "",
+    "### Key Takeaways",
+    ...summary.keyTakeaways.map((item, idx) => `${idx + 1}. ${item.trim()}`),
+    "",
+    "### Exam Relevance",
+    summary.whyItMatters.trim()
+  ];
+  return lines.join("\n");
+}
+function toQuestionLanguage(lang) {
+  return lang === "ar" ? "ar" : "fr";
+}
+function buildQuestionExplanation(explanation, sourceQuote) {
+  const cleanExp = explanation.trim();
+  const cleanQuote = sourceQuote?.trim() ?? "";
+  if (!cleanQuote) return cleanExp;
+  return `${cleanExp}
+
+\xAB ${cleanQuote} \xBB`;
+}
+var StudioPublicationService = class {
+  constructor(conn) {
+    this.conn = conn;
+  }
+  async searchResources(rawQuery) {
+    await ensurePublicationSchema(this.conn);
+    const parsed = searchResourcesQuerySchema.safeParse(rawQuery ?? {});
+    if (!parsed.success) {
+      throw new StudioPublicationError(
+        parsed.error.issues[0]?.message ?? "Invalid search parameters",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const { q, module: moduleFilter, limit } = parsed.data;
+    const conditions = [eq28(modules.isActive, true)];
+    if (q.length > 0) {
+      const pattern = `%${q.replace(/[%_]/g, "")}%`;
+      conditions.push(
+        or7(
+          sql11`lower(${revisionResources.title}) like lower(${pattern})`,
+          sql11`lower(${modules.titleFr}) like lower(${pattern})`,
+          sql11`lower(${modules.code}) like lower(${pattern})`
+        )
+      );
+    }
+    if (moduleFilter.length > 0) {
+      const modPattern = `%${moduleFilter.replace(/[%_]/g, "")}%`;
+      conditions.push(
+        or7(
+          eq28(modules.id, moduleFilter),
+          eq28(modules.slug, moduleFilter.toLowerCase()),
+          eq28(modules.code, moduleFilter.toUpperCase()),
+          sql11`lower(${modules.titleFr}) like lower(${modPattern})`
+        )
+      );
+    }
+    const rows = await withDbRetry(
+      () => this.conn.db.select({
+        id: revisionResources.id,
+        title: revisionResources.title,
+        type: revisionResources.type,
+        chapterOrder: revisionResources.chapterOrder,
+        examYear: revisionResources.examYear,
+        isPublished: revisionResources.isPublished,
+        moduleId: modules.id,
+        moduleName: modules.titleFr,
+        moduleNameAr: modules.titleAr,
+        moduleCode: modules.code,
+        moduleSlug: modules.slug,
+        yearLevel: modules.studyYear
+      }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).orderBy(
+        asc12(sql11`CASE WHEN ${revisionResources.type} = 'cours' THEN 0 ELSE 1 END`),
+        asc12(modules.studyYear),
+        asc12(modules.titleFr),
+        asc12(revisionResources.chapterOrder),
+        asc12(revisionResources.title)
+      ).limit(limit).all()
+    );
+    if (rows.length === 0) {
+      return { resources: [] };
+    }
+    const resourceIds = rows.map((r) => r.id);
+    const [qCounts, summaries] = await Promise.all([
+      withDbRetry(
+        () => this.conn.db.select({
+          resourceId: questions.resourceId,
+          count: sql11`count(*)`
+        }).from(questions).where(
+          and19(
+            inArray20(questions.resourceId, resourceIds),
+            eq28(questions.status, "published")
+          )
+        ).groupBy(questions.resourceId).all()
+      ),
+      withDbRetry(
+        () => this.conn.db.select({
+          resourceId: chapterPublishedSummaries.resourceId,
+          language: chapterPublishedSummaries.language,
+          updatedAt: chapterPublishedSummaries.updatedAt
+        }).from(chapterPublishedSummaries).where(inArray20(chapterPublishedSummaries.resourceId, resourceIds)).all()
+      )
+    ]);
+    const qCountMap = /* @__PURE__ */ new Map();
+    for (const row of qCounts) {
+      if (row.resourceId) qCountMap.set(row.resourceId, Number(row.count));
+    }
+    const summaryMap = /* @__PURE__ */ new Map();
+    for (const row of summaries) {
+      summaryMap.set(row.resourceId, {
+        language: row.language,
+        updatedAt: row.updatedAt
+      });
+    }
+    return {
+      resources: rows.map((r) => {
+        const sum = summaryMap.get(r.id);
+        return {
+          id: r.id,
+          title: r.title,
+          type: r.type,
+          chapterOrder: r.chapterOrder,
+          examYear: r.examYear ?? null,
+          isPublished: Boolean(r.isPublished),
+          moduleId: r.moduleId,
+          moduleName: r.moduleName || r.moduleCode,
+          moduleNameAr: r.moduleNameAr || r.moduleName || r.moduleCode,
+          moduleCode: r.moduleCode,
+          moduleSlug: r.moduleSlug?.trim() || slugifyModuleName(r.moduleName || r.moduleCode || r.moduleId),
+          yearLevel: r.yearLevel,
+          linkedQcmCount: qCountMap.get(r.id) ?? 0,
+          hasPublishedSummary: Boolean(sum),
+          summaryLanguage: sum?.language ?? null
+        };
+      })
+    };
+  }
+  async getArtifactPublications(artifactId, adminUserId) {
+    await ensurePublicationSchema(this.conn);
+    const trimmedId = artifactId.trim();
+    if (!trimmedId) {
+      throw new StudioPublicationError("Invalid artifact ID", 400, "VALIDATION_ERROR");
+    }
+    const artifact = await this.conn.db.select({
+      id: studyArtifacts.id,
+      type: studyArtifacts.type,
+      userId: studySources.userId
+    }).from(studyArtifacts).innerJoin(studySources, eq28(studyArtifacts.sourceId, studySources.id)).where(and19(eq28(studyArtifacts.id, trimmedId), eq28(studySources.userId, adminUserId))).get();
+    if (!artifact) {
+      throw new StudioPublicationError("Study artifact not found", 404, "ARTIFACT_NOT_FOUND");
+    }
+    const rows = await this.conn.db.select({
+      id: studioChapterPublications.id,
+      artifactId: studioChapterPublications.artifactId,
+      resourceId: studioChapterPublications.resourceId,
+      kind: studioChapterPublications.kind,
+      language: studioChapterPublications.language,
+      publishedCount: studioChapterPublications.publishedCount,
+      publishedBy: studioChapterPublications.publishedBy,
+      createdAt: studioChapterPublications.createdAt,
+      updatedAt: studioChapterPublications.updatedAt,
+      resourceTitle: revisionResources.title,
+      resourceType: revisionResources.type,
+      moduleId: modules.id,
+      moduleName: modules.titleFr,
+      moduleNameAr: modules.titleAr,
+      moduleSlug: modules.slug,
+      yearLevel: modules.studyYear
+    }).from(studioChapterPublications).innerJoin(revisionResources, eq28(studioChapterPublications.resourceId, revisionResources.id)).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(eq28(studioChapterPublications.artifactId, trimmedId)).orderBy(desc19(studioChapterPublications.updatedAt)).all();
+    return {
+      publications: rows.map((row) => ({
+        id: row.id,
+        artifactId: row.artifactId,
+        resourceId: row.resourceId,
+        kind: row.kind,
+        language: row.language,
+        publishedCount: Number(row.publishedCount ?? 0),
+        publishedBy: row.publishedBy,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        resourceTitle: row.resourceTitle,
+        resourceType: row.resourceType,
+        moduleId: row.moduleId,
+        moduleName: row.moduleName,
+        moduleNameAr: row.moduleNameAr || row.moduleName,
+        moduleSlug: row.moduleSlug?.trim() || slugifyModuleName(row.moduleName || row.moduleId),
+        yearLevel: row.yearLevel
+      }))
+    };
+  }
+  async publishArtifact(artifactId, adminUserId, rawBody) {
+    await ensurePublicationSchema(this.conn);
+    const trimmedArtifactId = artifactId.trim();
+    if (!trimmedArtifactId) {
+      throw new StudioPublicationError("Invalid artifact ID", 400, "VALIDATION_ERROR");
+    }
+    const parsedBody = publishArtifactBodySchema.safeParse(rawBody ?? {});
+    if (!parsedBody.success) {
+      throw new StudioPublicationError(
+        parsedBody.error.issues[0]?.message ?? "Invalid publish payload",
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+    const { resourceId, selectedIndices, editedItems, replaceSummary } = parsedBody.data;
+    const artifact = await this.conn.db.select({
+      id: studyArtifacts.id,
+      sourceId: studyArtifacts.sourceId,
+      type: studyArtifacts.type,
+      language: studyArtifacts.language,
+      payloadJson: studyArtifacts.payloadJson,
+      sourceTitle: studySources.title
+    }).from(studyArtifacts).innerJoin(studySources, eq28(studyArtifacts.sourceId, studySources.id)).where(
+      and19(eq28(studyArtifacts.id, trimmedArtifactId), eq28(studySources.userId, adminUserId))
+    ).get();
+    if (!artifact) {
+      throw new StudioPublicationError("Study artifact not found", 404, "ARTIFACT_NOT_FOUND");
+    }
+    if (artifact.type !== "quiz" && artifact.type !== "summary") {
+      throw new StudioPublicationError(
+        "Only quiz and summary artifacts can be published to a chapter",
+        400,
+        "UNSUPPORTED_ARTIFACT_TYPE"
+      );
+    }
+    const resource = await this.conn.db.select({
+      id: revisionResources.id,
+      moduleId: revisionResources.moduleId,
+      title: revisionResources.title,
+      yearLevel: modules.studyYear
+    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(eq28(revisionResources.id, resourceId)).get();
+    if (!resource) {
+      throw new StudioPublicationError("Target chapter not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    let rawPayload;
+    try {
+      rawPayload = JSON.parse(artifact.payloadJson);
+    } catch {
+      throw new StudioPublicationError(
+        "Stored artifact payload is corrupted",
+        500,
+        "INVALID_ARTIFACT_PAYLOAD"
+      );
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    if (artifact.type === "summary") {
+      const parsedSummary = summaryPayloadParseSchema.safeParse(rawPayload);
+      if (!parsedSummary.success) {
+        throw new StudioPublicationError(
+          "Artifact summary payload is invalid",
+          400,
+          "INVALID_SUMMARY_PAYLOAD"
+        );
+      }
+      const summary = parsedSummary.data;
+      const summaryMarkdown = buildSummaryMarkdown(summary);
+      const summaryJson = JSON.stringify(summary);
+      const txResult2 = await this.conn.runWriteTransaction(async (txDb) => {
+        const existingSummary = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, resourceId)).get();
+        if (existingSummary && !replaceSummary) {
+          throw new StudioPublicationError(
+            "A published summary already exists for this chapter",
+            409,
+            "SUMMARY_ALREADY_EXISTS"
+          );
+        }
+        const existingPub = await txDb.select({ id: studioChapterPublications.id }).from(studioChapterPublications).where(
+          and19(
+            eq28(studioChapterPublications.artifactId, artifact.id),
+            eq28(studioChapterPublications.resourceId, resourceId)
+          )
+        ).get();
+        const publicationId = existingPub?.id ?? `spub-${crypto28.randomUUID()}`;
+        if (existingPub) {
+          await txDb.update(studioChapterPublications).set({
+            language: artifact.language,
+            publishedCount: 1,
+            summaryMarkdown,
+            publishedBy: adminUserId,
+            updatedAt: nowIso
+          }).where(eq28(studioChapterPublications.id, publicationId)).run();
+        } else {
+          await txDb.insert(studioChapterPublications).values({
+            id: publicationId,
+            artifactId: artifact.id,
+            resourceId,
+            kind: "summary",
+            language: artifact.language,
+            publishedCount: 1,
+            summaryMarkdown,
+            publishedBy: adminUserId,
+            createdAt: nowIso,
+            updatedAt: nowIso
+          }).run();
+        }
+        await txDb.insert(chapterPublishedSummaries).values({
+          resourceId,
+          publicationId,
+          artifactId: artifact.id,
+          language: artifact.language,
+          title: summary.hookTitle,
+          summaryMarkdown,
+          payloadJson: summaryJson,
+          publishedBy: adminUserId,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        }).onConflictDoUpdate({
+          target: chapterPublishedSummaries.resourceId,
+          set: {
+            publicationId,
+            artifactId: artifact.id,
+            language: artifact.language,
+            title: summary.hookTitle,
+            summaryMarkdown,
+            payloadJson: summaryJson,
+            publishedBy: adminUserId,
+            updatedAt: nowIso
+          }
+        }).run();
+        const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, resourceId), eq28(questions.status, "published"))).get();
+        return {
+          publicationId,
+          replacedExisting: Boolean(existingSummary),
+          linkedQcmCount: Number(linkedRow?.count ?? 0)
+        };
+      });
+      return {
+        publication: {
+          id: txResult2.publicationId,
+          artifactId: artifact.id,
+          resourceId,
+          kind: "summary",
+          language: artifact.language,
+          publishedCount: 1,
+          updatedAt: nowIso
+        },
+        publishedCount: 1,
+        skippedDuplicates: 0,
+        replacedExisting: txResult2.replacedExisting,
+        linkedQcmCount: txResult2.linkedQcmCount,
+        hasPublishedSummary: true,
+        summaryLanguage: artifact.language
+      };
+    }
+    const parsedQuiz = quizPayloadParseSchema.safeParse(rawPayload);
+    if (!parsedQuiz.success) {
+      throw new StudioPublicationError(
+        "Artifact quiz payload is invalid",
+        400,
+        "INVALID_QUIZ_PAYLOAD"
+      );
+    }
+    const baseQuestions = parsedQuiz.data.questions;
+    const indices = selectedIndices && selectedIndices.length > 0 ? Array.from(new Set(selectedIndices)).sort((a, b) => a - b) : baseQuestions.map((_q, idx) => idx);
+    for (const idx of indices) {
+      if (idx < 0 || idx >= baseQuestions.length) {
+        throw new StudioPublicationError(
+          `Selected question index ${idx} is out of range`,
+          400,
+          "INDEX_OUT_OF_RANGE"
+        );
+      }
+    }
+    if (indices.length === 0) {
+      throw new StudioPublicationError(
+        "Select at least one question to publish",
+        400,
+        "NO_QUESTIONS_SELECTED"
+      );
+    }
+    const editsByIndex = /* @__PURE__ */ new Map();
+    for (const edit of editedItems ?? []) {
+      editsByIndex.set(edit.index, edit);
+    }
+    const itemsToPublish = indices.map(
+      (idx) => {
+        const base = baseQuestions[idx];
+        const edit = editsByIndex.get(idx);
+        const merged = {
+          question: edit?.question ?? base.question,
+          options: edit?.options ?? base.options,
+          correctIndex: edit?.correctIndex ?? base.correctIndex,
+          explanation: edit?.explanation ?? base.explanation,
+          sourceQuote: edit?.sourceQuote ?? base.sourceQuote
+        };
+        return {
+          index: idx,
+          item: merged,
+          hash: computePublishedQuestionHash(
+            resourceId,
+            merged.question,
+            merged.options,
+            merged.correctIndex
+          )
+        };
+      }
+    );
+    const qLang = toQuestionLanguage(artifact.language);
+    const txResult = await this.conn.runWriteTransaction(async (txDb) => {
+      const existingPub = await txDb.select({
+        id: studioChapterPublications.id,
+        publishedCount: studioChapterPublications.publishedCount
+      }).from(studioChapterPublications).where(
+        and19(
+          eq28(studioChapterPublications.artifactId, artifact.id),
+          eq28(studioChapterPublications.resourceId, resourceId)
+        )
+      ).get();
+      const publicationId = existingPub?.id ?? `spub-${crypto28.randomUUID()}`;
+      if (!existingPub) {
+        await txDb.insert(studioChapterPublications).values({
+          id: publicationId,
+          artifactId: artifact.id,
+          resourceId,
+          kind: "quiz",
+          language: artifact.language,
+          publishedCount: 0,
+          publishedBy: adminUserId,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        }).run();
+      }
+      const existingTrackedHashes = await txDb.select({ itemHash: studioPublishedQuestions.itemHash }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.resourceId, resourceId)).all();
+      const seenHashes = new Set(existingTrackedHashes.map((r) => r.itemHash));
+      const existingQuestionHashes = await txDb.select({ contentHash: questions.contentHash }).from(questions).where(
+        and19(
+          eq28(questions.resourceId, resourceId),
+          sql11`${questions.contentHash} IS NOT NULL`,
+          eq28(questions.status, "published")
+        )
+      ).all();
+      for (const row of existingQuestionHashes) {
+        if (row.contentHash) seenHashes.add(row.contentHash);
+      }
+      let publishedCount = 0;
+      let skippedDuplicates = 0;
+      for (const entry of itemsToPublish) {
+        if (seenHashes.has(entry.hash)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        seenHashes.add(entry.hash);
+        const questionId = `q-st-${crypto28.randomUUID()}`;
+        const explanation = buildQuestionExplanation(
+          entry.item.explanation,
+          entry.item.sourceQuote
+        );
+        await txDb.insert(questions).values({
+          id: questionId,
+          moduleId: resource.moduleId,
+          resourceId,
+          questionType: "QCS",
+          scoringMode: "strict",
+          language: qLang,
+          stem: entry.item.question,
+          explanation,
+          hasOfficialCorrige: true,
+          difficulty: 3,
+          sourceQuestionRef: `studio_pub:${publicationId}:${entry.index}`,
+          contentHash: entry.hash,
+          status: "published",
+          version: 1,
+          verifiedBy: adminUserId,
+          verifiedAt: nowIso,
+          createdBy: adminUserId,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        }).run();
+        for (let optIdx = 0; optIdx < 4; optIdx += 1) {
+          await txDb.insert(questionOptions).values({
+            id: `opt-${crypto28.randomUUID()}`,
+            questionId,
+            label: OPTION_LABELS[optIdx],
+            optionText: entry.item.options[optIdx],
+            isCorrect: optIdx === entry.item.correctIndex,
+            sortOrder: optIdx
+          }).run();
+        }
+        await txDb.insert(studioPublishedQuestions).values({
+          id: `spq-${crypto28.randomUUID()}`,
+          publicationId,
+          questionId,
+          resourceId,
+          itemIndex: entry.index,
+          itemHash: entry.hash,
+          createdAt: nowIso
+        }).run();
+        publishedCount += 1;
+      }
+      const totalForPubRow = await txDb.select({ count: sql11`count(*)` }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.publicationId, publicationId)).get();
+      const totalForPub = Number(totalForPubRow?.count ?? 0);
+      await txDb.update(studioChapterPublications).set({
+        language: artifact.language,
+        publishedCount: totalForPub,
+        publishedBy: adminUserId,
+        updatedAt: nowIso
+      }).where(eq28(studioChapterPublications.id, publicationId)).run();
+      const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, resourceId), eq28(questions.status, "published"))).get();
+      return {
+        publicationId,
+        publishedCount,
+        skippedDuplicates,
+        totalForPub,
+        linkedQcmCount: Number(linkedRow?.count ?? 0)
+      };
+    });
+    return {
+      publication: {
+        id: txResult.publicationId,
+        artifactId: artifact.id,
+        resourceId,
+        kind: "quiz",
+        language: artifact.language,
+        publishedCount: txResult.totalForPub,
+        updatedAt: nowIso
+      },
+      publishedCount: txResult.publishedCount,
+      skippedDuplicates: txResult.skippedDuplicates,
+      linkedQcmCount: txResult.linkedQcmCount
+    };
+  }
+  async unpublish(publicationId) {
+    await ensurePublicationSchema(this.conn);
+    const trimmedId = publicationId.trim();
+    if (!trimmedId) {
+      throw new StudioPublicationError("Invalid publication ID", 400, "VALIDATION_ERROR");
+    }
+    const existing = await this.conn.db.select().from(studioChapterPublications).where(eq28(studioChapterPublications.id, trimmedId)).get();
+    if (!existing) {
+      throw new StudioPublicationError("Publication not found", 404, "PUBLICATION_NOT_FOUND");
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const result = await this.conn.runWriteTransaction(async (txDb) => {
+      let deletedQuestionsCount = 0;
+      let retiredQuestionsCount = 0;
+      let removedSummary = false;
+      if (existing.kind === "summary") {
+        const sumRow = await txDb.select({ resourceId: chapterPublishedSummaries.resourceId, publicationId: chapterPublishedSummaries.publicationId }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, existing.resourceId)).get();
+        if (sumRow && sumRow.publicationId === existing.id) {
+          await txDb.delete(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, existing.resourceId)).run();
+          removedSummary = true;
+        }
+      } else {
+        const tracked = await txDb.select({ questionId: studioPublishedQuestions.questionId }).from(studioPublishedQuestions).where(eq28(studioPublishedQuestions.publicationId, existing.id)).all();
+        for (const row of tracked) {
+          const qId = row.questionId;
+          const [attRow, stateRow, mistakeRow] = await Promise.all([
+            txDb.select({ id: attemptItems.id }).from(attemptItems).where(eq28(attemptItems.questionId, qId)).limit(1).get(),
+            txDb.select({ questionId: userQuestionState.questionId }).from(userQuestionState).where(eq28(userQuestionState.questionId, qId)).limit(1).get(),
+            txDb.select({ id: mistakeEntries.id }).from(mistakeEntries).where(eq28(mistakeEntries.questionId, qId)).limit(1).get()
+          ]);
+          if (attRow || stateRow || mistakeRow) {
+            await txDb.update(questions).set({ status: "retired", updatedAt: nowIso }).where(eq28(questions.id, qId)).run();
+            retiredQuestionsCount += 1;
+          } else {
+            await txDb.delete(questions).where(eq28(questions.id, qId)).run();
+            deletedQuestionsCount += 1;
+          }
+        }
+      }
+      await txDb.delete(studioChapterPublications).where(eq28(studioChapterPublications.id, existing.id)).run();
+      const linkedRow = await txDb.select({ count: sql11`count(*)` }).from(questions).where(and19(eq28(questions.resourceId, existing.resourceId), eq28(questions.status, "published"))).get();
+      return {
+        deletedQuestionsCount,
+        retiredQuestionsCount,
+        removedSummary,
+        linkedQcmCount: Number(linkedRow?.count ?? 0)
+      };
+    });
+    return {
+      ok: true,
+      id: existing.id,
+      resourceId: existing.resourceId,
+      kind: existing.kind,
+      ...result
+    };
+  }
+  async getPublishedSummaryForResource(resourceId, includeUnpublished = false) {
+    await ensurePublicationSchema(this.conn);
+    const trimmedId = resourceId.trim();
+    if (!trimmedId) {
+      throw new StudioPublicationError("Invalid resource ID", 400, "VALIDATION_ERROR");
+    }
+    const resConditions = [eq28(revisionResources.id, trimmedId)];
+    if (!includeUnpublished) {
+      resConditions.push(eq28(revisionResources.isPublished, true));
+    }
+    const resource = await this.conn.db.select({ id: revisionResources.id, title: revisionResources.title }).from(revisionResources).where(and19(...resConditions)).get();
+    if (!resource) {
+      throw new StudioPublicationError("Resource not found", 404, "RESOURCE_NOT_FOUND");
+    }
+    const row = await this.conn.db.select({
+      resourceId: chapterPublishedSummaries.resourceId,
+      language: chapterPublishedSummaries.language,
+      title: chapterPublishedSummaries.title,
+      summaryMarkdown: chapterPublishedSummaries.summaryMarkdown,
+      payloadJson: chapterPublishedSummaries.payloadJson,
+      updatedAt: chapterPublishedSummaries.updatedAt
+    }).from(chapterPublishedSummaries).where(eq28(chapterPublishedSummaries.resourceId, trimmedId)).get();
+    if (!row) {
+      return { summary: null };
+    }
+    let payload = null;
+    if (row.payloadJson) {
+      try {
+        const parsed = summaryPayloadParseSchema.safeParse(JSON.parse(row.payloadJson));
+        if (parsed.success) payload = parsed.data;
+      } catch {
+        payload = null;
+      }
+    }
+    return {
+      summary: {
+        resourceId: row.resourceId,
+        resourceTitle: resource.title,
+        language: row.language,
+        title: row.title,
+        summaryMarkdown: row.summaryMarkdown,
+        payload,
+        updatedAt: row.updatedAt
+      }
+    };
+  }
+};
 
 // src/lib/revisionSort.ts
 var frenchNaturalCollator = new Intl.Collator("fr", {
@@ -45227,7 +46053,7 @@ function sortRevisionResourcesByTab(items, tab) {
 }
 
 // src/server/services/revision-hub-sync.ts
-import crypto28 from "node:crypto";
+import crypto29 from "node:crypto";
 function normalizeTitleKey(raw) {
   return normalizeForClassification(
     String(raw ?? "").replace(/\.(pdf|pptx?|docx?|html?)$/i, "")
@@ -45467,7 +46293,7 @@ async function syncExistingContentToRevisionHub(conn, opts) {
     const { examYear, sessionType } = detectExamMeta(candidate.type, candidate.examText ?? title);
     const extractedNum = extractNumericOrder(candidate.examText ?? title, candidate.type).groupNum;
     const chapterOrder = extractedNum !== null ? extractedNum : Math.max(0, Math.floor(candidate.chapterOrder ?? 0));
-    const id = `rr-${crypto28.randomUUID()}`;
+    const id = `rr-${crypto29.randomUUID()}`;
     await conn.execute(
       `INSERT INTO "revision_resources" (
         "id", "module_id", "type", "title", "chapter_order",
@@ -45903,54 +46729,54 @@ var RevisionHubError = class extends Error {
     this.code = code;
   }
 };
-var revisionResourceTypeSchema = z25.enum(["cours", "td", "tp", "exam", "qcm_bank"]);
-var revisionSessionTypeSchema = z25.enum(["normale", "rattrapage"]);
-var revisionFileFormatSchema = z25.enum(["pdf", "pptx", "docx", "html", "other"]);
-var revisionSemesterSchema = z25.enum(["S1", "S2", "annual"]);
-var revisionProgressStatusSchema = z25.enum(["todo", "done"]);
-var revisionQuestionModeSchema = z25.enum(["all", "errors", "bookmarks"]);
-var progressUpsertSchema = z25.object({
-  resourceId: z25.string().trim().min(1).max(160),
+var revisionResourceTypeSchema = z26.enum(["cours", "td", "tp", "exam", "qcm_bank"]);
+var revisionSessionTypeSchema = z26.enum(["normale", "rattrapage"]);
+var revisionFileFormatSchema = z26.enum(["pdf", "pptx", "docx", "html", "other"]);
+var revisionSemesterSchema = z26.enum(["S1", "S2", "annual"]);
+var revisionProgressStatusSchema = z26.enum(["todo", "done"]);
+var revisionQuestionModeSchema = z26.enum(["all", "errors", "bookmarks"]);
+var progressUpsertSchema = z26.object({
+  resourceId: z26.string().trim().min(1).max(160),
   status: revisionProgressStatusSchema
 });
-var adminCreateModuleSchema = z25.object({
-  slug: z25.string().trim().min(2).max(80).regex(/^[a-z0-9-]+$/, "Slug may only contain lowercase letters, numbers, and hyphens"),
-  name: z25.string().trim().min(2).max(160),
-  nameAr: z25.string().trim().max(160).optional(),
-  code: z25.string().trim().min(2).max(40).optional(),
-  yearLevel: z25.coerce.number().int().min(1).max(6),
+var adminCreateModuleSchema = z26.object({
+  slug: z26.string().trim().min(2).max(80).regex(/^[a-z0-9-]+$/, "Slug may only contain lowercase letters, numbers, and hyphens"),
+  name: z26.string().trim().min(2).max(160),
+  nameAr: z26.string().trim().max(160).optional(),
+  code: z26.string().trim().min(2).max(40).optional(),
+  yearLevel: z26.coerce.number().int().min(1).max(6),
   semester: revisionSemesterSchema.default("S1"),
-  coefficient: z25.coerce.number().min(0).max(50).nullable().optional(),
-  hoursCours: z25.coerce.number().int().min(0).max(1e3).nullable().optional(),
-  hoursTd: z25.coerce.number().int().min(0).max(1e3).nullable().optional(),
-  sortOrder: z25.coerce.number().int().min(0).max(1e4).default(0)
+  coefficient: z26.coerce.number().min(0).max(50).nullable().optional(),
+  hoursCours: z26.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  hoursTd: z26.coerce.number().int().min(0).max(1e3).nullable().optional(),
+  sortOrder: z26.coerce.number().int().min(0).max(1e4).default(0)
 });
 var adminUpdateModuleSchema = adminCreateModuleSchema.partial().refine(
   (data) => Object.keys(data).length > 0,
   "At least one field must be provided"
 );
-var adminCreateResourceSchema = z25.object({
-  moduleId: z25.string().trim().min(1).max(160),
+var adminCreateResourceSchema = z26.object({
+  moduleId: z26.string().trim().min(1).max(160),
   type: revisionResourceTypeSchema,
-  title: z25.string().trim().min(2).max(240),
-  chapterOrder: z25.coerce.number().int().min(0).max(1e4).default(0),
-  examYear: z25.coerce.number().int().min(1980).max(2100).nullable().optional(),
+  title: z26.string().trim().min(2).max(240),
+  chapterOrder: z26.coerce.number().int().min(0).max(1e4).default(0),
+  examYear: z26.coerce.number().int().min(1980).max(2100).nullable().optional(),
   sessionType: revisionSessionTypeSchema.nullable().optional(),
-  fileUrl: z25.string().trim().min(1).max(2048),
-  correctionUrl: z25.string().trim().max(2048).nullable().optional().or(z25.literal("")),
+  fileUrl: z26.string().trim().min(1).max(2048),
+  correctionUrl: z26.string().trim().max(2048).nullable().optional().or(z26.literal("")),
   fileFormat: revisionFileFormatSchema.default("pdf"),
-  fileSizeMb: z25.coerce.number().min(0).max(5e3).nullable().optional(),
-  isScanned: z25.boolean().default(false),
-  isExternalShared: z25.boolean().default(false),
-  summaryMd: z25.string().max(1e5).nullable().optional(),
-  isPublished: z25.boolean().default(true)
+  fileSizeMb: z26.coerce.number().min(0).max(5e3).nullable().optional(),
+  isScanned: z26.boolean().default(false),
+  isExternalShared: z26.boolean().default(false),
+  summaryMd: z26.string().max(1e5).nullable().optional(),
+  isPublished: z26.boolean().default(true)
 });
-var adminUpdateResourceSchema = adminCreateResourceSchema.omit({ moduleId: true }).partial().extend({ moduleId: z25.string().trim().min(1).max(160).optional() }).refine((data) => Object.keys(data).length > 0, "At least one field must be provided");
-var revisionQuestionsQuerySchema = z25.object({
-  moduleId: z25.string().trim().min(1).max(160).optional(),
-  resourceId: z25.string().trim().min(1).max(160).optional(),
+var adminUpdateResourceSchema = adminCreateResourceSchema.omit({ moduleId: true }).partial().extend({ moduleId: z26.string().trim().min(1).max(160).optional() }).refine((data) => Object.keys(data).length > 0, "At least one field must be provided");
+var revisionQuestionsQuerySchema = z26.object({
+  moduleId: z26.string().trim().min(1).max(160).optional(),
+  resourceId: z26.string().trim().min(1).max(160).optional(),
   mode: revisionQuestionModeSchema.default("all"),
-  limit: z25.coerce.number().int().min(1).max(200).default(50)
+  limit: z26.coerce.number().int().min(1).max(200).default(50)
 });
 function slugifyModuleName(raw) {
   const normalized = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
@@ -45995,9 +46821,9 @@ async function backfillMissingModuleSlugs(conn) {
   }
   return updated;
 }
-var schemaReadyByConn3 = /* @__PURE__ */ new WeakMap();
+var schemaReadyByConn4 = /* @__PURE__ */ new WeakMap();
 function ensureRevisionHubSchema(conn) {
-  const existing = schemaReadyByConn3.get(conn);
+  const existing = schemaReadyByConn4.get(conn);
   if (existing) {
     return existing;
   }
@@ -46115,10 +46941,10 @@ function ensureRevisionHubSchema(conn) {
       console.error("[revision-hub-sync] Auto-sync failed during schema initialization:", syncErr);
     }
   })().catch((err) => {
-    schemaReadyByConn3.delete(conn);
+    schemaReadyByConn4.delete(conn);
     throw err;
   });
-  schemaReadyByConn3.set(conn, initPromise);
+  schemaReadyByConn4.set(conn, initPromise);
   return initPromise;
 }
 function mapSemesterStatus(row) {
@@ -46165,7 +46991,7 @@ var RevisionHubService = class {
   }
   async listModulesWithStats(userId, yearLevel) {
     await ensureRevisionHubSchema(this.conn);
-    const moduleRows = await this.conn.db.select().from(modules).where(and19(eq28(modules.studyYear, yearLevel), eq28(modules.isActive, true))).orderBy(asc12(modules.sortOrder), asc12(modules.titleFr)).all();
+    const moduleRows = await this.conn.db.select().from(modules).where(and20(eq29(modules.studyYear, yearLevel), eq29(modules.isActive, true))).orderBy(asc13(modules.sortOrder), asc13(modules.titleFr)).all();
     if (moduleRows.length === 0) {
       return { year: yearLevel, modules: [] };
     }
@@ -46173,33 +46999,33 @@ var RevisionHubService = class {
     const resourceCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
       type: revisionResources.type,
-      count: sql11`count(*)`
+      count: sql12`count(*)`
     }).from(revisionResources).where(
-      and19(inArray20(revisionResources.moduleId, moduleIds), eq28(revisionResources.isPublished, true))
+      and20(inArray21(revisionResources.moduleId, moduleIds), eq29(revisionResources.isPublished, true))
     ).groupBy(revisionResources.moduleId, revisionResources.type).all();
     const completedCounts = await this.conn.db.select({
       moduleId: revisionResources.moduleId,
-      count: sql11`count(*)`
-    }).from(userResourceProgress).innerJoin(revisionResources, eq28(userResourceProgress.resourceId, revisionResources.id)).where(
-      and19(
-        eq28(userResourceProgress.userId, userId),
-        eq28(userResourceProgress.status, "done"),
-        eq28(revisionResources.isPublished, true),
-        inArray20(revisionResources.moduleId, moduleIds)
+      count: sql12`count(*)`
+    }).from(userResourceProgress).innerJoin(revisionResources, eq29(userResourceProgress.resourceId, revisionResources.id)).where(
+      and20(
+        eq29(userResourceProgress.userId, userId),
+        eq29(userResourceProgress.status, "done"),
+        eq29(revisionResources.isPublished, true),
+        inArray21(revisionResources.moduleId, moduleIds)
       )
     ).groupBy(revisionResources.moduleId).all();
     const questionCounts = await this.conn.db.select({
       moduleId: questions.moduleId,
-      count: sql11`count(*)`
-    }).from(questions).where(and19(inArray20(questions.moduleId, moduleIds), eq28(questions.status, "published"))).groupBy(questions.moduleId).all();
+      count: sql12`count(*)`
+    }).from(questions).where(and20(inArray21(questions.moduleId, moduleIds), eq29(questions.status, "published"))).groupBy(questions.moduleId).all();
     const userQuestionAgg = await this.conn.db.select({
       moduleId: questions.moduleId,
-      totalCorrect: sql11`coalesce(sum(${userQuestionState.correctCount}), 0)`,
-      totalWrong: sql11`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
-      wrongQuestionsCount: sql11`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
-      bookmarkedCount: sql11`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
-    }).from(userQuestionState).innerJoin(questions, eq28(userQuestionState.questionId, questions.id)).where(
-      and19(eq28(userQuestionState.userId, userId), inArray20(questions.moduleId, moduleIds))
+      totalCorrect: sql12`coalesce(sum(${userQuestionState.correctCount}), 0)`,
+      totalWrong: sql12`coalesce(sum(${userQuestionState.wrongCount}), 0)`,
+      wrongQuestionsCount: sql12`sum(case when ${userQuestionState.wrongCount} > 0 then 1 else 0 end)`,
+      bookmarkedCount: sql12`sum(case when ${userQuestionState.isBookmarked} = 1 then 1 else 0 end)`
+    }).from(userQuestionState).innerJoin(questions, eq29(userQuestionState.questionId, questions.id)).where(
+      and20(eq29(userQuestionState.userId, userId), inArray21(questions.moduleId, moduleIds))
     ).groupBy(questions.moduleId).all();
     const resourceCountMap = /* @__PURE__ */ new Map();
     for (const row of resourceCounts) {
@@ -46274,29 +47100,46 @@ var RevisionHubService = class {
     const normalized = slugOrCode.trim();
     const lowered = normalized.toLowerCase();
     const mod = await this.conn.db.select().from(modules).where(
-      or7(
-        eq28(modules.slug, lowered),
-        eq28(modules.slug, normalized),
-        eq28(modules.code, normalized.toUpperCase()),
-        eq28(modules.code, normalized),
-        eq28(modules.id, normalized)
+      or8(
+        eq29(modules.slug, lowered),
+        eq29(modules.slug, normalized),
+        eq29(modules.code, normalized.toUpperCase()),
+        eq29(modules.code, normalized),
+        eq29(modules.id, normalized)
       )
     ).get();
     if (!mod) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    const resourceFilter = includeUnpublished ? eq28(revisionResources.moduleId, mod.id) : and19(eq28(revisionResources.moduleId, mod.id), eq28(revisionResources.isPublished, true));
-    const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc12(revisionResources.chapterOrder), desc19(revisionResources.examYear), asc12(revisionResources.title)).all();
+    const resourceFilter = includeUnpublished ? eq29(revisionResources.moduleId, mod.id) : and20(eq29(revisionResources.moduleId, mod.id), eq29(revisionResources.isPublished, true));
+    const resourceRows = await this.conn.db.select().from(revisionResources).where(resourceFilter).orderBy(asc13(revisionResources.chapterOrder), desc20(revisionResources.examYear), asc13(revisionResources.title)).all();
     const resourceIds = resourceRows.map((r) => r.id);
     const progressMap = /* @__PURE__ */ new Map();
     const linkedQuestionCountMap = /* @__PURE__ */ new Map();
+    const publishedSummaryMap = /* @__PURE__ */ new Map();
     if (resourceIds.length > 0) {
-      const progressRows = await this.conn.db.select().from(userResourceProgress).where(
-        and19(
-          eq28(userResourceProgress.userId, userId),
-          inArray20(userResourceProgress.resourceId, resourceIds)
-        )
-      ).all();
+      await ensurePublicationSchema(this.conn);
+      const [progressRows, qCounts, summaryRows] = await Promise.all([
+        this.conn.db.select().from(userResourceProgress).where(
+          and20(
+            eq29(userResourceProgress.userId, userId),
+            inArray21(userResourceProgress.resourceId, resourceIds)
+          )
+        ).all(),
+        this.conn.db.select({
+          resourceId: questions.resourceId,
+          count: sql12`count(*)`
+        }).from(questions).where(
+          and20(
+            inArray21(questions.resourceId, resourceIds),
+            eq29(questions.status, "published")
+          )
+        ).groupBy(questions.resourceId).all(),
+        this.conn.db.select({
+          resourceId: chapterPublishedSummaries.resourceId,
+          language: chapterPublishedSummaries.language
+        }).from(chapterPublishedSummaries).where(inArray21(chapterPublishedSummaries.resourceId, resourceIds)).all()
+      ]);
       for (const row of progressRows) {
         progressMap.set(row.resourceId, {
           status: row.status === "done" ? "done" : "todo",
@@ -46304,19 +47147,13 @@ var RevisionHubService = class {
           completedAt: row.completedAt ?? null
         });
       }
-      const qCounts = await this.conn.db.select({
-        resourceId: questions.resourceId,
-        count: sql11`count(*)`
-      }).from(questions).where(
-        and19(
-          inArray20(questions.resourceId, resourceIds),
-          eq28(questions.status, "published")
-        )
-      ).groupBy(questions.resourceId).all();
       for (const row of qCounts) {
         if (row.resourceId) {
           linkedQuestionCountMap.set(row.resourceId, Number(row.count));
         }
+      }
+      for (const row of summaryRows) {
+        publishedSummaryMap.set(row.resourceId, row.language);
       }
     }
     const grouped = {
@@ -46355,7 +47192,9 @@ var RevisionHubService = class {
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
         progress: prog,
-        linkedQuestionCount: linkedQuestionCountMap.get(r.id) ?? 0
+        linkedQuestionCount: linkedQuestionCountMap.get(r.id) ?? 0,
+        hasPublishedSummary: publishedSummaryMap.has(r.id),
+        summaryLanguage: publishedSummaryMap.get(r.id) ?? null
       });
     }
     const sortedGrouped = {
@@ -46380,9 +47219,9 @@ var RevisionHubService = class {
     if (!trimmed) {
       throw new RevisionHubError("Resource ID is required", 400, "INVALID_RESOURCE_ID");
     }
-    const conditions = [eq28(revisionResources.id, trimmed)];
+    const conditions = [eq29(revisionResources.id, trimmed)];
     if (!includeUnpublished) {
-      conditions.push(eq28(revisionResources.isPublished, true));
+      conditions.push(eq29(revisionResources.isPublished, true));
     }
     const row = await this.conn.db.select({
       id: revisionResources.id,
@@ -46406,7 +47245,7 @@ var RevisionHubService = class {
       examYear: revisionResources.examYear,
       sessionType: revisionResources.sessionType,
       isPublished: revisionResources.isPublished
-    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).get();
+    }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(and20(...conditions)).get();
     if (!row) {
       throw new RevisionHubError("Resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -46442,14 +47281,14 @@ var RevisionHubService = class {
     }
     const pattern = `%${trimmed.replace(/[%_]/g, "")}%`;
     const conditions = [
-      eq28(modules.isActive, true),
-      sql11`lower(${revisionResources.title}) like lower(${pattern})`
+      eq29(modules.isActive, true),
+      sql12`lower(${revisionResources.title}) like lower(${pattern})`
     ];
     if (yearLevel !== void 0) {
-      conditions.push(eq28(modules.studyYear, yearLevel));
+      conditions.push(eq29(modules.studyYear, yearLevel));
     }
     if (!includeUnpublished) {
-      conditions.push(eq28(revisionResources.isPublished, true));
+      conditions.push(eq29(revisionResources.isPublished, true));
     }
     const rows = await this.conn.db.select({
       id: revisionResources.id,
@@ -46462,7 +47301,7 @@ var RevisionHubService = class {
       moduleCode: modules.code,
       moduleName: modules.titleFr,
       yearLevel: modules.studyYear
-    }).from(revisionResources).innerJoin(modules, eq28(revisionResources.moduleId, modules.id)).where(and19(...conditions)).orderBy(asc12(revisionResources.chapterOrder), asc12(revisionResources.title)).limit(12).all();
+    }).from(revisionResources).innerJoin(modules, eq29(revisionResources.moduleId, modules.id)).where(and20(...conditions)).orderBy(asc13(revisionResources.chapterOrder), asc13(revisionResources.title)).limit(12).all();
     return {
       results: rows.map((r) => ({
         id: r.id,
@@ -46487,7 +47326,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq28(revisionResources.id, parsed.data.resourceId)).get();
+    const resource = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq29(revisionResources.id, parsed.data.resourceId)).get();
     if (!resource) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
@@ -46525,39 +47364,39 @@ var RevisionHubService = class {
       );
     }
     const { moduleId, resourceId, mode, limit } = parsed.data;
-    const baseConditions = [eq28(questions.status, "published")];
-    if (moduleId) baseConditions.push(eq28(questions.moduleId, moduleId));
-    if (resourceId) baseConditions.push(eq28(questions.resourceId, resourceId));
+    const baseConditions = [eq29(questions.status, "published")];
+    if (moduleId) baseConditions.push(eq29(questions.moduleId, moduleId));
+    if (resourceId) baseConditions.push(eq29(questions.resourceId, resourceId));
     let rows;
     if (mode === "errors") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
-        and19(
-          eq28(userQuestionState.questionId, questions.id),
-          eq28(userQuestionState.userId, userId)
+        and20(
+          eq29(userQuestionState.questionId, questions.id),
+          eq29(userQuestionState.userId, userId)
         )
-      ).where(and19(...baseConditions, sql11`${userQuestionState.wrongCount} > 0`)).orderBy(desc19(userQuestionState.wrongCount), desc19(userQuestionState.lastAttemptAt)).limit(limit).all();
+      ).where(and20(...baseConditions, sql12`${userQuestionState.wrongCount} > 0`)).orderBy(desc20(userQuestionState.wrongCount), desc20(userQuestionState.lastAttemptAt)).limit(limit).all();
     } else if (mode === "bookmarks") {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).innerJoin(
         userQuestionState,
-        and19(
-          eq28(userQuestionState.questionId, questions.id),
-          eq28(userQuestionState.userId, userId)
+        and20(
+          eq29(userQuestionState.questionId, questions.id),
+          eq29(userQuestionState.userId, userId)
         )
-      ).where(and19(...baseConditions, eq28(userQuestionState.isBookmarked, true))).orderBy(desc19(userQuestionState.lastAttemptAt), desc19(questions.updatedAt)).limit(limit).all();
+      ).where(and20(...baseConditions, eq29(userQuestionState.isBookmarked, true))).orderBy(desc20(userQuestionState.lastAttemptAt), desc20(questions.updatedAt)).limit(limit).all();
     } else {
       rows = await this.conn.db.select({ question: questions, state: userQuestionState }).from(questions).leftJoin(
         userQuestionState,
-        and19(
-          eq28(userQuestionState.questionId, questions.id),
-          eq28(userQuestionState.userId, userId)
+        and20(
+          eq29(userQuestionState.questionId, questions.id),
+          eq29(userQuestionState.userId, userId)
         )
-      ).where(and19(...baseConditions)).orderBy(asc12(questions.createdAt)).limit(limit).all();
+      ).where(and20(...baseConditions)).orderBy(asc13(questions.createdAt)).limit(limit).all();
     }
     const qIds = rows.map((r) => r.question.id);
     const optionsByQuestion = /* @__PURE__ */ new Map();
     if (qIds.length > 0) {
-      const optionRows = await this.conn.db.select().from(questionOptions).where(inArray20(questionOptions.questionId, qIds)).orderBy(asc12(questionOptions.sortOrder), asc12(questionOptions.label)).all();
+      const optionRows = await this.conn.db.select().from(questionOptions).where(inArray21(questionOptions.questionId, qIds)).orderBy(asc13(questionOptions.sortOrder), asc13(questionOptions.label)).all();
       for (const opt of optionRows) {
         const list = optionsByQuestion.get(opt.questionId) ?? [];
         list.push(opt);
@@ -46596,12 +47435,12 @@ var RevisionHubService = class {
   }
   async toggleBookmark(userId, questionId) {
     await ensureRevisionHubSchema(this.conn);
-    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq28(questions.id, questionId)).get();
+    const question = await this.conn.db.select({ id: questions.id }).from(questions).where(eq29(questions.id, questionId)).get();
     if (!question) {
       throw new RevisionHubError("Question not found", 404, "QUESTION_NOT_FOUND");
     }
     const existing = await this.conn.db.select().from(userQuestionState).where(
-      and19(eq28(userQuestionState.userId, userId), eq28(userQuestionState.questionId, questionId))
+      and20(eq29(userQuestionState.userId, userId), eq29(userQuestionState.questionId, questionId))
     ).get();
     const nextBookmarked = !Boolean(existing?.isBookmarked);
     await this.conn.db.insert(userQuestionState).values({
@@ -46635,7 +47474,7 @@ var RevisionHubService = class {
     }
     const data = parsed.data;
     const code = (data.code ?? data.slug).toUpperCase();
-    const id = `mod-${crypto29.randomUUID()}`;
+    const id = `mod-${crypto30.randomUUID()}`;
     const semCols = semesterToColumns(data.semester);
     try {
       await this.conn.db.insert(modules).values({
@@ -46665,7 +47504,7 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const created = await this.conn.db.select().from(modules).where(eq28(modules.id, id)).get();
+    const created = await this.conn.db.select().from(modules).where(eq29(modules.id, id)).get();
     return formatModuleDto(created);
   }
   async adminUpdateModule(moduleId, input) {
@@ -46678,7 +47517,7 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(modules).where(eq28(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select().from(modules).where(eq29(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
@@ -46706,7 +47545,7 @@ var RevisionHubService = class {
     if (data.hoursTd !== void 0) updates.hoursTd = data.hoursTd;
     if (data.sortOrder !== void 0) updates.sortOrder = data.sortOrder;
     try {
-      await this.conn.db.update(modules).set(updates).where(eq28(modules.id, moduleId)).run();
+      await this.conn.db.update(modules).set(updates).where(eq29(modules.id, moduleId)).run();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "");
       if (/unique constraint|sqlite_constraint_unique/i.test(msg)) {
@@ -46718,16 +47557,16 @@ var RevisionHubService = class {
       }
       throw err;
     }
-    const updated = await this.conn.db.select().from(modules).where(eq28(modules.id, moduleId)).get();
+    const updated = await this.conn.db.select().from(modules).where(eq29(modules.id, moduleId)).get();
     return formatModuleDto(updated);
   }
   async adminDeleteModule(moduleId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, moduleId)).get();
+    const existing = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, moduleId)).get();
     if (!existing) {
       throw new RevisionHubError("Module not found", 404, "MODULE_NOT_FOUND");
     }
-    await this.conn.db.delete(modules).where(eq28(modules.id, moduleId)).run();
+    await this.conn.db.delete(modules).where(eq29(modules.id, moduleId)).run();
     return { deleted: true, id: moduleId };
   }
   async adminCreateResource(input) {
@@ -46741,13 +47580,13 @@ var RevisionHubService = class {
       );
     }
     const data = parsed.data;
-    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, data.moduleId)).get();
+    const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, data.moduleId)).get();
     if (!mod) {
       throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
     }
     const parsedFile = safeParseDrive(data.fileUrl, "fileUrl");
     const parsedCorrection = data.correctionUrl && data.correctionUrl.trim().length > 0 ? safeParseDrive(data.correctionUrl, "correctionUrl") : null;
-    const id = `rres-${crypto29.randomUUID()}`;
+    const id = `rres-${crypto30.randomUUID()}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await this.conn.db.insert(revisionResources).values({
       id,
@@ -46770,7 +47609,7 @@ var RevisionHubService = class {
       createdAt: nowIso,
       updatedAt: nowIso
     }).run();
-    const created = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, id)).get();
+    const created = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, id)).get();
     return created;
   }
   async adminUpdateResource(resourceId, input) {
@@ -46783,13 +47622,13 @@ var RevisionHubService = class {
         "VALIDATION_ERROR"
       );
     }
-    const existing = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
     const data = parsed.data;
     if (data.moduleId !== void 0) {
-      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq28(modules.id, data.moduleId)).get();
+      const mod = await this.conn.db.select({ id: modules.id }).from(modules).where(eq29(modules.id, data.moduleId)).get();
       if (!mod) {
         throw new RevisionHubError("Target module not found", 404, "MODULE_NOT_FOUND");
       }
@@ -46823,17 +47662,17 @@ var RevisionHubService = class {
     if (data.isExternalShared !== void 0) updates.isExternalShared = data.isExternalShared;
     if (data.summaryMd !== void 0) updates.summaryMd = data.summaryMd;
     if (data.isPublished !== void 0) updates.isPublished = data.isPublished;
-    await this.conn.db.update(revisionResources).set(updates).where(eq28(revisionResources.id, resourceId)).run();
-    const updated = await this.conn.db.select().from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
+    await this.conn.db.update(revisionResources).set(updates).where(eq29(revisionResources.id, resourceId)).run();
+    const updated = await this.conn.db.select().from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
     return updated;
   }
   async adminDeleteResource(resourceId) {
     await ensureRevisionHubSchema(this.conn);
-    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq28(revisionResources.id, resourceId)).get();
+    const existing = await this.conn.db.select({ id: revisionResources.id }).from(revisionResources).where(eq29(revisionResources.id, resourceId)).get();
     if (!existing) {
       throw new RevisionHubError("Revision resource not found", 404, "RESOURCE_NOT_FOUND");
     }
-    await this.conn.db.delete(revisionResources).where(eq28(revisionResources.id, resourceId)).run();
+    await this.conn.db.delete(revisionResources).where(eq29(revisionResources.id, resourceId)).run();
     return { deleted: true, id: resourceId };
   }
   async adminSyncExistingContent() {
@@ -46861,7 +47700,7 @@ function handleError(res, err, label) {
   console.error(`[revision-hub ${label}]`, err instanceof Error ? err.message : String(err));
   res.status(500).json({ error: "Internal server error" });
 }
-var yearQuerySchema = z26.coerce.number().int().min(1).max(6).default(2);
+var yearQuerySchema = z27.coerce.number().int().min(1).max(6).default(2);
 function createRevisionHubRouter(conn) {
   const router = Router();
   const service = new RevisionHubService(conn);
@@ -47055,6 +47894,98 @@ function createRevisionHubRouter(conn) {
   return router;
 }
 
+// src/server/routes/studio-publication-routes.ts
+import { Router as Router2 } from "express";
+function asyncHandler2(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+function handleError2(res, err, label) {
+  if (err instanceof StudioPublicationError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  console.error(`[studio-publications ${label}]`, err instanceof Error ? err.message : String(err));
+  res.status(500).json({ error: "Internal server error" });
+}
+function createStudioPublicationRouter(conn) {
+  const router = Router2();
+  const service = new StudioPublicationService(conn);
+  router.get(
+    "/revision/resources/:resourceId/summary",
+    requireAuth,
+    asyncHandler2(async (req, res) => {
+      try {
+        const includeUnpublished = req.currentUser.role === "admin";
+        const result = await service.getPublishedSummaryForResource(
+          String(req.params.resourceId),
+          includeUnpublished
+        );
+        res.json(result);
+      } catch (err) {
+        handleError2(res, err, "get-chapter-summary");
+      }
+    })
+  );
+  router.get(
+    "/admin/studio/resources/search",
+    requirePermission("admin:console"),
+    asyncHandler2(async (req, res) => {
+      try {
+        const result = await service.searchResources(req.query);
+        res.json(result);
+      } catch (err) {
+        handleError2(res, err, "admin-search-resources");
+      }
+    })
+  );
+  router.get(
+    "/admin/studio/artifacts/:artifactId/publications",
+    requirePermission("admin:console"),
+    asyncHandler2(async (req, res) => {
+      try {
+        const result = await service.getArtifactPublications(
+          String(req.params.artifactId),
+          req.currentUser.id
+        );
+        res.json(result);
+      } catch (err) {
+        handleError2(res, err, "admin-artifact-publications");
+      }
+    })
+  );
+  router.post(
+    "/admin/studio/artifacts/:artifactId/publish",
+    requirePermission("admin:console"),
+    asyncHandler2(async (req, res) => {
+      try {
+        const result = await service.publishArtifact(
+          String(req.params.artifactId),
+          req.currentUser.id,
+          req.body
+        );
+        res.status(200).json(result);
+      } catch (err) {
+        handleError2(res, err, "admin-publish-artifact");
+      }
+    })
+  );
+  router.delete(
+    "/admin/studio/publications/:id",
+    requirePermission("admin:console"),
+    asyncHandler2(async (req, res) => {
+      try {
+        const result = await service.unpublish(String(req.params.id));
+        res.json(result);
+      } catch (err) {
+        handleError2(res, err, "admin-unpublish");
+      }
+    })
+  );
+  return router;
+}
+
 // src/server/routes/subscription-routes.ts
 import express2 from "express";
 function asyncRoute(handler2) {
@@ -47062,7 +47993,7 @@ function asyncRoute(handler2) {
     Promise.resolve(handler2(req, res, next)).catch(next);
   };
 }
-function handleError2(res, err, fallbackLabel) {
+function handleError3(res, err, fallbackLabel) {
   if (err instanceof SubscriptionError) {
     res.status(err.statusCode).json({ error: err.message, code: err.code });
     return;
@@ -47084,7 +48015,7 @@ function createSubscriptionRouter(conn, options) {
         res.setHeader("Cache-Control", "no-store");
         res.json(status);
       } catch (err) {
-        handleError2(res, err, "status failed");
+        handleError3(res, err, "status failed");
       }
     })
   );
@@ -47106,7 +48037,7 @@ function createSubscriptionRouter(conn, options) {
         const result = await service.createOrUpdatePendingRequest(userId, req.body);
         res.status(result.updatedExisting ? 200 : 201).json(result);
       } catch (err) {
-        handleError2(res, err, "create request failed");
+        handleError3(res, err, "create request failed");
       }
     })
   );
@@ -47122,7 +48053,7 @@ function createSubscriptionRouter(conn, options) {
         res.setHeader("Cache-Control", "no-store");
         res.json({ requests });
       } catch (err) {
-        handleError2(res, err, "admin list requests failed");
+        handleError3(res, err, "admin list requests failed");
       }
     })
   );
@@ -47136,7 +48067,7 @@ function createSubscriptionRouter(conn, options) {
         res.setHeader("Cache-Control", "no-store");
         res.json({ users: usersList });
       } catch (err) {
-        handleError2(res, err, "admin search users failed");
+        handleError3(res, err, "admin search users failed");
       }
     })
   );
@@ -47160,7 +48091,7 @@ function createSubscriptionRouter(conn, options) {
         const result = await service.approveRequest(requestId, adminId, req.body);
         res.json(result);
       } catch (err) {
-        handleError2(res, err, "approve request failed");
+        handleError3(res, err, "approve request failed");
       }
     })
   );
@@ -47184,7 +48115,7 @@ function createSubscriptionRouter(conn, options) {
         const request = await service.rejectRequest(requestId, adminId, req.body);
         res.json({ request });
       } catch (err) {
-        handleError2(res, err, "reject request failed");
+        handleError3(res, err, "reject request failed");
       }
     })
   );
@@ -47208,7 +48139,7 @@ function createSubscriptionRouter(conn, options) {
         const user = await service.setUserPlanDirect(targetUserId, adminId, req.body);
         res.json({ user });
       } catch (err) {
-        handleError2(res, err, "direct plan update failed");
+        handleError3(res, err, "direct plan update failed");
       }
     })
   );
@@ -47332,6 +48263,7 @@ async function createApiApp(conn, options) {
   );
   app.use("/api", attachCurrentUser(authService));
   app.use("/api/studio", createStudyStudioRouter(conn, options?.nowProvider));
+  app.use("/api", createStudioPublicationRouter(conn));
   app.use("/api", createRevisionHubRouter(conn));
   app.use("/api", createSubscriptionRouter(conn, { nowProvider: options?.nowProvider }));
   app.get(
@@ -47478,7 +48410,7 @@ async function createApiApp(conn, options) {
         return;
       }
       await ensureAuthAndContactSchema(conn);
-      const id = `msg-${crypto30.randomUUID()}`;
+      const id = `msg-${crypto31.randomUUID()}`;
       const userId = req.currentUser?.id ?? null;
       await conn.db.insert(contactMessages).values({
         id,
@@ -48156,9 +49088,9 @@ async function createApiApp(conn, options) {
       res.json(result);
     })
   );
-  const aiSolveBodySchema = z27.object({
-    studentAttempt: z27.string().trim().max(4e3).optional().nullable(),
-    studentAttemptImageDataUrl: z27.string().trim().max(28e5).optional().nullable()
+  const aiSolveBodySchema = z28.object({
+    studentAttempt: z28.string().trim().max(4e3).optional().nullable(),
+    studentAttemptImageDataUrl: z28.string().trim().max(28e5).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-solve",
@@ -48197,16 +49129,16 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const aiChatBodySchema = z27.object({
-    message: z27.string().trim().min(1).max(2e3),
-    history: z27.array(
-      z27.object({
-        role: z27.enum(["user", "assistant"]),
-        content: z27.string().trim().min(1).max(2500)
+  const aiChatBodySchema = z28.object({
+    message: z28.string().trim().min(1).max(2e3),
+    history: z28.array(
+      z28.object({
+        role: z28.enum(["user", "assistant"]),
+        content: z28.string().trim().min(1).max(2500)
       })
     ).max(10).optional(),
-    canonicalSolution: z27.string().trim().max(8e3).optional().nullable(),
-    studentAttempt: z27.string().trim().max(4e3).optional().nullable()
+    canonicalSolution: z28.string().trim().max(8e3).optional().nullable(),
+    studentAttempt: z28.string().trim().max(4e3).optional().nullable()
   });
   app.post(
     "/api/questions/:id/ai-chat",
@@ -50122,8 +51054,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const roleAssignSchema = z27.object({
-    role: z27.enum(["student", "moderator", "admin"])
+  const roleAssignSchema = z28.object({
+    role: z28.enum(["student", "moderator", "admin"])
   });
   app.patch(
     "/api/admin/users/:id/role",
@@ -50156,9 +51088,9 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userStatusSchema = z27.object({
-    isActive: z27.boolean(),
-    reason: z27.string().trim().max(300).optional()
+  const userStatusSchema = z28.object({
+    isActive: z28.boolean(),
+    reason: z28.string().trim().max(300).optional()
   });
   app.patch(
     "/api/admin/users/:id/status",
@@ -50192,8 +51124,8 @@ async function createApiApp(conn, options) {
       }
     })
   );
-  const userPlanSchema = z27.object({
-    plan: z27.enum(["free", "pro"])
+  const userPlanSchema = z28.object({
+    plan: z28.enum(["free", "pro"])
   });
   app.patch(
     "/api/admin/users/:id/plan",

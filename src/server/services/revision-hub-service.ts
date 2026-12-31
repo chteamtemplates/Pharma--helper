@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { parseGoogleDriveUrl } from '../../lib/googleDriveUrl';
 import type { DatabaseConnection } from '../db/client';
 import {
+  chapterPublishedSummaries,
   modules,
   questionOptions,
   questions,
@@ -11,6 +12,7 @@ import {
   userQuestionState,
   userResourceProgress,
 } from '../db/schema';
+import { ensurePublicationSchema } from './studio-publication-service';
 import { sortRevisionResourcesByTab } from '../../lib/revisionSort';
 import {
   syncExistingContentToRevisionHub,
@@ -562,18 +564,46 @@ export class RevisionHubService {
       { status: 'todo' | 'done'; lastOpenedAt: string | null; completedAt: string | null }
     >();
     const linkedQuestionCountMap = new Map<string, number>();
+    const publishedSummaryMap = new Map<string, 'mix' | 'fr' | 'ar' | 'en'>();
 
     if (resourceIds.length > 0) {
-      const progressRows = await this.conn.db
-        .select()
-        .from(userResourceProgress)
-        .where(
-          and(
-            eq(userResourceProgress.userId, userId),
-            inArray(userResourceProgress.resourceId, resourceIds)
+      await ensurePublicationSchema(this.conn);
+
+      const [progressRows, qCounts, summaryRows] = await Promise.all([
+        this.conn.db
+          .select()
+          .from(userResourceProgress)
+          .where(
+            and(
+              eq(userResourceProgress.userId, userId),
+              inArray(userResourceProgress.resourceId, resourceIds)
+            )
           )
-        )
-        .all();
+          .all(),
+        this.conn.db
+          .select({
+            resourceId: questions.resourceId,
+            count: sql<number>`count(*)`,
+          })
+          .from(questions)
+          .where(
+            and(
+              inArray(questions.resourceId, resourceIds),
+              eq(questions.status, 'published')
+            )
+          )
+          .groupBy(questions.resourceId)
+          .all(),
+        this.conn.db
+          .select({
+            resourceId: chapterPublishedSummaries.resourceId,
+            language: chapterPublishedSummaries.language,
+          })
+          .from(chapterPublishedSummaries)
+          .where(inArray(chapterPublishedSummaries.resourceId, resourceIds))
+          .all(),
+      ]);
+
       for (const row of progressRows) {
         progressMap.set(row.resourceId, {
           status: row.status === 'done' ? 'done' : 'todo',
@@ -581,25 +611,13 @@ export class RevisionHubService {
           completedAt: row.completedAt ?? null,
         });
       }
-
-      const qCounts = await this.conn.db
-        .select({
-          resourceId: questions.resourceId,
-          count: sql<number>`count(*)`,
-        })
-        .from(questions)
-        .where(
-          and(
-            inArray(questions.resourceId, resourceIds),
-            eq(questions.status, 'published')
-          )
-        )
-        .groupBy(questions.resourceId)
-        .all();
       for (const row of qCounts) {
         if (row.resourceId) {
           linkedQuestionCountMap.set(row.resourceId, Number(row.count));
         }
+      }
+      for (const row of summaryRows) {
+        publishedSummaryMap.set(row.resourceId, row.language);
       }
     }
 
@@ -629,6 +647,8 @@ export class RevisionHubService {
         completedAt: string | null;
       };
       linkedQuestionCount: number;
+      hasPublishedSummary: boolean;
+      summaryLanguage: 'mix' | 'fr' | 'ar' | 'en' | null;
     };
 
     const grouped: Record<
@@ -673,6 +693,8 @@ export class RevisionHubService {
         updatedAt: r.updatedAt,
         progress: prog,
         linkedQuestionCount: linkedQuestionCountMap.get(r.id) ?? 0,
+        hasPublishedSummary: publishedSummaryMap.has(r.id),
+        summaryLanguage: publishedSummaryMap.get(r.id) ?? null,
       });
     }
 

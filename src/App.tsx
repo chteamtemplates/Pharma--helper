@@ -401,6 +401,7 @@ function PharmaHelperRoot() {
             onNavigate={navigate}
             onOpenPracticeTarget={handlePracticeTargetFromAnalytics}
             onOpenExamTarget={(target) => handleExamTarget({ ...target, chapterId: null })}
+            onStartPracticeQuestions={handleRetryIncorrectFromExam}
             onOpenClassicSrs={() => setShowClassicRevisionSrs(true)}
           />
         )
