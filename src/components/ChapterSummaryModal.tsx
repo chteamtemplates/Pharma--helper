@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { Compass, Lightbulb, Loader2, Sparkles } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { apiFetch, ApiClientError } from '../lib/api';
+import { detectTextDirection } from '../lib/bidi';
+import { BidiText } from './BidiText';
 import { Dialog, DialogContent } from './ui/dialog';
 import type { PublishLanguage, PublishSummaryPayload } from './StudioPublishModal';
 
@@ -67,8 +69,6 @@ export function ChapterSummaryModal({
     };
   }, [resourceId, t]);
 
-  const isRtl = data ? data.language === 'ar' || data.language === 'mix' : false;
-
   return (
     <Dialog
       open={Boolean(resourceId)}
@@ -97,7 +97,7 @@ export function ChapterSummaryModal({
             {t('studioPublish.noPublishedSummaryYet')}
           </div>
         ) : (
-          <article dir={isRtl ? 'rtl' : 'ltr'} className="space-y-4">
+          <article className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--ph-border)]">
               <div className="inline-flex items-center gap-1.5 rounded-md border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ph-primary-text)]">
                 <Sparkles className="h-3.5 w-3.5" />
@@ -114,22 +114,31 @@ export function ChapterSummaryModal({
             {data.payload ? (
               <>
                 <div className="rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-4 sm:p-5 space-y-2.5">
-                  <h3 className="text-lg font-bold tracking-tight text-[var(--ph-text)] leading-snug">
-                    {data.payload.hookTitle}
+                  <h3
+                    dir={detectTextDirection(data.payload.hookTitle)}
+                    className="text-start text-lg font-bold tracking-tight text-[var(--ph-text)] leading-snug"
+                  >
+                    <BidiText text={data.payload.hookTitle} />
                   </h3>
-                  <p className="text-sm leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap">
-                    {data.payload.storyIntro}
+                  <p
+                    dir={detectTextDirection(data.payload.storyIntro)}
+                    className="text-start text-sm leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap"
+                  >
+                    <BidiText text={data.payload.storyIntro} />
                   </p>
                 </div>
 
                 <div className="rounded-xl border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]/70 p-4 flex items-start gap-3">
                   <Compass className="h-5 w-5 shrink-0 mt-0.5 text-[var(--ph-primary-text)]" />
-                  <div className="space-y-1 min-w-0">
+                  <div className="space-y-1 min-w-0 flex-1">
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-primary-text)]">
                       {t('studioPublish.summaryBigPicture')}
                     </h4>
-                    <p className="text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-                      {data.payload.bigPicture}
+                    <p
+                      dir={detectTextDirection(data.payload.bigPicture)}
+                      className="text-start text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+                    >
+                      <BidiText text={data.payload.bigPicture} />
                     </p>
                   </div>
                 </div>
@@ -140,14 +149,20 @@ export function ChapterSummaryModal({
                   </h4>
                   <ul className="space-y-2.5">
                     {data.payload.keyTakeaways.map((point, idx) => (
-                      <li key={idx} className="flex items-start gap-2.5 text-sm text-[var(--ph-text)]">
+                      <li
+                        key={idx}
+                        dir={detectTextDirection(point)}
+                        className="flex items-start gap-2.5 text-sm text-[var(--ph-text)]"
+                      >
                         <span
                           dir="ltr"
                           className="inline-flex h-5 w-5 shrink-0 mt-0.5 items-center justify-center rounded bg-[var(--ph-primary-soft)] text-[11px] font-semibold text-[var(--ph-primary-text)] tabular-nums"
                         >
                           {idx + 1}
                         </span>
-                        <span className="leading-relaxed min-w-0">{point}</span>
+                        <span className="leading-relaxed min-w-0 flex-1 text-start">
+                          <BidiText text={point} />
+                        </span>
                       </li>
                     ))}
                   </ul>
@@ -155,12 +170,15 @@ export function ChapterSummaryModal({
 
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex items-start gap-3">
                   <Lightbulb className="h-5 w-5 shrink-0 mt-0.5 text-emerald-500" />
-                  <div className="space-y-1 min-w-0">
+                  <div className="space-y-1 min-w-0 flex-1">
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
                       {t('studioPublish.summaryWhyItMatters')}
                     </h4>
-                    <p className="text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-                      {data.payload.whyItMatters}
+                    <p
+                      dir={detectTextDirection(data.payload.whyItMatters)}
+                      className="text-start text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+                    >
+                      <BidiText text={data.payload.whyItMatters} />
                     </p>
                   </div>
                 </div>
@@ -172,22 +190,36 @@ export function ChapterSummaryModal({
                   const trimmed = line.trim();
                   if (!trimmed) return null;
                   if (trimmed.startsWith('## ')) {
+                    const headingText = trimmed.slice(3);
                     return (
-                      <h3 key={i} className="text-base font-bold text-[var(--ph-text)] pt-1">
-                        {trimmed.slice(3)}
+                      <h3
+                        key={i}
+                        dir={detectTextDirection(headingText)}
+                        className="text-start text-base font-bold text-[var(--ph-text)] pt-1"
+                      >
+                        <BidiText text={headingText} />
                       </h3>
                     );
                   }
                   if (trimmed.startsWith('### ')) {
+                    const subHeadingText = trimmed.slice(4);
                     return (
-                      <h4 key={i} className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-primary-text)] pt-2">
-                        {trimmed.slice(4)}
+                      <h4
+                        key={i}
+                        dir={detectTextDirection(subHeadingText)}
+                        className="text-start text-xs font-semibold uppercase tracking-wide text-[var(--ph-primary-text)] pt-2"
+                      >
+                        <BidiText text={subHeadingText} />
                       </h4>
                     );
                   }
                   return (
-                    <p key={i} className="leading-relaxed text-[var(--ph-text-muted)]">
-                      {trimmed}
+                    <p
+                      key={i}
+                      dir={detectTextDirection(trimmed)}
+                      className="text-start leading-relaxed text-[var(--ph-text-muted)]"
+                    >
+                      <BidiText text={trimmed} />
                     </p>
                   );
                 })}

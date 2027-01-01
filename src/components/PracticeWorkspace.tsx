@@ -53,6 +53,7 @@ import {
   formatSessionDuration,
 } from '../lib/mathMarkdownNormalizer';
 import { formatCleanQuestionExplanation } from '../lib/questionDiagramHelpers';
+import { detectTextDirection } from '../lib/bidi';
 import { QuestionDiagramViewer } from './QuestionDiagramViewer';
 import { QuickReportDialog } from './QuickReportDialog';
 import { QuestionAiTutorPanel } from './QuestionAiTutorPanel';
@@ -1713,7 +1714,10 @@ export function PracticeWorkspace({
                   />
                   <RichMathText
                     content={currentItem.question.stem}
-                    dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                    dir={detectTextDirection(
+                      currentItem.question.stem,
+                      currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                    )}
                     className="text-base sm:text-lg font-medium"
                   />
                   <p className="text-xs text-[var(--ph-text-muted)]">
@@ -1733,7 +1737,10 @@ export function PracticeWorkspace({
                     <TextArea
                       ref={qrocTextareaRef}
                       id="prac-qroc-answer"
-                      dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                      dir={detectTextDirection(
+                        currentItem.answeredAt ? currentItem.studentAnswerText : draftQrocAnswer,
+                        currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                      )}
                       rows={4}
                       disabled={Boolean(currentItem.answeredAt) || submitting}
                       value={
@@ -1852,7 +1859,10 @@ export function PracticeWorkspace({
                                 qrocRevealMap[currentItem.id]!.modelAnswer.trim() ||
                                 t('practice.qrocEmptyModelAnswerNotice')
                               }
-                              dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                              dir={detectTextDirection(
+                                qrocRevealMap[currentItem.id]!.modelAnswer,
+                                currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                              )}
                               className="text-sm font-medium"
                             />
                           </div>
@@ -1884,7 +1894,12 @@ export function PracticeWorkspace({
                                 content={formatCleanQuestionExplanation(
                                   qrocRevealMap[currentItem.id]!.explanation
                                 )}
-                                dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                                dir={detectTextDirection(
+                                  formatCleanQuestionExplanation(
+                                    qrocRevealMap[currentItem.id]!.explanation
+                                  ),
+                                  currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                                )}
                                 className="text-sm"
                               />
                             </div>
@@ -2002,14 +2017,22 @@ export function PracticeWorkspace({
                           </span>
 
                           <span
-                            dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                            dir={detectTextDirection(
+                              opt.optionText,
+                              currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                            )}
                             className="flex-1 text-sm leading-relaxed flex items-baseline gap-1.5"
                           >
-                            <strong className="font-mono-tabular shrink-0">{opt.label}.</strong>
+                            <strong dir="ltr" className="font-mono-tabular shrink-0">
+                              {opt.label}.
+                            </strong>
                             <RichMathText
                               inline
                               content={opt.optionText}
-                              dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                              dir={detectTextDirection(
+                                opt.optionText,
+                                currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                              )}
                               className="text-sm"
                             />
                           </span>
@@ -2113,7 +2136,10 @@ export function PracticeWorkspace({
                                 currentItem.modelAnswer?.trim() ||
                                 t('practice.qrocEmptyModelAnswerNotice')
                               }
-                              dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                              dir={detectTextDirection(
+                                currentItem.modelAnswer,
+                                currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                              )}
                               className="text-sm font-medium"
                             />
                           </div>
@@ -2145,7 +2171,10 @@ export function PracticeWorkspace({
                           formatCleanQuestionExplanation(currentItem.explanation) ||
                           t('practice.noExplanation')
                         }
-                        dir={currentItem.question.language === 'ar' ? 'rtl' : 'ltr'}
+                        dir={detectTextDirection(
+                          formatCleanQuestionExplanation(currentItem.explanation),
+                          currentItem.question.language === 'ar' ? 'rtl' : 'ltr'
+                        )}
                         className="text-sm"
                       />
                     </div>
@@ -2453,7 +2482,10 @@ export function PracticeWorkspace({
                       </div>
                       <RichMathText
                         content={entry.question.stem}
-                        dir={entry.question.language === 'ar' ? 'rtl' : 'ltr'}
+                        dir={detectTextDirection(
+                          entry.question.stem,
+                          entry.question.language === 'ar' ? 'rtl' : 'ltr'
+                        )}
                         className="text-sm font-medium"
                       />
                     </div>
@@ -2537,7 +2569,10 @@ export function PracticeWorkspace({
                       </div>
                       <RichMathText
                         content={entry.question.stem}
-                        dir={entry.question.language === 'ar' ? 'rtl' : 'ltr'}
+                        dir={detectTextDirection(
+                          entry.question.stem,
+                          entry.question.language === 'ar' ? 'rtl' : 'ltr'
+                        )}
                         className="text-sm font-medium"
                       />
                       {entry.note ? (
@@ -2665,7 +2700,10 @@ function AttemptCorrectionCard({
           />
           <RichMathText
             content={item.question.stem}
-            dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+            dir={detectTextDirection(
+              item.question.stem,
+              item.question.language === 'ar' ? 'rtl' : 'ltr'
+            )}
             className="text-sm font-semibold"
           />
         </div>
@@ -2719,7 +2757,10 @@ function AttemptCorrectionCard({
             </p>
             <RichMathText
               content={item.studentAnswerText?.trim() || t('practice.qrocNoWrittenAnswer')}
-              dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+              dir={detectTextDirection(
+                item.studentAnswerText,
+                item.question.language === 'ar' ? 'rtl' : 'ltr'
+              )}
               className="text-xs"
             />
           </div>
@@ -2743,7 +2784,10 @@ function AttemptCorrectionCard({
                   content={
                     item.modelAnswer?.trim() || t('practice.qrocEmptyModelAnswerNotice')
                   }
-                  dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+                  dir={detectTextDirection(
+                    item.modelAnswer,
+                    item.question.language === 'ar' ? 'rtl' : 'ltr'
+                  )}
                   className="text-xs"
                 />
                 {item.keywords && item.keywords.length > 0 ? (
@@ -2773,14 +2817,22 @@ function AttemptCorrectionCard({
                 }`}
               >
                 <span
-                  dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+                  dir={detectTextDirection(
+                    opt.optionText,
+                    item.question.language === 'ar' ? 'rtl' : 'ltr'
+                  )}
                   className="flex items-baseline gap-1.5 min-w-0"
                 >
-                  <strong className="font-mono-tabular shrink-0">{opt.label}.</strong>
+                  <strong dir="ltr" className="font-mono-tabular shrink-0">
+                    {opt.label}.
+                  </strong>
                   <RichMathText
                     inline
                     content={opt.optionText}
-                    dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+                    dir={detectTextDirection(
+                      opt.optionText,
+                      item.question.language === 'ar' ? 'rtl' : 'ltr'
+                    )}
                     className="text-xs"
                   />
                 </span>
@@ -2808,7 +2860,10 @@ function AttemptCorrectionCard({
           <strong className="text-[var(--ph-text)]">{t('practice.explanationLabel')}:</strong>
           <RichMathText
             content={formatCleanQuestionExplanation(item.explanation) || t('practice.noExplanation')}
-            dir={item.question.language === 'ar' ? 'rtl' : 'ltr'}
+            dir={detectTextDirection(
+              formatCleanQuestionExplanation(item.explanation),
+              item.question.language === 'ar' ? 'rtl' : 'ltr'
+            )}
             className="text-xs"
           />
         </div>

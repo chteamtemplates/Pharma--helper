@@ -19,6 +19,8 @@ import {
   localizeModuleName,
   localizeResourceType,
 } from '../lib/i18nFormat';
+import { detectTextDirection } from '../lib/bidi';
+import { BidiText } from './BidiText';
 import { Button } from './ui/button';
 import { Dialog, DialogContent } from './ui/dialog';
 
@@ -457,8 +459,6 @@ export function StudioPublishModal({
     }
   }
 
-  const isSummaryRtl = language === 'ar' || language === 'mix';
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -683,10 +683,10 @@ export function StudioPublishModal({
                             </div>
                             {!isEditing ? (
                               <p
-                                dir="auto"
-                                className="text-sm font-medium text-[var(--ph-text)] leading-snug"
+                                dir={detectTextDirection(item.question)}
+                                className="text-start text-sm font-medium text-[var(--ph-text)] leading-snug"
                               >
-                                {item.question}
+                                <BidiText text={item.question} />
                               </p>
                             ) : null}
                           </div>
@@ -768,6 +768,7 @@ export function StudioPublishModal({
                               return (
                                 <div
                                   key={optIdx}
+                                  dir={detectTextDirection(opt)}
                                   className={`flex items-start gap-1.5 rounded-md border px-2 py-1 text-xs ${
                                     isCorrect
                                       ? 'border-emerald-500/40 bg-emerald-500/10 text-[var(--ph-text)] font-medium'
@@ -777,21 +778,20 @@ export function StudioPublishModal({
                                   <span dir="ltr" className="font-bold shrink-0">
                                     {OPTION_LABELS[optIdx]}.
                                   </span>
-                                  <span dir="auto" className="min-w-0 break-words">
-                                    {opt}
+                                  <span className="min-w-0 flex-1 text-start break-words">
+                                    <BidiText text={opt} />
                                   </span>
                                 </div>
                               );
                             })}
                           </div>
-                          <p
-                            dir="auto"
-                            className="text-xs text-[var(--ph-text-muted)] leading-relaxed"
-                          >
+                          <p className="text-xs text-[var(--ph-text-muted)] leading-relaxed">
                             <strong className="text-[var(--ph-text)]">
                               {t('studioPublish.explanationPrefix')}
                             </strong>{' '}
-                            {item.explanation}
+                            <bdi dir={detectTextDirection(item.explanation)}>
+                              <BidiText text={item.explanation} />
+                            </bdi>
                           </p>
                         </div>
                       )}
@@ -810,42 +810,57 @@ export function StudioPublishModal({
                 </div>
               ) : null}
 
-              <div
-                dir={isSummaryRtl ? 'rtl' : 'ltr'}
-                className="max-h-[42dvh] overflow-y-auto rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-4 space-y-3"
-              >
+              <div className="max-h-[42dvh] overflow-y-auto rounded-xl border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-4 space-y-3">
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-[var(--ph-primary-text)] shrink-0" />
-                  <h4 className="text-sm font-bold text-[var(--ph-text)]">
-                    {summaryPayload.hookTitle}
+                  <h4
+                    dir={detectTextDirection(summaryPayload.hookTitle)}
+                    className="min-w-0 flex-1 text-start text-sm font-bold text-[var(--ph-text)]"
+                  >
+                    <BidiText text={summaryPayload.hookTitle} />
                   </h4>
                 </div>
-                <p className="text-xs leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap">
-                  {summaryPayload.storyIntro}
+                <p
+                  dir={detectTextDirection(summaryPayload.storyIntro)}
+                  className="text-start text-xs leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap"
+                >
+                  <BidiText text={summaryPayload.storyIntro} />
                 </p>
                 <div className="rounded-lg border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]/50 p-3 flex items-start gap-2">
                   <Compass className="h-4 w-4 text-[var(--ph-primary-text)] shrink-0 mt-0.5" />
-                  <p className="text-xs leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-                    {summaryPayload.bigPicture}
+                  <p
+                    dir={detectTextDirection(summaryPayload.bigPicture)}
+                    className="min-w-0 flex-1 text-start text-xs leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+                  >
+                    <BidiText text={summaryPayload.bigPicture} />
                   </p>
                 </div>
                 <ul className="space-y-1.5">
                   {summaryPayload.keyTakeaways.map((point, idx) => (
-                    <li key={idx} className="flex items-start gap-2 text-xs text-[var(--ph-text)]">
+                    <li
+                      key={idx}
+                      dir={detectTextDirection(point)}
+                      className="flex items-start gap-2 text-xs text-[var(--ph-text)]"
+                    >
                       <span
                         dir="ltr"
                         className="inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded bg-[var(--ph-primary-soft)] text-[10px] font-bold text-[var(--ph-primary-text)]"
                       >
                         {idx + 1}
                       </span>
-                      <span className="leading-relaxed">{point}</span>
+                      <span className="min-w-0 flex-1 text-start leading-relaxed">
+                        <BidiText text={point} />
+                      </span>
                     </li>
                   ))}
                 </ul>
                 <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 flex items-start gap-2">
                   <Lightbulb className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
-                  <p className="text-xs leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-                    {summaryPayload.whyItMatters}
+                  <p
+                    dir={detectTextDirection(summaryPayload.whyItMatters)}
+                    className="min-w-0 flex-1 text-start text-xs leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+                  >
+                    <BidiText text={summaryPayload.whyItMatters} />
                   </p>
                 </div>
               </div>

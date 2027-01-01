@@ -40,6 +40,8 @@ import {
   localizeModuleName,
   localizeResourceType,
 } from '../lib/i18nFormat';
+import { detectTextDirection } from '../lib/bidi';
+import { BidiText } from './BidiText';
 import { Dialog, DialogContent } from './ui/dialog';
 import { ProUpgradeModal } from './ProUpgradeModal';
 import {
@@ -739,6 +741,9 @@ function syncMindmapAnchors(svg: SVGSVGElement): void {
     const foAttrWidth = Number(fo?.getAttribute('width') ?? Math.max(0, rect.width - foX * 2));
     const foAttrHeight = Number(fo?.getAttribute('height') ?? rect.height);
     const cardEl = (fo?.querySelector<HTMLElement>('div') ?? fo?.firstElementChild) as HTMLElement | null;
+    if (cardEl) {
+      cardEl.setAttribute('dir', detectTextDirection(cardEl.textContent));
+    }
     const foRect = fo?.getBoundingClientRect();
     const cardRect = cardEl?.getBoundingClientRect();
     const scale = foAttrWidth > 0 && foRect && foRect.width > 0 ? foRect.width / foAttrWidth : 1;
@@ -942,7 +947,12 @@ const MindmapViewer = React.memo(function MindmapViewer({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-[var(--ph-text)] truncate">{title}</h3>
+        <h3
+          dir={detectTextDirection(title)}
+          className="text-start text-sm font-semibold text-[var(--ph-text)] truncate"
+        >
+          <BidiText text={title} />
+        </h3>
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -1027,6 +1037,14 @@ const MindmapViewer = React.memo(function MindmapViewer({
             font-weight: 500;
             white-space: nowrap;
             transition: background-color 150ms ease, border-color 150ms ease;
+          }
+          .ph-mindmap-container .markmap-foreign > div[dir="rtl"] {
+            text-align: right;
+            unicode-bidi: isolate;
+          }
+          .ph-mindmap-container .markmap-foreign > div[dir="ltr"] {
+            text-align: left;
+            unicode-bidi: isolate;
           }
           .ph-mindmap-container .markmap-node:hover .markmap-foreign > div {
             background-color: #262f40;
@@ -1126,7 +1144,10 @@ const FlashcardsViewer = React.memo(function FlashcardsViewer({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--ph-primary-text)]">
+          <span
+            dir={detectTextDirection(current.tag)}
+            className="inline-flex items-center rounded-[var(--ph-radius-badge)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--ph-primary-text)]"
+          >
             {current.tag}
           </span>
           <span className="text-xs font-medium text-[var(--ph-text-muted)] tabular-nums">
@@ -1147,7 +1168,6 @@ const FlashcardsViewer = React.memo(function FlashcardsViewer({
         type="button"
         onClick={() => setFlipped((prev) => !prev)}
         aria-pressed={flipped}
-        dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}
         className={`w-full min-h-[240px] rounded-[var(--ph-radius-card)] border p-6 sm:p-8 flex flex-col items-center justify-center text-center gap-4 transition-colors duration-200 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ph-primary)] ${
           flipped
             ? 'border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)]'
@@ -1157,8 +1177,11 @@ const FlashcardsViewer = React.memo(function FlashcardsViewer({
         <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ph-primary-text)]">
           {flipped ? copy.cardBack : copy.cardFront}
         </span>
-        <p className="max-w-2xl text-base sm:text-lg font-medium leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-          {flipped ? current.back : current.front}
+        <p
+          dir={detectTextDirection(flipped ? current.back : current.front)}
+          className="max-w-2xl text-base sm:text-lg font-medium leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+        >
+          <BidiText text={flipped ? current.back : current.front} />
         </p>
         <span className="text-xs text-[var(--ph-text-subtle)]">{copy.tapToFlip}</span>
       </button>
@@ -1281,23 +1304,29 @@ const QuizRunner = React.memo(function QuizRunner({
         </button>
       </div>
 
-      <div className="space-y-4" dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}>
+      <div className="space-y-4">
         {questions.map((q, qIdx) => {
           const selected = answers[qIdx];
           const isAnswered = selected !== undefined;
           const isCorrect = selected === q.correctIndex;
+          const questionDir = detectTextDirection(q.question);
+          const explanationDir = detectTextDirection(q.explanation);
+          const sourceQuoteDir = detectTextDirection(q.sourceQuote);
 
           return (
             <div
               key={qIdx}
               className="rounded-[var(--ph-radius-inner)] border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-4 sm:p-5 space-y-3"
             >
-              <div className="flex items-start gap-2.5">
-                <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--ph-radius-badge)] bg-[var(--ph-primary-soft)] text-xs font-semibold text-[var(--ph-primary-text)] tabular-nums">
+              <div dir={questionDir} className="flex items-start gap-2.5">
+                <span
+                  dir="ltr"
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--ph-radius-badge)] bg-[var(--ph-primary-soft)] text-xs font-semibold text-[var(--ph-primary-text)] tabular-nums"
+                >
                   {qIdx + 1}
                 </span>
-                <p className="text-sm sm:text-[15px] font-medium text-[var(--ph-text)] leading-relaxed">
-                  {q.question}
+                <p className="min-w-0 flex-1 text-start text-sm sm:text-[15px] font-medium text-[var(--ph-text)] leading-relaxed">
+                  <BidiText text={q.question} />
                 </p>
               </div>
 
@@ -1305,6 +1334,7 @@ const QuizRunner = React.memo(function QuizRunner({
                 {q.options.map((opt, oIdx) => {
                   const isThisSelected = selected === oIdx;
                   const isThisCorrect = oIdx === q.correctIndex;
+                  const optDir = detectTextDirection(opt);
 
                   let styleClass =
                     'border-[var(--ph-border)] bg-[var(--ph-surface)] text-[var(--ph-text)] hover:border-[var(--ph-border-strong)]';
@@ -1326,15 +1356,21 @@ const QuizRunner = React.memo(function QuizRunner({
                       key={oIdx}
                       type="button"
                       disabled={isAnswered}
+                      dir={optDir}
                       onClick={() => handleSelectAnswer(qIdx, oIdx)}
                       className={`w-full flex items-center gap-3 rounded-[var(--ph-radius-control)] border px-3.5 py-2.5 text-start text-sm transition-colors ${
                         isAnswered ? 'cursor-default' : 'cursor-pointer'
                       } ${styleClass}`}
                     >
-                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--ph-radius-badge)] border border-current/20 text-xs font-semibold">
+                      <span
+                        dir="ltr"
+                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--ph-radius-badge)] border border-current/20 text-xs font-semibold"
+                      >
                         {OPTION_LABELS[oIdx] ?? oIdx + 1}
                       </span>
-                      <span className="flex-1">{opt}</span>
+                      <span className="min-w-0 flex-1 text-start">
+                        <BidiText text={opt} />
+                      </span>
                       {isAnswered && isThisCorrect ? (
                         <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
                       ) : null}
@@ -1355,14 +1391,21 @@ const QuizRunner = React.memo(function QuizRunner({
                   }`}
                 >
                   <p className="font-semibold text-[var(--ph-text)]">{copy.quizExplanation}</p>
-                  <p className="text-[var(--ph-text-muted)] leading-relaxed">{q.explanation}</p>
+                  <p
+                    dir={explanationDir}
+                    className="text-start text-[var(--ph-text-muted)] leading-relaxed whitespace-pre-wrap"
+                  >
+                    <BidiText text={q.explanation} />
+                  </p>
                   <div className="flex items-start gap-2 pt-2 border-t border-[var(--ph-border)] text-xs text-[var(--ph-text-subtle)]">
                     <Quote className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--ph-primary-text)]" />
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <span className="font-medium text-[var(--ph-text-muted)]">
                         {copy.quizSourceQuote}:{' '}
                       </span>
-                      <span className="italic">&ldquo;{q.sourceQuote}&rdquo;</span>
+                      <bdi dir={sourceQuoteDir} className="italic">
+                        &ldquo;<BidiText text={q.sourceQuote} />&rdquo;
+                      </bdi>
                     </div>
                   </div>
                 </div>
@@ -1389,10 +1432,7 @@ const SummaryViewer = React.memo(function SummaryViewer({
   isRegenerating: boolean;
 }) {
   return (
-    <article
-      dir={language === 'ar' || language === 'mix' ? 'rtl' : 'ltr'}
-      className="space-y-4"
-    >
+    <article className="space-y-4">
       {/* Hook Title + Story Intro */}
       <div className="rounded-[var(--ph-radius-inner)] border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-5 sm:p-6 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1412,23 +1452,32 @@ const SummaryViewer = React.memo(function SummaryViewer({
             <span>{copy.regenerate}</span>
           </button>
         </div>
-        <h3 className="text-lg sm:text-xl font-bold tracking-tight text-[var(--ph-text)] leading-snug">
-          {summary.hookTitle}
+        <h3
+          dir={detectTextDirection(summary.hookTitle)}
+          className="text-start text-lg sm:text-xl font-bold tracking-tight text-[var(--ph-text)] leading-snug"
+        >
+          <BidiText text={summary.hookTitle} />
         </h3>
-        <p className="text-sm sm:text-[15px] leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap">
-          {summary.storyIntro}
+        <p
+          dir={detectTextDirection(summary.storyIntro)}
+          className="text-start text-sm sm:text-[15px] leading-relaxed text-[var(--ph-text-muted)] whitespace-pre-wrap"
+        >
+          <BidiText text={summary.storyIntro} />
         </p>
       </div>
 
       {/* Big Picture Callout */}
       <div className="rounded-[var(--ph-radius-inner)] border border-[var(--ph-primary-border)] bg-[var(--ph-primary-soft)] p-4 sm:p-5 flex items-start gap-3">
         <Compass className="h-5 w-5 shrink-0 mt-0.5 text-[var(--ph-primary-text)]" />
-        <div className="space-y-1">
+        <div className="min-w-0 flex-1 space-y-1">
           <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--ph-primary-text)]">
             {copy.summaryBigPicture}
           </h4>
-          <p className="text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-            {summary.bigPicture}
+          <p
+            dir={detectTextDirection(summary.bigPicture)}
+            className="text-start text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+          >
+            <BidiText text={summary.bigPicture} />
           </p>
         </div>
       </div>
@@ -1440,11 +1489,20 @@ const SummaryViewer = React.memo(function SummaryViewer({
         </h4>
         <ul className="space-y-2.5">
           {summary.keyTakeaways.map((point, idx) => (
-            <li key={idx} className="flex items-start gap-2.5 text-sm text-[var(--ph-text)]">
-              <span className="inline-flex h-5 w-5 shrink-0 mt-0.5 items-center justify-center rounded-[var(--ph-radius-badge)] bg-[var(--ph-primary-soft)] text-[11px] font-semibold text-[var(--ph-primary-text)] tabular-nums">
+            <li
+              key={idx}
+              dir={detectTextDirection(point)}
+              className="flex items-start gap-2.5 text-sm text-[var(--ph-text)]"
+            >
+              <span
+                dir="ltr"
+                className="inline-flex h-5 w-5 shrink-0 mt-0.5 items-center justify-center rounded-[var(--ph-radius-badge)] bg-[var(--ph-primary-soft)] text-[11px] font-semibold text-[var(--ph-primary-text)] tabular-nums"
+              >
                 {idx + 1}
               </span>
-              <span className="leading-relaxed">{point}</span>
+              <span className="min-w-0 flex-1 text-start leading-relaxed">
+                <BidiText text={point} />
+              </span>
             </li>
           ))}
         </ul>
@@ -1453,12 +1511,15 @@ const SummaryViewer = React.memo(function SummaryViewer({
       {/* Why It Matters for the Exam */}
       <div className="rounded-[var(--ph-radius-inner)] border border-emerald-500/30 bg-emerald-500/5 p-4 sm:p-5 flex items-start gap-3">
         <Lightbulb className="h-5 w-5 shrink-0 mt-0.5 text-emerald-500" />
-        <div className="space-y-1">
+        <div className="min-w-0 flex-1 space-y-1">
           <h4 className="text-xs font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
             {copy.summaryWhyItMatters}
           </h4>
-          <p className="text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap">
-            {summary.whyItMatters}
+          <p
+            dir={detectTextDirection(summary.whyItMatters)}
+            className="text-start text-sm leading-relaxed text-[var(--ph-text)] whitespace-pre-wrap"
+          >
+            <BidiText text={summary.whyItMatters} />
           </p>
         </div>
       </div>
