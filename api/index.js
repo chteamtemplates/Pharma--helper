@@ -42961,6 +42961,212 @@ async function loadOrExtractRevisionPdf(conn, resource, extractPdf, fetchOptions
   };
 }
 
+// src/lib/bidi.ts
+var ARABIC_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+var LTR_WORD_CORE = "[A-Za-z\xC0-\xD6\xD8-\xF6\xF8-\xFF\u03B1-\u03C9\u0391-\u03A9\u03BC0-9]";
+var LTR_WORD_TAIL = `[A-Za-z\xC0-\xD6\xD8-\xF6\xF8-\xFF\u03B1-\u03C9\u0391-\u03A9\u03BC0-9_./+\\-\u2013\u2014=<>:%\xB0()[\\]\xD7\xB7'"\u2019]`;
+var LTR_ISOLATE_RUN_RE = new RegExp(
+  `(?:\\(${LTR_WORD_CORE}|${LTR_WORD_CORE})${LTR_WORD_TAIL}*(?:[ \\t]+(?:[/+\\-\u2013\u2014=<>\xD7\xB7\u2192]+|\\(${LTR_WORD_CORE}${LTR_WORD_TAIL}*|${LTR_WORD_CORE}${LTR_WORD_TAIL}*))*`,
+  "g"
+);
+function hasArabicText(text2) {
+  if (!text2) return false;
+  return ARABIC_SCRIPT_RE.test(text2);
+}
+
+// src/server/services/study-studio-mix-quality.ts
+var MIN_MIX_RETRY_BUDGET_MS = 12e3;
+var MIX_ITEM_COMPLIANCE_THRESHOLD = 0.7;
+function resolveGenerationLanguage(input) {
+  return input.explanationLang ?? input.language ?? "mix";
+}
+function buildLanguageInstruction(type, language) {
+  if (language === "mix") {
+    if (type === "quiz") {
+      return [
+        "Language rule (STRICT BILINGUAL MIX MODE \u2014 Algerian pharmacy students):",
+        '- "question" and "options": write in clear, precise academic FRENCH with exact French accents and diacritics (\xE9, \xE8, \xEA, \xE0, \xE7, e.g., "Glyc\xE9rald\xE9hyde", "S\xE9doheptulose", "c\xE9tonique", "isom\xE9risation").',
+        '- "sourceQuote": copy verbatim from the provided source text (keep its original language).',
+        '- "explanation": MANDATORY Modern Standard Arabic prose explaining why the correct option is right AND briefly clarifying why the key wrong options (distractors) are incorrect. Keep ALL scientific, chemical, pharmacological, medical, and biological terms, molecule names, classes, mechanisms, units, and formulas in exact FRENCH/Latin (e.g., "aldose", "c\xE9tone", "Haworth", "C6H12O6", "\u03B2-bloquant"). DO NOT write a 100% French explanation \u2014 Arabic explanation prose is strictly required in EVERY question.',
+        '- GOOD "explanation" example: "\u0627\u0644\u0625\u062C\u0627\u0628\u0629 \u0627\u0644\u0635\u062D\u064A\u062D\u0629 \u0647\u064A aldose \u0644\u0623\u0646 \u0627\u0644\u0640 glucose \u064A\u062D\u062A\u0648\u064A \u0639\u0644\u0649 \u0645\u062C\u0645\u0648\u0639\u0629 ald\xE9hyde \u0641\u064A C1 (C6H12O6) \u0648\u064A\u062A\u062D\u0648\u0644 \u0641\u064A \u0634\u0643\u0644 Haworth \u0625\u0644\u0649 \u062D\u0644\u0642\u0629 pyranose. \u0623\u0645\u0627 \u0627\u0644\u062E\u064A\u0627\u0631 c\xE9tone \u0641\u0647\u0648 \u062E\u0627\u0637\u0626 \u0644\u0623\u0646\u0647 \u064A\u0645\u064A\u0632 \u0627\u0644\u0640 fructose (\u0645\u062C\u0645\u0648\u0639\u0629 c\xE9tone \u0641\u064A C2)\u060C \u0648disaccharide \u063A\u064A\u0631 \u0635\u062D\u064A\u062D \u0644\u0623\u0646 \u0627\u0644\u0640 glucose \u064A\u062A\u0643\u0648\u0646 \u0645\u0646 \u0648\u062D\u062F\u0629 \u0633\u0643\u0631\u064A\u0629 \u0648\u0627\u062D\u062F\u0629 \u0641\u0642\u0637 (ose simple)."',
+        '- BAD "explanation" example (FORBIDDEN \u2014 100% French): "La bonne r\xE9ponse est aldose car le glucose poss\xE8de une fonction ald\xE9hyde en C1."'
+      ].join("\n");
+    }
+    if (type === "flashcards") {
+      return [
+        "Language rule (STRICT BILINGUAL MIX MODE \u2014 Algerian pharmacy students):",
+        '- "front" and "tag": write in clear, concise academic FRENCH with exact accents/diacritics (e.g., "Glyc\xE9rald\xE9hyde", "S\xE9doheptulose", "c\xE9tonique").',
+        '- "back": MANDATORY Modern Standard Arabic explanation prose (never 100% French), keeping ALL scientific/chemical/pharmacological terms, drug classes, mechanisms, formulas, and units in exact FRENCH/Latin (e.g., "La biodisponibilit\xE9", "Cycle de Krebs", "C6H12O6", "aldose").'
+      ].join("\n");
+    }
+    if (type === "summary") {
+      return [
+        "Language rule (STRICT BILINGUAL MIX MODE \u2014 Algerian pharmacy students):",
+        '- "hookTitle", "storyIntro", "bigPicture", "keyTakeaways", and "whyItMatters": MANDATORY clear, warm Modern Standard Arabic prose (never 100% French).',
+        `- Keep ALL scientific, chemical, pharmacological, and medical terms, molecule names, mechanisms, formulas, and units in exact FRENCH/Latin inside the Arabic sentences (e.g., "La biodisponibilit\xE9", "L'osmolarit\xE9", "Cycle de Krebs", "\u03B2-bloquant", "Haworth", "C6H12O6").`
+      ].join("\n");
+    }
+    return [
+      "Language rule (STRICT BILINGUAL MIX MODE \u2014 Algerian pharmacy students):",
+      '- Keep main scientific branch headings in exact FRENCH with proper diacritics ("Glyc\xE9rald\xE9hyde", "Cycle de Krebs", "Haworth").',
+      "- Add concise Arabic cue words/clarifications on sub-branches or leaf bullets where helpful (keep every node short: 2\u20136 words max, never full paragraphs)."
+    ].join("\n");
+  }
+  if (language === "ar") {
+    return "Language rule: Write all explanations and prose in clear Modern Standard Arabic. Keep standard technical symbols, chemical formulas, and drug names accurate.";
+  }
+  if (language === "en") {
+    return "Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source.";
+  }
+  return 'Language rule: Write everything in clear, precise academic French with accurate spelling and diacritics (\xE9, \xE8, \xEA, \xE0, \xE7, e.g., "Glyc\xE9rald\xE9hyde", "S\xE9doheptulose", "c\xE9tonique") suitable for university pharmacy exams. Do not mix in English or Arabic.';
+}
+function buildQuizQualityRules(targetCount, difficultyInstruction) {
+  return `Quality rules:
+- "questions" length MUST be EXACTLY ${targetCount}.
+- ${difficultyInstruction}
+- Strict grounding: every fact, option, and answer MUST be strictly supported by the provided source text (zero outside knowledge or hallucinations).
+- French accuracy & diacritics: when writing French text, ALWAYS preserve proper accents and spelling (e.g., "Glyc\xE9rald\xE9hyde", "S\xE9doheptulose", "c\xE9tonique", "h\xE9patique", "\u03B2-bloquant").
+- No stem-to-answer giveaways: NEVER place the target classification, keyword, or exact phrase from the correct option inside the question stem so the answer is trivially revealed (for example, do NOT ask for the generic name of "hexoses" while offering an option containing "Hexoses").
+- Distractors: each question MUST have EXACTLY 4 distinct options of similar length, register, and scientific category. Wrong options must be realistic and plausible\u2014never silly, absurd, or giveaway options (do NOT use "all of the above" / "none of the above").
+- Coverage & uniqueness: no duplicate or near-duplicate questions; distribute questions evenly across the entire source text (beginning, middle, and end).
+- "correctIndex" is the 0-based index (0, 1, 2, or 3) of the single correct option; vary the position of correctIndex across questions.
+- "explanation" MUST be clear and pedagogically complete: (1) explain why the correct option is right, and (2) briefly clarify why the key wrong options (distractors) are incorrect.
+- "sourceQuote" MUST be a short verbatim excerpt copied directly from the source text that proves the correct answer.`;
+}
+function checkMixCompliance(type, language, payload) {
+  if (language !== "mix") {
+    return {
+      applicable: false,
+      compliant: true,
+      shouldRetry: false,
+      checkedCount: 0,
+      arabicCount: 0,
+      complianceRatio: 1
+    };
+  }
+  if (!payload || typeof payload !== "object") {
+    return {
+      applicable: true,
+      compliant: false,
+      shouldRetry: false,
+      checkedCount: 0,
+      arabicCount: 0,
+      complianceRatio: 0,
+      reason: "invalid payload object"
+    };
+  }
+  if (type === "quiz") {
+    const questions2 = payload.questions;
+    if (!Array.isArray(questions2) || questions2.length === 0) {
+      return {
+        applicable: true,
+        compliant: false,
+        shouldRetry: false,
+        checkedCount: 0,
+        arabicCount: 0,
+        complianceRatio: 0,
+        reason: "no quiz questions to inspect"
+      };
+    }
+    const checkedCount = questions2.length;
+    const arabicCount = questions2.filter(
+      (q) => typeof q?.explanation === "string" && hasArabicText(q.explanation)
+    ).length;
+    const complianceRatio = Number((arabicCount / checkedCount).toFixed(2));
+    const compliant = arabicCount / checkedCount >= MIX_ITEM_COMPLIANCE_THRESHOLD;
+    return {
+      applicable: true,
+      compliant,
+      shouldRetry: !compliant,
+      checkedCount,
+      arabicCount,
+      complianceRatio,
+      ...compliant ? {} : {
+        reason: `Only ${arabicCount}/${checkedCount} quiz explanations contained Arabic prose in mix mode`
+      }
+    };
+  }
+  if (type === "flashcards") {
+    const cards = payload.cards;
+    if (!Array.isArray(cards) || cards.length === 0) {
+      return {
+        applicable: true,
+        compliant: false,
+        shouldRetry: false,
+        checkedCount: 0,
+        arabicCount: 0,
+        complianceRatio: 0,
+        reason: "no flashcards to inspect"
+      };
+    }
+    const checkedCount = cards.length;
+    const arabicCount = cards.filter(
+      (c) => typeof c?.back === "string" && hasArabicText(c.back)
+    ).length;
+    const complianceRatio = Number((arabicCount / checkedCount).toFixed(2));
+    const compliant = arabicCount / checkedCount >= MIX_ITEM_COMPLIANCE_THRESHOLD;
+    return {
+      applicable: true,
+      compliant,
+      shouldRetry: !compliant,
+      checkedCount,
+      arabicCount,
+      complianceRatio,
+      ...compliant ? {} : {
+        reason: `Only ${arabicCount}/${checkedCount} flashcard backs contained Arabic prose in mix mode`
+      }
+    };
+  }
+  if (type === "summary") {
+    const s = payload;
+    const fields = [];
+    if (typeof s.storyIntro === "string") fields.push(s.storyIntro);
+    if (typeof s.bigPicture === "string") fields.push(s.bigPicture);
+    if (typeof s.whyItMatters === "string") fields.push(s.whyItMatters);
+    if (Array.isArray(s.keyTakeaways)) {
+      for (const item of s.keyTakeaways) {
+        if (typeof item === "string") fields.push(item);
+      }
+    }
+    const checkedCount = fields.length;
+    const arabicCount = fields.filter((f) => hasArabicText(f)).length;
+    const complianceRatio = checkedCount > 0 ? Number((arabicCount / checkedCount).toFixed(2)) : 0;
+    const hasCoreArabic = typeof s.storyIntro === "string" && hasArabicText(s.storyIntro) || typeof s.bigPicture === "string" && hasArabicText(s.bigPicture);
+    const compliant = checkedCount > 0 && hasCoreArabic && arabicCount / checkedCount >= 0.6;
+    return {
+      applicable: true,
+      compliant,
+      shouldRetry: !compliant,
+      checkedCount,
+      arabicCount,
+      complianceRatio,
+      ...compliant ? {} : {
+        reason: `Only ${arabicCount}/${checkedCount} summary sections contained Arabic prose in mix mode`
+      }
+    };
+  }
+  const markdown = payload.markdown;
+  const hasArabic = typeof markdown === "string" && hasArabicText(markdown);
+  return {
+    applicable: true,
+    compliant: hasArabic,
+    shouldRetry: false,
+    checkedCount: 1,
+    arabicCount: hasArabic ? 1 : 0,
+    complianceRatio: hasArabic ? 1 : 0,
+    ...hasArabic ? {} : {
+      reason: "Mindmap markdown contained no Arabic cue labels in mix mode"
+    }
+  };
+}
+function buildMixComplianceRetryPrompt(basePrompt, type, compliance) {
+  const targetField = type === "quiz" ? 'every "explanation" field (while keeping "question" and "options" in properly accented French and "sourceQuote" verbatim from the source)' : type === "flashcards" ? 'every "back" field (while keeping "front" and "tag" in properly accented French)' : type === "summary" ? '"hookTitle", "storyIntro", "bigPicture", "keyTakeaways", and "whyItMatters"' : "Arabic cue labels alongside French scientific branch names";
+  return `${basePrompt}
+
+--- CRITICAL CORRECTION (MIX COMPLIANCE RETRY) ---
+Your previous attempt failed bilingual MIX compliance (${compliance.arabicCount}/${compliance.checkedCount} items contained Arabic prose). Regenerate the FULL JSON response with STRICT Modern Standard Arabic prose in ${targetField}, keeping all scientific terms, molecule names, formulas, and units in exact French/Latin. Do NOT return 100% French explanations. Preserve exact grounding, proper French diacritics, no stem-to-answer giveaways, and key distractor explanations.`;
+}
+
 // src/server/services/study-studio-timeouts.ts
 var MAX_SAFE_TOTAL_BUDGET_MS = 56e3;
 var MIN_SAFE_TOTAL_BUDGET_MS = 1e4;
@@ -44699,7 +44905,7 @@ async function extractPdfFromBuffer(buffer) {
   }
 }
 function buildGenerationPrompt(type, language, sourceTitle, moduleName, sourceText, options = { difficulty: "medium" }) {
-  const langInstruction = language === "mix" ? `Language rule (BILINGUAL MIX MODE \u2014 default for Algerian pharmacy students): Write all explanations, reasoning, transitions, and stories in clear, warm, student-friendly Modern Standard Arabic. Keep ALL scientific, chemical, pharmacological, medical, and biological terms, drug classes, mechanisms, anatomical names, units, chemical formulas, and main headings in exact FRENCH (for example: "La biodisponibilit\xE9", "L'osmolarit\xE9", "Cycle de Krebs", "\u03B2-bloquant", "Effet de premier passage h\xE9patique"). Never translate scientific terminology into awkward Arabic.` : language === "ar" ? "Language rule: Write all explanations and prose in clear Modern Standard Arabic. Keep standard technical symbols, chemical formulas, and drug names accurate." : language === "en" ? "Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source." : "Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.";
+  const langInstruction = buildLanguageInstruction(type, language);
   const sanitizedFocus = (options.focusTopic ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_FOCUS_TOPIC_CHARS);
   const focusInstruction = (type === "flashcards" || type === "quiz") && sanitizedFocus ? `Focus priority: Prioritize "${sanitizedFocus}" when selecting concepts and questions, while remaining strictly grounded in the source text. Do not invent facts outside the text.` : null;
   const targetCount = options.count ?? DEFAULT_ITEM_COUNT;
@@ -44783,15 +44989,7 @@ Output JSON schema:
     }
   ]
 }
-Quality rules:
-- "questions" length MUST be EXACTLY ${targetCount}.
-- ${difficultyInstruction}
-- Strict grounding: every fact, option, and answer MUST be strictly supported by the provided source text (zero outside knowledge or hallucinations).
-- Distractors: each question MUST have EXACTLY 4 distinct options of similar length, register, and scientific category. Wrong options must be realistic and plausible\u2014never silly, absurd, or giveaway options (do NOT use "all of the above" / "none of the above").
-- Coverage & uniqueness: no duplicate or near-duplicate questions; distribute questions evenly across the entire source text (beginning, middle, and end).
-- "correctIndex" is the 0-based index (0, 1, 2, or 3) of the single correct option; vary the position of correctIndex across questions.
-- "explanation" MUST be concise and clear: (1) state why the correct option is right, and (2) briefly state why the main trap/distractor is wrong.
-- "sourceQuote" MUST be a short verbatim excerpt copied directly from the source text that proves the correct answer.`;
+${buildQuizQualityRules(targetCount, difficultyInstruction)}`;
   }
   return `${contextHeader}
 
@@ -45332,7 +45530,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
           return;
         }
         const { type, count, difficulty, focusTopic, resourceContext, regenerate } = parsedBody.data;
-        const language = parsedBody.data.explanationLang ?? parsedBody.data.language ?? "mix";
+        const language = resolveGenerationLanguage(parsedBody.data);
         const normalizedFocus = focusTopic?.trim() || void 0;
         const hasCustomSettings = Boolean(resourceContext?.summaryMd?.trim()) || (type === "flashcards" || type === "quiz") && (count !== void 0 && count !== DEFAULT_ITEM_COUNT || difficulty !== "medium" || Boolean(normalizedFocus));
         const shouldBypassCache = Boolean(regenerate || hasCustomSettings);
@@ -45440,6 +45638,7 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         );
         let validatedPayload = null;
         let succeededProvider = null;
+        let mixComplianceWarning = false;
         let anyProviderAttempted = false;
         let lastError = null;
         const timeouts = resolveStudyStudioTimeouts();
@@ -45499,10 +45698,108 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
                 }
               );
               lastAttemptedModel = usedModel;
-              validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
+              let candidatePayload = parseAndValidateAiJson(type, rawOutput, targetCount);
+              const mixCheck = checkMixCompliance(type, language, candidatePayload);
+              if (mixCheck.applicable && !mixCheck.compliant) {
+                console.warn(
+                  "[study-studio] mixComplianceFailed:",
+                  JSON.stringify({
+                    mixComplianceFailed: true,
+                    provider,
+                    model: usedModel,
+                    elapsedMs,
+                    sourceCharCount,
+                    toolKind: type,
+                    checkedCount: mixCheck.checkedCount,
+                    arabicCount: mixCheck.arabicCount,
+                    complianceRatio: mixCheck.complianceRatio,
+                    reason: mixCheck.reason ?? "missing Arabic prose in mix output"
+                  })
+                );
+                const retryTimeoutCap = Math.min(perModelTimeoutCap, timeouts.totalGenerationBudgetMs);
+                const retryBudgetMs = computeAttemptTimeoutMs({
+                  deadlineAt,
+                  nowMs: Date.now(),
+                  dbReserveMs: timeouts.dbReserveMs,
+                  perModelTimeoutCap: retryTimeoutCap,
+                  minAttemptBudgetMs: MIN_MIX_RETRY_BUDGET_MS
+                });
+                if (mixCheck.shouldRetry && retryBudgetMs > 0) {
+                  try {
+                    const retryPrompt = buildMixComplianceRetryPrompt(prompt, type, mixCheck);
+                    const retryResult = await generateWithGeminiModels(
+                      geminiApiKey,
+                      retryPrompt,
+                      type,
+                      [usedModel],
+                      difficulty,
+                      deadlineAt,
+                      retryTimeoutCap,
+                      {
+                        provider,
+                        sourceCharCount,
+                        dbReserveMs: timeouts.dbReserveMs,
+                        minAttemptBudgetMs: MIN_MIX_RETRY_BUDGET_MS
+                      }
+                    );
+                    const retriedPayload = parseAndValidateAiJson(
+                      type,
+                      retryResult.rawOutput,
+                      targetCount
+                    );
+                    const retryCheck = checkMixCompliance(type, language, retriedPayload);
+                    if (retryCheck.compliant || retryCheck.arabicCount > mixCheck.arabicCount) {
+                      candidatePayload = retriedPayload;
+                      mixComplianceWarning = !retryCheck.compliant;
+                      console.info(
+                        "[study-studio] mixComplianceRetryCompleted:",
+                        JSON.stringify({
+                          provider,
+                          model: usedModel,
+                          elapsedMs: retryResult.elapsedMs,
+                          sourceCharCount,
+                          toolKind: type,
+                          compliant: retryCheck.compliant,
+                          arabicCount: retryCheck.arabicCount,
+                          checkedCount: retryCheck.checkedCount
+                        })
+                      );
+                    } else {
+                      mixComplianceWarning = true;
+                    }
+                  } catch (retryErr) {
+                    mixComplianceWarning = true;
+                    console.warn(
+                      "[study-studio] mixComplianceRetryFailed:",
+                      JSON.stringify({
+                        provider,
+                        model: usedModel,
+                        sourceCharCount,
+                        toolKind: type,
+                        errorReason: formatFallbackReason(retryErr, retryBudgetMs)
+                      })
+                    );
+                  }
+                } else {
+                  mixComplianceWarning = true;
+                  if (mixCheck.shouldRetry) {
+                    console.warn(
+                      "[study-studio] mixComplianceRetrySkipped:",
+                      JSON.stringify({
+                        provider,
+                        model: usedModel,
+                        sourceCharCount,
+                        toolKind: type,
+                        reason: "insufficient-budget"
+                      })
+                    );
+                  }
+                }
+              }
+              validatedPayload = candidatePayload;
               succeededProvider = provider;
               console.info(
-                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}, elapsedMs=${elapsedMs}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
+                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}, elapsedMs=${elapsedMs}, sourceCharCount=${sourceCharCount}, toolKind=${type}, mixComplianceWarning=${mixComplianceWarning}).`
               );
               break;
             } catch (err) {
@@ -45571,10 +45868,28 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             targetCount
           );
           if ("payload" in result) {
+            const mixCheck = checkMixCompliance(type, language, result.payload);
+            if (mixCheck.applicable && !mixCheck.compliant) {
+              mixComplianceWarning = true;
+              console.warn(
+                "[study-studio] mixComplianceFailed:",
+                JSON.stringify({
+                  mixComplianceFailed: true,
+                  provider,
+                  model: providerConfig.model,
+                  sourceCharCount,
+                  toolKind: type,
+                  checkedCount: mixCheck.checkedCount,
+                  arabicCount: mixCheck.arabicCount,
+                  complianceRatio: mixCheck.complianceRatio,
+                  reason: mixCheck.reason ?? "missing Arabic prose in mix output"
+                })
+              );
+            }
             validatedPayload = result.payload;
             succeededProvider = provider;
             console.info(
-              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
+              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}, sourceCharCount=${sourceCharCount}, toolKind=${type}, mixComplianceWarning=${mixComplianceWarning}).`
             );
             break;
           }
@@ -45744,6 +46059,9 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             },
             nowProvider()
           );
+        }
+        if (mixComplianceWarning) {
+          res.setHeader("X-Study-Studio-Mix-Warning", "missing-arabic-prose");
         }
         res.status(responseStatus).json({
           cached: responseCached,

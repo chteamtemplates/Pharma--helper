@@ -23,6 +23,14 @@ import {
 } from '../services/drive-pdf-import';
 import { SlidingWindowRateLimiter } from '../services/rate-limit';
 import {
+  MIN_MIX_RETRY_BUDGET_MS,
+  buildLanguageInstruction,
+  buildMixComplianceRetryPrompt,
+  buildQuizQualityRules,
+  checkMixCompliance,
+  resolveGenerationLanguage,
+} from '../services/study-studio-mix-quality';
+import {
   SDK_TIMEOUT_GRACE_MS,
   buildStudioAiFailureLog,
   computeAttemptTimeoutMs,
@@ -1033,14 +1041,7 @@ function buildGenerationPrompt(
   sourceText: string,
   options: GenerationOptions = { difficulty: 'medium' }
 ): string {
-  const langInstruction =
-    language === 'mix'
-      ? 'Language rule (BILINGUAL MIX MODE — default for Algerian pharmacy students): Write all explanations, reasoning, transitions, and stories in clear, warm, student-friendly Modern Standard Arabic. Keep ALL scientific, chemical, pharmacological, medical, and biological terms, drug classes, mechanisms, anatomical names, units, chemical formulas, and main headings in exact FRENCH (for example: "La biodisponibilité", "L\'osmolarité", "Cycle de Krebs", "β-bloquant", "Effet de premier passage hépatique"). Never translate scientific terminology into awkward Arabic.'
-      : language === 'ar'
-        ? 'Language rule: Write all explanations and prose in clear Modern Standard Arabic. Keep standard technical symbols, chemical formulas, and drug names accurate.'
-        : language === 'en'
-          ? 'Language rule: Write everything in clear, precise academic English suitable for university pharmacy exams. Do not mix in French or Arabic unless referencing an exact proper term from the source.'
-          : 'Language rule: Write everything in clear, precise academic French suitable for university pharmacy exams. Do not mix in English or Arabic.';
+  const langInstruction = buildLanguageInstruction(type, language);
 
   const sanitizedFocus = (options.focusTopic ?? '')
     // eslint-disable-next-line no-control-regex
@@ -1152,15 +1153,7 @@ Output JSON schema:
     }
   ]
 }
-Quality rules:
-- "questions" length MUST be EXACTLY ${targetCount}.
-- ${difficultyInstruction}
-- Strict grounding: every fact, option, and answer MUST be strictly supported by the provided source text (zero outside knowledge or hallucinations).
-- Distractors: each question MUST have EXACTLY 4 distinct options of similar length, register, and scientific category. Wrong options must be realistic and plausible—never silly, absurd, or giveaway options (do NOT use "all of the above" / "none of the above").
-- Coverage & uniqueness: no duplicate or near-duplicate questions; distribute questions evenly across the entire source text (beginning, middle, and end).
-- "correctIndex" is the 0-based index (0, 1, 2, or 3) of the single correct option; vary the position of correctIndex across questions.
-- "explanation" MUST be concise and clear: (1) state why the correct option is right, and (2) briefly state why the main trap/distractor is wrong.
-- "sourceQuote" MUST be a short verbatim excerpt copied directly from the source text that proves the correct answer.`;
+${buildQuizQualityRules(targetCount, difficultyInstruction)}`;
   }
 
   return `${contextHeader}\n\n${taskSpec}\n\n--- SOURCE TEXT START ---\n${sourceText}\n--- SOURCE TEXT END ---`;
@@ -1815,8 +1808,7 @@ export function createStudyStudioRouter(
         }
 
         const { type, count, difficulty, focusTopic, resourceContext, regenerate } = parsedBody.data;
-        const language: ArtifactLanguage =
-          parsedBody.data.explanationLang ?? parsedBody.data.language ?? 'mix';
+        const language: ArtifactLanguage = resolveGenerationLanguage(parsedBody.data);
         const normalizedFocus = focusTopic?.trim() || undefined;
         const hasCustomSettings =
           Boolean(resourceContext?.summaryMd?.trim()) ||
@@ -1955,6 +1947,7 @@ export function createStudyStudioRouter(
 
         let validatedPayload: unknown = null;
         let succeededProvider: AiProviderName | null = null;
+        let mixComplianceWarning = false;
         let anyProviderAttempted = false;
         let lastError: unknown = null;
 
@@ -2038,10 +2031,112 @@ export function createStudyStudioRouter(
                 }
               );
               lastAttemptedModel = usedModel;
-              validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
+              let candidatePayload = parseAndValidateAiJson(type, rawOutput, targetCount);
+              const mixCheck = checkMixCompliance(type, language, candidatePayload);
+              if (mixCheck.applicable && !mixCheck.compliant) {
+                console.warn(
+                  '[study-studio] mixComplianceFailed:',
+                  JSON.stringify({
+                    mixComplianceFailed: true,
+                    provider,
+                    model: usedModel,
+                    elapsedMs,
+                    sourceCharCount,
+                    toolKind: type,
+                    checkedCount: mixCheck.checkedCount,
+                    arabicCount: mixCheck.arabicCount,
+                    complianceRatio: mixCheck.complianceRatio,
+                    reason: mixCheck.reason ?? 'missing Arabic prose in mix output',
+                  })
+                );
+
+                const retryTimeoutCap = Math.min(perModelTimeoutCap, timeouts.totalGenerationBudgetMs);
+                const retryBudgetMs = computeAttemptTimeoutMs({
+                  deadlineAt,
+                  nowMs: Date.now(),
+                  dbReserveMs: timeouts.dbReserveMs,
+                  perModelTimeoutCap: retryTimeoutCap,
+                  minAttemptBudgetMs: MIN_MIX_RETRY_BUDGET_MS,
+                });
+
+                if (mixCheck.shouldRetry && retryBudgetMs > 0) {
+                  try {
+                    const retryPrompt = buildMixComplianceRetryPrompt(prompt, type, mixCheck);
+                    // Retry strictly on the SAME model (never downgrade gemini-helium)
+                    const retryResult = await generateWithGeminiModels(
+                      geminiApiKey,
+                      retryPrompt,
+                      type,
+                      [usedModel],
+                      difficulty,
+                      deadlineAt,
+                      retryTimeoutCap,
+                      {
+                        provider,
+                        sourceCharCount,
+                        dbReserveMs: timeouts.dbReserveMs,
+                        minAttemptBudgetMs: MIN_MIX_RETRY_BUDGET_MS,
+                      }
+                    );
+                    const retriedPayload = parseAndValidateAiJson(
+                      type,
+                      retryResult.rawOutput,
+                      targetCount
+                    );
+                    const retryCheck = checkMixCompliance(type, language, retriedPayload);
+                    if (retryCheck.compliant || retryCheck.arabicCount > mixCheck.arabicCount) {
+                      candidatePayload = retriedPayload;
+                      mixComplianceWarning = !retryCheck.compliant;
+                      console.info(
+                        '[study-studio] mixComplianceRetryCompleted:',
+                        JSON.stringify({
+                          provider,
+                          model: usedModel,
+                          elapsedMs: retryResult.elapsedMs,
+                          sourceCharCount,
+                          toolKind: type,
+                          compliant: retryCheck.compliant,
+                          arabicCount: retryCheck.arabicCount,
+                          checkedCount: retryCheck.checkedCount,
+                        })
+                      );
+                    } else {
+                      mixComplianceWarning = true;
+                    }
+                  } catch (retryErr) {
+                    mixComplianceWarning = true;
+                    console.warn(
+                      '[study-studio] mixComplianceRetryFailed:',
+                      JSON.stringify({
+                        provider,
+                        model: usedModel,
+                        sourceCharCount,
+                        toolKind: type,
+                        errorReason: formatFallbackReason(retryErr, retryBudgetMs),
+                      })
+                    );
+                  }
+                } else {
+                  mixComplianceWarning = true;
+                  if (mixCheck.shouldRetry) {
+                    console.warn(
+                      '[study-studio] mixComplianceRetrySkipped:',
+                      JSON.stringify({
+                        provider,
+                        model: usedModel,
+                        sourceCharCount,
+                        toolKind: type,
+                        reason: 'insufficient-budget',
+                      })
+                    );
+                  }
+                }
+              }
+
+              validatedPayload = candidatePayload;
               succeededProvider = provider;
               console.info(
-                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}, elapsedMs=${elapsedMs}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
+                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}, elapsedMs=${elapsedMs}, sourceCharCount=${sourceCharCount}, toolKind=${type}, mixComplianceWarning=${mixComplianceWarning}).`
               );
               break;
             } catch (err) {
@@ -2118,10 +2213,28 @@ export function createStudyStudioRouter(
             targetCount
           );
           if ('payload' in result) {
+            const mixCheck = checkMixCompliance(type, language, result.payload);
+            if (mixCheck.applicable && !mixCheck.compliant) {
+              mixComplianceWarning = true;
+              console.warn(
+                '[study-studio] mixComplianceFailed:',
+                JSON.stringify({
+                  mixComplianceFailed: true,
+                  provider,
+                  model: providerConfig.model,
+                  sourceCharCount,
+                  toolKind: type,
+                  checkedCount: mixCheck.checkedCount,
+                  arabicCount: mixCheck.arabicCount,
+                  complianceRatio: mixCheck.complianceRatio,
+                  reason: mixCheck.reason ?? 'missing Arabic prose in mix output',
+                })
+              );
+            }
             validatedPayload = result.payload;
             succeededProvider = provider;
             console.info(
-              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
+              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}, sourceCharCount=${sourceCharCount}, toolKind=${type}, mixComplianceWarning=${mixComplianceWarning}).`
             );
             break;
           }
@@ -2339,6 +2452,9 @@ export function createStudyStudioRouter(
           );
         }
 
+        if (mixComplianceWarning) {
+          res.setHeader('X-Study-Studio-Mix-Warning', 'missing-arabic-prose');
+        }
         res.status(responseStatus).json({
           cached: responseCached,
           id: savedId,
