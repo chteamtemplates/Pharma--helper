@@ -136,7 +136,7 @@ import { ensureRevisionHubSchema } from './src/server/services/revision-hub-serv
 import { createSubscriptionRouter } from './src/server/routes/subscription-routes';
 import { ensureSubscriptionSchema } from './src/server/services/subscription-service';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const PORT =
   process.env.NGINX_PORT &&

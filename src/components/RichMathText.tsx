@@ -74,13 +74,19 @@ export function RichMathText({
             const isBlock = Boolean(codeClassName && codeClassName.includes('language-'));
             if (isBlock) {
               return (
-                <code className="block w-full overflow-x-auto rounded-lg bg-[var(--ph-surface-subtle)] border border-[var(--ph-border)] p-3 text-xs font-mono-tabular">
+                <code
+                  dir="ltr"
+                  className="block w-full overflow-x-auto rounded-lg bg-[var(--ph-surface-subtle)] border border-[var(--ph-border)] p-3 text-xs font-mono-tabular text-start"
+                >
                   {children}
                 </code>
               );
             }
             return (
-              <code className="px-1 py-0.5 rounded bg-[var(--ph-surface-subtle)] border border-[var(--ph-border)] font-mono-tabular text-[0.9em]">
+              <code
+                dir="ltr"
+                className="px-1 py-0.5 rounded bg-[var(--ph-surface-subtle)] border border-[var(--ph-border)] font-mono-tabular text-[0.9em]"
+              >
                 {children}
               </code>
             );

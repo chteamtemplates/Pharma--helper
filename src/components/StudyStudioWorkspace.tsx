@@ -706,6 +706,10 @@ function formatCompactDate(iso: string, locale: Locale): string {
   }
 }
 
+function formatLocaleInt(value: number, locale: Locale): string {
+  return value.toLocaleString(locale === 'ar' ? 'ar-DZ' : locale === 'fr' ? 'fr-FR' : 'en-US');
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 type MarkmapLayoutNodeData = {
@@ -1748,7 +1752,8 @@ const SourceUploadForm = React.memo(function SourceUploadForm({
             className="w-full rounded-[var(--ph-radius-control)] border border-[var(--ph-border)] bg-[var(--ph-surface)] px-3 py-2 text-base md:text-sm text-[var(--ph-text)] placeholder:text-[var(--ph-text-subtle)] focus:border-[var(--ph-primary)] focus:outline-none resize-y"
           />
           <p className="text-end text-[11px] text-[var(--ph-text-subtle)] tabular-nums">
-            {textInput.length.toLocaleString()} / {MAX_TEXT_CHARS.toLocaleString()} {copy.charLimitHint}
+            {formatLocaleInt(textInput.length, locale)} / {formatLocaleInt(MAX_TEXT_CHARS, locale)}{' '}
+            {copy.charLimitHint}
           </p>
         </div>
       )}
@@ -2165,7 +2170,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
         };
       }>(res, copy);
 
-      const formattedChars = data.source.textLength.toLocaleString();
+      const formattedChars = formatLocaleInt(data.source.textLength, locale);
       const pages = data.source.pageCount ?? 0;
       const notice =
         pages > 0
@@ -2492,7 +2497,14 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                       )}
                     </span>
                     <span className="mx-1.5 text-[var(--ph-text-subtle)]">—</span>
-                    <span dir="auto">{linkedResource.title}</span>
+                    <span
+                      dir={detectTextDirection(
+                        linkedResource.title,
+                        locale === 'ar' ? 'rtl' : 'ltr'
+                      )}
+                    >
+                      <BidiText text={linkedResource.title} />
+                    </span>
                   </p>
                 </div>
 
@@ -2715,7 +2727,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                             </span>
                           ) : null}
                           <span dir="ltr" className="tabular-nums">
-                            {src.textLength.toLocaleString()} {copy.chars}
+                            {formatLocaleInt(src.textLength, locale)} {copy.chars}
                           </span>
                           <span>{formatCompactDate(src.createdAt, locale)}</span>
                         </div>
@@ -2800,7 +2812,7 @@ export function StudyStudioWorkspace({ user }: { user?: ApiUser | null } = {}) {
                       </span>
                     ) : null}
                     <span dir="ltr" className="tabular-nums">
-                      {selectedSource.textLength.toLocaleString()} {copy.chars}
+                      {formatLocaleInt(selectedSource.textLength, locale)} {copy.chars}
                     </span>
                     {selectedSource.textLength >= 1000 ? (
                       <span className="inline-flex items-center gap-1 rounded-[var(--ph-radius-badge)] border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">

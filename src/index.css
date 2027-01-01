@@ -265,6 +265,11 @@
   margin: 0.45rem 0;
 }
 
+.ph-rich-math code {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
 .ph-scroll-thin {
   scrollbar-width: thin;
   scrollbar-color: var(--ph-border-strong) transparent;

@@ -13,7 +13,7 @@ import {
   validateRecoveryPassword,
 } from '../services/full-backup-service';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 interface ParsedArgs {
   command: string;

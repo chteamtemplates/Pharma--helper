@@ -50,6 +50,8 @@ import { Button } from './ui/button';
 import { Dialog, DialogContent } from './ui/dialog';
 import { Input } from './ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
+import { detectTextDirection } from '../lib/bidi';
+import { BidiText } from './BidiText';
 import { RichMathText } from './RichMathText';
 import {
   RevisionAdminDrawer,
@@ -570,8 +572,11 @@ export function RevisionHub({
                   {localizeSessionType(resource.sessionType, locale)}
                 </span>
               ) : null}
-              <h4 dir="auto" className="text-sm font-semibold text-[var(--ph-text)] leading-snug">
-                {resource.title}
+              <h4
+                dir={detectTextDirection(resource.title, locale === 'ar' ? 'rtl' : 'ltr')}
+                className="text-start text-sm font-semibold text-[var(--ph-text)] leading-snug"
+              >
+                <BidiText text={resource.title} />
               </h4>
             </div>
             <ResourceFormatBadge
@@ -865,8 +870,11 @@ export function RevisionHub({
                     }}
                     className="w-full text-start rounded-lg px-2.5 py-2 hover:bg-[var(--ph-surface)] transition-colors cursor-pointer"
                   >
-                    <p dir="auto" className="text-xs font-medium text-[var(--ph-text)] truncate">
-                      {hit.title}
+                    <p
+                      dir={detectTextDirection(hit.title, locale === 'ar' ? 'rtl' : 'ltr')}
+                      className="text-start text-xs font-medium text-[var(--ph-text)] truncate"
+                    >
+                      <BidiText text={hit.title} />
                     </p>
                     <p className="text-[11px] text-[var(--ph-text-muted)]">
                       {localizeModuleName(hit.moduleName, null, locale)} ·{' '}
@@ -1147,9 +1155,20 @@ export function RevisionHub({
                                     </span>
                                   ) : null}
                                 </div>
-                                <div dir="auto" className="text-sm font-medium text-[var(--ph-text)]">
-                                  <RichMathText content={q.stem} />
-                                </div>
+                                {(() => {
+                                  const stemDir = detectTextDirection(
+                                    q.stem,
+                                    locale === 'ar' ? 'rtl' : 'ltr'
+                                  );
+                                  return (
+                                    <div
+                                      dir={stemDir}
+                                      className="text-start text-sm font-medium text-[var(--ph-text)]"
+                                    >
+                                      <RichMathText content={q.stem} dir={stemDir} />
+                                    </div>
+                                  );
+                                })()}
                               </div>
                               <button
                                 type="button"
@@ -1186,10 +1205,20 @@ export function RevisionHub({
                                       : 'border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] text-[var(--ph-text-muted)]'
                                   }`}
                                 >
-                                  <span className="font-semibold shrink-0">{opt.label}.</span>
-                                  <div dir="auto" className="flex-1 min-w-0">
-                                    <RichMathText content={opt.optionText} />
-                                  </div>
+                                  <span dir="ltr" className="font-semibold shrink-0">
+                                    {opt.label}.
+                                  </span>
+                                  {(() => {
+                                    const optDir = detectTextDirection(
+                                      opt.optionText,
+                                      locale === 'ar' ? 'rtl' : 'ltr'
+                                    );
+                                    return (
+                                      <div dir={optDir} className="flex-1 min-w-0 text-start">
+                                        <RichMathText content={opt.optionText} dir={optDir} />
+                                      </div>
+                                    );
+                                  })()}
                                   {revealed ? (
                                     opt.isCorrect ? (
                                       <CheckCircle2 className="h-4 w-4 text-[var(--ph-success)] shrink-0" />
@@ -1221,14 +1250,22 @@ export function RevisionHub({
                               </Button>
                             </div>
 
-                            {revealed && q.explanation ? (
-                              <div
-                                dir="auto"
-                                className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 text-xs text-[var(--ph-text-muted)]"
-                              >
-                                <RichMathText content={q.explanation} />
-                              </div>
-                            ) : null}
+                            {revealed && q.explanation
+                              ? (() => {
+                                  const expDir = detectTextDirection(
+                                    q.explanation,
+                                    locale === 'ar' ? 'rtl' : 'ltr'
+                                  );
+                                  return (
+                                    <div
+                                      dir={expDir}
+                                      className="rounded-lg border border-[var(--ph-border)] bg-[var(--ph-surface-elevated)] p-3 text-start text-xs text-[var(--ph-text-muted)]"
+                                    >
+                                      <RichMathText content={q.explanation} dir={expDir} />
+                                    </div>
+                                  );
+                                })()
+                              : null}
                           </div>
                         );
                       })}

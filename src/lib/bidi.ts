@@ -38,18 +38,41 @@ export function hasArabicText(text: string | null | undefined): boolean {
   return ARABIC_SCRIPT_RE.test(text);
 }
 
+const LATIN_LETTER_RE = /[A-Za-zÀ-ÖØ-öø-ÿ]/;
+const PARENTHETICAL_SEGMENT_RE = /\([^()]*\)/g;
+
+/**
+ * Removes parenthesized segments so a mostly-French/English stem that only embeds
+ * a tiny parenthetical Arabic hint (e.g. `Glucides (سكريات) ?`) is not flipped RTL.
+ * Any Mix Arabic explanation has Arabic words outside parentheses and always stays RTL.
+ */
+function stripParentheticalSegments(text: string): string {
+  let current = text;
+  let next = current.replace(PARENTHETICAL_SEGMENT_RE, ' ');
+  while (next !== current) {
+    current = next;
+    next = current.replace(PARENTHETICAL_SEGMENT_RE, ' ');
+  }
+  return current;
+}
+
 /**
  * Detects block text direction from actual content rather than a mode flag.
  * - Pure French/English/Latin text (including scientific terms, formulas, units) -> 'ltr'
- * - Any text containing Arabic script (including Mix explanations heavily loaded
- *   with Latin scientific terms like aldose, C6H12O6, Haworth, C1–C5, Mo/MB) -> 'rtl'
+ * - Mostly-French/English stem with only a tiny parenthetical Arabic hint -> 'ltr'
+ * - Any text containing Arabic script outside parentheses (including Mix explanations
+ *   heavily loaded with Latin scientific terms like aldose, C6H12O6, Haworth, C1–C5, Mo/MB) -> 'rtl'
+ * - Entirely parenthesized Arabic text (no Latin text outside parentheses) -> 'rtl'
  */
 export function detectTextDirection(
   text: string | null | undefined,
   fallback: 'ltr' | 'rtl' = 'ltr'
 ): 'ltr' | 'rtl' {
   if (!text || !text.trim()) return fallback;
-  return hasArabicText(text) ? 'rtl' : 'ltr';
+  if (!hasArabicText(text)) return 'ltr';
+  const outsideParens = stripParentheticalSegments(text);
+  if (hasArabicText(outsideParens)) return 'rtl';
+  return LATIN_LETTER_RE.test(outsideParens) ? 'ltr' : 'rtl';
 }
 
 /**

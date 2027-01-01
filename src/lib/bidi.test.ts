@@ -59,3 +59,28 @@ test('bidi: isolates codes (PH-XXXX), carbon ranges (C1–C5), and units (Mo/MB)
   assert.equal(detectTextDirection('', 'ltr'), 'ltr');
   assert.equal(detectTextDirection('   ', 'rtl'), 'rtl');
 });
+
+test('bidi: keeps French stem with parenthetical Arabic hint LTR while keeping Mix Arabic explanations RTL', () => {
+  // French stem with a tiny parenthetical Arabic hint stays LTR so ? remains at the end
+  const frenchWithHint = 'Quelles sont les propriétés des glucides (سكريات أحادية) ?';
+  assert.equal(hasArabicText(frenchWithHint), true);
+  assert.equal(detectTextDirection(frenchWithHint), 'ltr');
+
+  // Short French term with Arabic gloss stays LTR
+  assert.equal(detectTextDirection('ATP (طاقة)'), 'ltr');
+
+  // Entirely parenthesized Arabic text still stays RTL
+  assert.equal(detectTextDirection('(سكريات أحادية)'), 'rtl');
+  assert.equal(detectTextDirection('1. (ملاحظة هامة)'), 'rtl');
+
+  // Mix Arabic explanation starting with Latin term and heavy Latin content MUST stay RTL
+  const mixStartingLatin =
+    "ATP هو المصدر الرئيسي للطاقة في الخلية عبر l'enzyme hexokinase (glycolyse / Krebs).";
+  assert.equal(detectTextDirection(mixStartingLatin), 'rtl');
+
+  // Nested parentheses inside a French stem with Arabic hint stay LTR
+  assert.equal(
+    detectTextDirection('Le cycle de Krebs (مسار (متقدري) أكسدي) produit du NADH ?'),
+    'ltr'
+  );
+});

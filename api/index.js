@@ -42961,6 +42961,84 @@ async function loadOrExtractRevisionPdf(conn, resource, extractPdf, fetchOptions
   };
 }
 
+// src/server/services/study-studio-timeouts.ts
+var MAX_SAFE_TOTAL_BUDGET_MS = 56e3;
+var MIN_SAFE_TOTAL_BUDGET_MS = 1e4;
+var DEFAULT_TOTAL_GENERATION_BUDGET_MS = 52e3;
+var DEFAULT_DB_RESERVE_MS = 3e3;
+var MIN_ATTEMPT_BUDGET_MS = 3e3;
+var DEFAULT_GEMINI_PRIMARY_TIMEOUT_MS = 32e3;
+var DEFAULT_GEMINI_FALLBACK_TIMEOUT_MS = 16e3;
+var DEFAULT_EXTERNAL_PROVIDER_TIMEOUT_MS = 15e3;
+var SDK_TIMEOUT_GRACE_MS = 500;
+function parsePositiveIntEnv(raw, fallback, min, max) {
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return fallback;
+  if (parsed < min) return min;
+  if (parsed > max) return max;
+  return parsed;
+}
+function resolveStudyStudioTimeouts(env = process.env) {
+  const dbReserveMs = DEFAULT_DB_RESERVE_MS;
+  const minAttemptBudgetMs = MIN_ATTEMPT_BUDGET_MS;
+  const totalGenerationBudgetMs = parsePositiveIntEnv(
+    env.STUDIO_TOTAL_GENERATION_BUDGET_MS,
+    DEFAULT_TOTAL_GENERATION_BUDGET_MS,
+    MIN_SAFE_TOTAL_BUDGET_MS,
+    MAX_SAFE_TOTAL_BUDGET_MS
+  );
+  const netAiWindowMs = Math.max(minAttemptBudgetMs, totalGenerationBudgetMs - dbReserveMs);
+  const geminiPrimaryTimeoutMs = parsePositiveIntEnv(
+    env.GEMINI_PRIMARY_TIMEOUT_MS,
+    Math.min(DEFAULT_GEMINI_PRIMARY_TIMEOUT_MS, netAiWindowMs),
+    minAttemptBudgetMs,
+    netAiWindowMs
+  );
+  const geminiFallbackTimeoutMs = parsePositiveIntEnv(
+    env.GEMINI_FALLBACK_TIMEOUT_MS,
+    Math.min(DEFAULT_GEMINI_FALLBACK_TIMEOUT_MS, netAiWindowMs),
+    minAttemptBudgetMs,
+    netAiWindowMs
+  );
+  const externalProviderTimeoutMs = parsePositiveIntEnv(
+    env.EXTERNAL_PROVIDER_TIMEOUT_MS,
+    Math.min(DEFAULT_EXTERNAL_PROVIDER_TIMEOUT_MS, netAiWindowMs),
+    minAttemptBudgetMs,
+    netAiWindowMs
+  );
+  return {
+    totalGenerationBudgetMs,
+    dbReserveMs,
+    minAttemptBudgetMs,
+    geminiPrimaryTimeoutMs,
+    geminiFallbackTimeoutMs,
+    externalProviderTimeoutMs
+  };
+}
+function computeAttemptTimeoutMs(params) {
+  const remainingBudgetMs = params.deadlineAt - params.nowMs - params.dbReserveMs;
+  if (remainingBudgetMs < params.minAttemptBudgetMs) {
+    return 0;
+  }
+  return Math.max(
+    params.minAttemptBudgetMs,
+    Math.min(params.perModelTimeoutCap, remainingBudgetMs)
+  );
+}
+function buildStudioAiFailureLog(input) {
+  return {
+    provider: input.provider,
+    model: input.model,
+    elapsedMs: Math.max(0, Math.round(input.elapsedMs)),
+    timeoutMs: Math.max(0, Math.round(input.timeoutMs)),
+    sourceCharCount: Math.max(0, Math.round(input.sourceCharCount)),
+    toolKind: input.toolKind,
+    httpStatus: typeof input.httpStatus === "number" ? input.httpStatus : null,
+    errorReason: input.errorReason
+  };
+}
+
 // src/server/services/subscription-service.ts
 import crypto26 from "node:crypto";
 import { and as and17, desc as desc17, eq as eq27, like as like4, or as or6, sql as sql10 } from "drizzle-orm";
@@ -43917,12 +43995,6 @@ var ARTIFACT_GENERATION_CONFIG = {
     maxOutputTokens: 8192
   }
 };
-var TOTAL_GENERATION_BUDGET_MS = 5e4;
-var DB_RESERVE_MS = 3e3;
-var MIN_ATTEMPT_BUDGET_MS = 3e3;
-var GEMINI_PRIMARY_TIMEOUT_MS = 18e3;
-var GEMINI_FALLBACK_TIMEOUT_MS = 18e3;
-var EXTERNAL_PROVIDER_TIMEOUT_MS = 15e3;
 function withTimeout(promise, timeoutMs, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -44085,7 +44157,8 @@ function isTransientGenerationError(err) {
     rawMessage
   );
 }
-function formatFallbackReason(err, timeoutMs = EXTERNAL_PROVIDER_TIMEOUT_MS) {
+function formatFallbackReason(err, timeoutMs) {
+  const effectiveTimeoutMs = timeoutMs ?? resolveStudyStudioTimeouts().externalProviderTimeoutMs;
   if (err instanceof z23.ZodError) {
     const summary = err.issues.slice(0, 3).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`).join("; ");
     return `schema validation failed (${summary})`;
@@ -44094,7 +44167,7 @@ function formatFallbackReason(err, timeoutMs = EXTERNAL_PROVIDER_TIMEOUT_MS) {
     return `invalid JSON (${err.message})`;
   }
   if (err instanceof Error && err.name === "AbortError") {
-    return `timed out after ${timeoutMs}ms`;
+    return `timed out after ${effectiveTimeoutMs}ms`;
   }
   const status = getErrorStatus(err);
   const rawMessage = sanitizeErrorMessage(
@@ -44138,10 +44211,11 @@ function extractInteractionOutputText(interaction) {
   }
   return "";
 }
-async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model, timeoutMs, targetCount) {
+async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model, timeoutMs, maxTimeoutMs, minAttemptBudgetMs, targetCount) {
   const genConfig = ARTIFACT_GENERATION_CONFIG[type];
   const controller = new AbortController();
-  const effectiveTimeoutMs = Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(timeoutMs, EXTERNAL_PROVIDER_TIMEOUT_MS));
+  const effectiveTimeoutMs = Math.max(minAttemptBudgetMs, Math.min(timeoutMs, maxTimeoutMs));
+  const startedAt = Date.now();
   const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
     const res = await fetch(url, {
@@ -44166,33 +44240,50 @@ async function tryGenerateWithOpenAICompatible(url, prompt, type, apiKey, model,
         new Error(detail ? `HTTP ${res.status}: ${detail}` : `Request failed with status ${res.status}`),
         { status: res.status }
       );
-      return { error: httpErr, reason: formatFallbackReason(httpErr, effectiveTimeoutMs) };
+      return {
+        error: httpErr,
+        reason: formatFallbackReason(httpErr, effectiveTimeoutMs),
+        elapsedMs: Date.now() - startedAt,
+        timeoutMs: effectiveTimeoutMs
+      };
     }
     const data = await res.json();
     const rawOutput = data.choices?.[0]?.message?.content?.trim() ?? "";
     if (!rawOutput) {
       const emptyErr = new Error("AI provider returned an empty response.");
-      return { error: emptyErr, reason: "empty content" };
+      return {
+        error: emptyErr,
+        reason: "empty content",
+        elapsedMs: Date.now() - startedAt,
+        timeoutMs: effectiveTimeoutMs
+      };
     }
     const payload = parseAndValidateAiJson(type, rawOutput, targetCount);
     return { payload };
   } catch (err) {
-    return { error: err, reason: formatFallbackReason(err, effectiveTimeoutMs) };
+    return {
+      error: err,
+      reason: formatFallbackReason(err, effectiveTimeoutMs),
+      elapsedMs: Date.now() - startedAt,
+      timeoutMs: effectiveTimeoutMs
+    };
   } finally {
     clearTimeout(timeoutId);
   }
 }
-async function generateWithGeminiModels(apiKey, prompt, type, modelsToTry, difficulty, deadlineAt, perModelTimeoutCap) {
+async function generateWithGeminiModels(apiKey, prompt, type, modelsToTry, difficulty, deadlineAt, perModelTimeoutCap, options) {
   let lastError;
   for (const model of modelsToTry) {
-    const remainingBudgetMs = deadlineAt - Date.now() - DB_RESERVE_MS;
-    if (remainingBudgetMs < MIN_ATTEMPT_BUDGET_MS) {
+    const attemptTimeoutMs = computeAttemptTimeoutMs({
+      deadlineAt,
+      nowMs: Date.now(),
+      dbReserveMs: options.dbReserveMs,
+      perModelTimeoutCap,
+      minAttemptBudgetMs: options.minAttemptBudgetMs
+    });
+    if (attemptTimeoutMs === 0) {
       throw lastError ?? new Error("Generation request timed out before calling Gemini.");
     }
-    const attemptTimeoutMs = Math.max(
-      MIN_ATTEMPT_BUDGET_MS,
-      Math.min(perModelTimeoutCap, remainingBudgetMs)
-    );
     const ai = new GoogleGenAI3({
       apiKey,
       httpOptions: {
@@ -44202,6 +44293,7 @@ async function generateWithGeminiModels(apiKey, prompt, type, modelsToTry, diffi
       }
     });
     const thinkingLevel = getThinkingLevelForRequest(model, difficulty);
+    const attemptStartedAt = Date.now();
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
@@ -44211,21 +44303,51 @@ async function generateWithGeminiModels(apiKey, prompt, type, modelsToTry, diffi
           response_format: { type: "text", mime_type: "application/json" },
           ...thinkingLevel ? { generation_config: { thinking_level: thinkingLevel } } : {}
         }),
-        attemptTimeoutMs,
+        attemptTimeoutMs + SDK_TIMEOUT_GRACE_MS,
         `Gemini model "${model}"`
       );
       const rawOutput = extractInteractionOutputText(interaction);
+      const elapsedMs = Date.now() - attemptStartedAt;
       if (!rawOutput) {
         const emptyErr = new Error(`AI model "${model}" returned an empty response.`);
         lastError = emptyErr;
-        console.warn(`[study-studio] Gemini model "${model}" returned empty output.`);
+        console.warn(
+          "[study-studio] Gemini attempt returned empty output:",
+          JSON.stringify(
+            buildStudioAiFailureLog({
+              provider: options.provider,
+              model,
+              elapsedMs,
+              timeoutMs: attemptTimeoutMs,
+              sourceCharCount: options.sourceCharCount,
+              toolKind: type,
+              httpStatus: null,
+              errorReason: "empty output"
+            })
+          )
+        );
         continue;
       }
-      return { rawOutput, model };
+      return { rawOutput, model, elapsedMs };
     } catch (err) {
       lastError = err;
+      const elapsedMs = Date.now() - attemptStartedAt;
       const reason = formatFallbackReason(err, attemptTimeoutMs);
-      console.error(`[study-studio] Gemini model "${model}" failed (${reason}).`);
+      console.error(
+        "[study-studio] Gemini attempt failed:",
+        JSON.stringify(
+          buildStudioAiFailureLog({
+            provider: options.provider,
+            model,
+            elapsedMs,
+            timeoutMs: attemptTimeoutMs,
+            sourceCharCount: options.sourceCharCount,
+            toolKind: type,
+            httpStatus: getErrorStatus(err) ?? null,
+            errorReason: reason
+          })
+        )
+      );
       if (!isTransientGenerationError(err) && modelsToTry.length === 1) {
         throw err;
       }
@@ -45320,19 +45442,21 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
         let succeededProvider = null;
         let anyProviderAttempted = false;
         let lastError = null;
+        const timeouts = resolveStudyStudioTimeouts();
+        const sourceCharCount = source.extractedText.length;
         const providerOrder = getProviderOrder();
         const defaultGeminiModel = getDefaultGeminiModel();
         const geminiFallbackModels = getGeminiFallbackModels(defaultGeminiModel);
         const geminiModels = getGeminiModels();
         const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
-        const deadlineAt = Date.now() + TOTAL_GENERATION_BUDGET_MS;
+        const deadlineAt = Date.now() + timeouts.totalGenerationBudgetMs;
         console.info(
-          `[study-studio] Starting ${type} generation (primary="${defaultGeminiModel}", fallbacks="${geminiFallbackModels.join(",")}", order="${providerOrder.join(",")}").`
+          `[study-studio] Starting ${type} generation (primary="${defaultGeminiModel}", primaryTimeoutMs=${timeouts.geminiPrimaryTimeoutMs}, fallbackTimeoutMs=${timeouts.geminiFallbackTimeoutMs}, totalBudgetMs=${timeouts.totalGenerationBudgetMs}, sourceCharCount=${sourceCharCount}, fallbacks="${geminiFallbackModels.join(",")}", order="${providerOrder.join(",")}").`
         );
         for (let i = 0; i < providerOrder.length; i++) {
-          const remainingMs = deadlineAt - Date.now() - DB_RESERVE_MS;
-          if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
-            lastError = lastError ?? new Error(`Generation budget exceeded (${TOTAL_GENERATION_BUDGET_MS}ms).`);
+          const remainingMs = deadlineAt - Date.now() - timeouts.dbReserveMs;
+          if (remainingMs < timeouts.minAttemptBudgetMs) {
+            lastError = lastError ?? new Error(`Generation budget exceeded (${timeouts.totalGenerationBudgetMs}ms).`);
             console.warn(
               `[study-studio] Stopping provider fallback loop: only ${remainingMs}ms remaining before deadline.`
             );
@@ -45356,28 +45480,47 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             anyProviderAttempted = true;
             lastAttemptedProvider = provider;
             lastAttemptedModel = models[0] ?? null;
-            const perModelTimeoutCap = provider === "gemini-primary" ? GEMINI_PRIMARY_TIMEOUT_MS : GEMINI_FALLBACK_TIMEOUT_MS;
+            const perModelTimeoutCap = provider === "gemini-primary" ? timeouts.geminiPrimaryTimeoutMs : timeouts.geminiFallbackTimeoutMs;
+            const providerStartedAt = Date.now();
             try {
-              const { rawOutput, model: usedModel } = await generateWithGeminiModels(
+              const { rawOutput, model: usedModel, elapsedMs } = await generateWithGeminiModels(
                 geminiApiKey,
                 prompt,
                 type,
                 models,
                 difficulty,
                 deadlineAt,
-                perModelTimeoutCap
+                perModelTimeoutCap,
+                {
+                  provider,
+                  sourceCharCount,
+                  dbReserveMs: timeouts.dbReserveMs,
+                  minAttemptBudgetMs: timeouts.minAttemptBudgetMs
+                }
               );
               lastAttemptedModel = usedModel;
               validatedPayload = parseAndValidateAiJson(type, rawOutput, targetCount);
               succeededProvider = provider;
               console.info(
-                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}).`
+                `[study-studio] Generation succeeded with provider "${provider}" (model: ${usedModel}, elapsedMs=${elapsedMs}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
               );
               break;
             } catch (err) {
               lastError = err;
               console.error(
-                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err, perModelTimeoutCap)});${fallbackSuffix}`
+                `[study-studio] Provider "${provider}" failed (${formatFallbackReason(err, perModelTimeoutCap)});${fallbackSuffix}`,
+                JSON.stringify(
+                  buildStudioAiFailureLog({
+                    provider,
+                    model: lastAttemptedModel,
+                    elapsedMs: Date.now() - providerStartedAt,
+                    timeoutMs: perModelTimeoutCap,
+                    sourceCharCount,
+                    toolKind: type,
+                    httpStatus: getErrorStatus(err) ?? null,
+                    errorReason: formatFallbackReason(err, perModelTimeoutCap)
+                  })
+                )
               );
               continue;
             }
@@ -45423,19 +45566,33 @@ function createStudyStudioRouter(conn, nowProvider = () => /* @__PURE__ */ new D
             providerConfig.apiKey,
             providerConfig.model,
             remainingMs,
+            timeouts.externalProviderTimeoutMs,
+            timeouts.minAttemptBudgetMs,
             targetCount
           );
           if ("payload" in result) {
             validatedPayload = result.payload;
             succeededProvider = provider;
             console.info(
-              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}).`
+              `[study-studio] Generation succeeded with provider "${provider}" (model: ${providerConfig.model}, sourceCharCount=${sourceCharCount}, toolKind=${type}).`
             );
             break;
           }
           lastError = result.error;
           console.error(
-            `[study-studio] Provider "${provider}" (model: ${providerConfig.model}) failed (${result.reason});${fallbackSuffix}`
+            `[study-studio] Provider "${provider}" (model: ${providerConfig.model}) failed (${result.reason});${fallbackSuffix}`,
+            JSON.stringify(
+              buildStudioAiFailureLog({
+                provider,
+                model: providerConfig.model,
+                elapsedMs: result.elapsedMs,
+                timeoutMs: result.timeoutMs,
+                sourceCharCount,
+                toolKind: type,
+                httpStatus: getErrorStatus(result.error) ?? null,
+                errorReason: result.reason
+              })
+            )
           );
         }
         if (succeededProvider === null) {
@@ -48911,7 +49068,7 @@ function createSubscriptionRouter(conn, options) {
 }
 
 // server.ts
-dotenv.config();
+dotenv.config({ quiet: true });
 var PORT = process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT ? Number(process.env.DEFAULT_APP_PORT) || 3e3 : Number(process.env.PORT) || 3e3;
 function asyncRoute2(handler2) {
   return (req, res, next) => {
